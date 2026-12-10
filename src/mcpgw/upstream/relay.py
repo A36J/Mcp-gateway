@@ -1,0 +1,480 @@
+"""The MCP relay: one gateway endpoint per upstream server.
+
+The relay forwards streamable-HTTP traffic byte-for-byte in spirit. It looks
+inside JSON-RPC messages for only five things:
+
+  * `tools/list` results: tools not on the allow-list are removed.
+  * `tools/call` requests: tools not on the allow-list are refused, and every
+    call is audited when its answer arrives.
+  * `initialize`: the offered version is checked and counter-offered, and the
+    version the upstream picks must be one the gateway supports.
+  * `server/discover` (2026-07-28): the advertised versions are narrowed to
+    the gateway's, and an upstream that does not speak 2026-07-28 is reported
+    with -32022 so the client falls back to `initialize`.
+  * `Mcp-Session-Id`: the upstream's id is sealed (encrypted and bound to the
+    server and user) into the id the client sees. Any replica can open it, so
+    no session state is kept in the gateway (see DESIGN.md §Sessions).
+
+Everything else (resources, prompts, completions, notifications, progress,
+cancellation, server-to-client requests such as elicitation, sampling and
+roots, and the client's answers to them) passes through unchanged.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator
+
+import anyio
+import httpx2 as httpx
+from starlette.background import BackgroundTask
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response, StreamingResponse
+
+from ..audit import AuditRecord, AuditSink
+from ..auth.inbound import Principal
+from ..crypto import CryptoError, Sealer
+from ..netsafe import is_policy_refusal
+from ..servers import parse_auth_config, upstream_header
+from . import protocol as P
+from .discovery import parse_www_authenticate
+
+log = logging.getLogger("mcpgw.relay")
+
+MAX_BODY = 8 * 1024 * 1024
+UPSTREAM_CREDENTIAL_HEADER = "x-upstream-authorization"
+
+# Client headers that may be forwarded upstream. Everything else is dropped,
+# in particular Authorization (the gateway JWT), Cookie and
+# X-Upstream-Authorization itself (it is re-emitted under the configured name).
+_FORWARD = {"accept", "content-type", P.H_VERSION, P.H_METHOD, P.H_NAME, "last-event-id"}
+_FORWARD_PREFIX = "mcp-param-"
+# Upstream response headers passed back to the client.
+_RETURN = {"content-type", "cache-control", P.H_VERSION}
+
+
+@dataclass
+class _Pending:
+    method: str
+    started: float
+    tool: str | None = None
+    arguments: Any = None
+
+
+@dataclass
+class CallContext:
+    principal: Principal
+    server: Any  # asyncpg.Record
+    version: str | None
+    modern: bool
+    pending: dict[Any, _Pending] = field(default_factory=dict)
+    tools_seen: list[dict] = field(default_factory=list)
+
+
+def upstream_auth_required(server: Any, method: str, reason: str, *, header: str | None,
+                           public_url: str, upstream_status: int | None = None,
+                           challenge: dict[str, str] | None = None) -> JSONResponse:
+    """401 telling the client to sign in to the upstream, or ask for a key.
+
+    The challenge scheme is `X-Upstream-Authorization`, never `Bearer`, so a
+    spec client does not mistake it for a gateway sign-in challenge.
+    """
+    sid = str(server["id"])
+    info_url = f"{public_url}/api/client/servers/{sid}/connection-info"
+    body: dict[str, Any] = {
+        "error": {
+            "code": "upstream_auth_required",
+            "message": (f"Sign in to {server['title']} ({method}) and send the credential in X-Upstream-Authorization."
+                        if reason == "missing" else
+                        f"{server['title']} rejected the upstream credential ({reason})."),
+            "server": {"id": sid, "slug": server["slug"], "title": server["title"]},
+            "auth": {"method": method, "reason": reason, "upstream_header": header,
+                     "connection_info_url": info_url},
+        }
+    }
+    if upstream_status is not None:
+        body["error"]["auth"]["upstream_status"] = upstream_status
+    if challenge:
+        # Only the parts a client needs for step-up; nothing else is echoed.
+        hints = {k: challenge[k] for k in ("error", "scope") if k in challenge}
+        if hints:
+            body["error"]["auth"]["upstream_challenge"] = hints
+    www = f'X-Upstream-Authorization realm="{sid}", method="{method}", reason="{reason}", connection_info="{info_url}"'
+    return JSONResponse(body, status_code=401, headers={"WWW-Authenticate": www, "Cache-Control": "no-store"})
+
+
+def _jsonrpc_reply(payload: Any, *, modern: bool, status: int | None = None) -> JSONResponse:
+    if status is None:
+        status = 200
+        if modern and isinstance(payload, dict) and "error" in payload:
+            status = {-32700: 400, -32600: 400, -32602: 400, -32020: 400, -32022: 400, -32601: 404}.get(
+                payload["error"]["code"], 200)
+    return JSONResponse(payload, status_code=status)
+
+
+class Relay:
+    def __init__(self, *, http: httpx.AsyncClient, sessions: Sealer, audit: AuditSink, servers, public_url: str):
+        self.http = http
+        self.sessions = sessions
+        self.audit = audit
+        self.servers = servers
+        self.public_url = public_url
+
+    # ------------------------------------------------------------------
+    # entry point
+    # ------------------------------------------------------------------
+
+    async def handle(self, request: Request, principal: Principal, server: Any) -> Response:
+        cfg = parse_auth_config(server["auth_config"])
+        header_name = upstream_header(cfg)
+        credential = request.headers.get(UPSTREAM_CREDENTIAL_HEADER)
+        if credential is not None and not _valid_header_value(credential):
+            return JSONResponse({"error": {"code": "invalid_upstream_credential",
+                                           "message": "X-Upstream-Authorization has invalid characters"}}, 400)
+        if header_name and not credential:
+            return upstream_auth_required(server, cfg.method, "missing", header=header_name, public_url=self.public_url)
+
+        upstream_sid: str | None = None
+        inbound_sid = request.headers.get(P.H_SESSION)
+        if inbound_sid:
+            upstream_sid = self._open_session(inbound_sid, server, principal)
+            if upstream_sid is None:
+                return JSONResponse(P.error(None, -32001, "Session not found"), status_code=404)
+
+        headers = self._upstream_headers(request, header_name, credential, upstream_sid)
+        if request.method == "POST":
+            return await self._post(request, principal, server, headers, cfg.method, header_name)
+        if request.method == "GET":
+            if upstream_sid is None:
+                return JSONResponse(P.error(None, -32600, "GET needs an Mcp-Session-Id"), status_code=400)
+            ctx = CallContext(principal, server, request.headers.get(P.H_VERSION), modern=False)
+            return await self._forward(request, "GET", headers, None, ctx, cfg.method, header_name)
+        if request.method == "DELETE":
+            if upstream_sid is None:
+                return Response(status_code=400)
+            try:
+                r = await self.http.delete(server["url"], headers=headers)
+                return Response(status_code=r.status_code)
+            except httpx.HTTPError:
+                return Response(status_code=502)
+        return Response(status_code=405, headers={"Allow": "GET, POST, DELETE"})
+
+    # ------------------------------------------------------------------
+    # sessions
+    # ------------------------------------------------------------------
+
+    def _seal_session(self, upstream_sid: str, server: Any, principal: Principal) -> str:
+        return self.sessions.seal({"v": 1, "srv": str(server["id"]), "usr": principal.user_id, "sid": upstream_sid})
+
+    def _open_session(self, token: str, server: Any, principal: Principal) -> str | None:
+        try:
+            data = self.sessions.open(token)
+        except (CryptoError, ValueError):
+            return None
+        if data.get("srv") != str(server["id"]) or data.get("usr") != principal.user_id:
+            return None  # a session is bound to one server and one user
+        sid = data.get("sid")
+        return sid if isinstance(sid, str) else None
+
+    # ------------------------------------------------------------------
+    # headers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _upstream_headers(request: Request, header_name: str | None, credential: str | None,
+                          upstream_sid: str | None) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for k, v in request.headers.items():
+            lk = k.lower()
+            if lk in _FORWARD or lk.startswith(_FORWARD_PREFIX):
+                out[lk] = v
+        out["user-agent"] = "mcpgw/0.1"
+        if upstream_sid:
+            out[P.H_SESSION] = upstream_sid
+        if header_name and credential:
+            out[header_name] = credential
+        return out
+
+    # ------------------------------------------------------------------
+    # POST
+    # ------------------------------------------------------------------
+
+    async def _post(self, request: Request, principal: Principal, server: Any, headers: dict[str, str],
+                    method: str, header_name: str | None) -> Response:
+        raw = await request.body()
+        if len(raw) > MAX_BODY:
+            return JSONResponse(P.error(None, -32600, "request too large"), status_code=413)
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            return JSONResponse(P.error(None, -32700, "Parse error"), status_code=400)
+        batch = isinstance(payload, list)
+        msgs = payload if batch else [payload]
+        if not msgs or not all(isinstance(m, dict) for m in msgs):
+            return JSONResponse(P.error(None, -32600, "Invalid Request"), status_code=400)
+
+        hdr_version = request.headers.get(P.H_VERSION)
+        meta_version = _meta_version(msgs)
+        modern = P.is_modern(hdr_version) or P.is_modern(meta_version) or any(
+            m.get("method") == "server/discover" for m in msgs)
+        version = hdr_version or meta_version
+        ctx = CallContext(principal, server, version, modern)
+
+        # 2026-07-28 requests name their version; an unknown one is refused
+        # with the versions the gateway serves.
+        if modern or (hdr_version and hdr_version not in P.SUPPORTED_VERSIONS and not _has_initialize(msgs)):
+            requested = meta_version or hdr_version
+            if requested not in P.SUPPORTED_VERSIONS:
+                first = next((m for m in msgs if P.is_request(m)), {})
+                return _jsonrpc_reply(P.unsupported_version(first.get("id"), requested, P.SUPPORTED_VERSIONS),
+                                      modern=True)
+
+        allowed = set(server["allowed_tools"])
+        refusals: list[dict] = []
+        for m in msgs:
+            if m.get("method") == "initialize" and isinstance(m.get("params"), dict):
+                offered = m["params"].get("protocolVersion")
+                if offered not in P.HANDSHAKE_VERSIONS:
+                    # Counter-offer: ask the upstream for the newest handshake
+                    # revision; the client decides whether it can use the answer.
+                    m["params"]["protocolVersion"] = P.LATEST_HANDSHAKE
+                ctx.version = m["params"]["protocolVersion"]
+            if not P.is_request(m):
+                continue
+            ctx.pending[m["id"]] = _Pending(m["method"], time.monotonic())
+            if m["method"] == "tools/call":
+                params = m.get("params") if isinstance(m.get("params"), dict) else {}
+                name = params.get("name")
+                ctx.pending[m["id"]].tool = name if isinstance(name, str) else "?"
+                ctx.pending[m["id"]].arguments = params.get("arguments")
+                hdr_name = request.headers.get(P.H_NAME)
+                if modern and hdr_name is not None and hdr_name != name:
+                    refusals.append(P.error(m["id"], P.HEADER_MISMATCH,
+                                            "Mcp-Name header does not match the request body's 'name'"))
+                elif name not in allowed:
+                    refusals.append(P.error(m["id"], P.INVALID_PARAMS, f"Tool not allowed: {name}",
+                                            {"reason": "tool_not_allowed", "tool": name}))
+        if refusals:
+            for m in msgs:
+                if m.get("method") == "tools/call" and P.is_request(m):
+                    await self._audit(ctx, m["id"], "denied", error="tool not on the allow-list")
+            if batch:
+                # Batches (2025-03-26 only) are refused whole if any call is
+                # refused: splitting them would reorder the client's messages.
+                denied_ids = {r["id"] for r in refusals}
+                replies = refusals + [P.error(m["id"], P.INVALID_PARAMS, "Batch refused: it contains a tool that is not allowed")
+                                      for m in msgs if P.is_request(m) and m["id"] not in denied_ids]
+                return JSONResponse(replies)
+            return _jsonrpc_reply(refusals[0], modern=modern)
+
+        body = json.dumps(payload).encode()
+        return await self._forward(request, "POST", headers, body, ctx, method, header_name)
+
+    # ------------------------------------------------------------------
+    # forwarding
+    # ------------------------------------------------------------------
+
+    async def _forward(self, request: Request, verb: str, headers: dict[str, str], body: bytes | None,
+                       ctx: CallContext, method: str, header_name: str | None) -> Response:
+        server = ctx.server
+        req = self.http.build_request(verb, server["url"], headers=headers, content=body)
+        try:
+            resp = await self.http.send(req, stream=True, follow_redirects=False)
+        except httpx.HTTPError as e:
+            reason = "refused by network policy" if is_policy_refusal(e) else type(e).__name__
+            log.warning("upstream unreachable", extra={"server": server["slug"], "error": str(e)})
+            await self._audit_all(ctx, "upstream_unreachable", reason)
+            if ctx.modern and _only_discover(ctx):
+                return self._discover_fallback(ctx)
+            return JSONResponse({"error": {"code": "upstream_unreachable", "message": f"cannot reach upstream: {reason}",
+                                           "server": {"id": str(server["id"]), "slug": server["slug"]}}}, status_code=502)
+
+        status = resp.status_code
+        if status in (401, 403):
+            await resp.aread()
+            await resp.aclose()
+            challenge = parse_www_authenticate(resp.headers.get("www-authenticate"))
+            reason = "insufficient_scope" if challenge.get("error") == "insufficient_scope" else (
+                "rejected" if status == 401 else "forbidden")
+            await self._audit_all(ctx, "upstream_auth_required", f"upstream HTTP {status}")
+            return upstream_auth_required(server, method, reason, header=header_name, public_url=self.public_url,
+                                          upstream_status=status, challenge=challenge)
+        if 300 <= status < 400:
+            await resp.aclose()
+            await self._audit_all(ctx, "error", "upstream redirected")
+            return JSONResponse({"error": {"code": "upstream_redirect",
+                                           "message": "the upstream answered with a redirect, which is not followed"}},
+                                status_code=502)
+
+        out_headers = {k: v for k, v in resp.headers.items() if k.lower() in _RETURN}
+        upstream_sid = resp.headers.get(P.H_SESSION)
+        if upstream_sid:
+            out_headers[P.H_SESSION] = self._seal_session(upstream_sid, server, ctx.principal)
+        ctype = resp.headers.get("content-type", "")
+
+        if "text/event-stream" in ctype and status == 200:
+            return StreamingResponse(self._stream(resp, ctx), status_code=200, headers=out_headers,
+                                     media_type="text/event-stream")
+
+        data = await resp.aread()
+        await resp.aclose()
+        if ctx.modern and _only_discover(ctx) and not _positive_discover(data):
+            # The upstream does not speak 2026-07-28 (or failed the probe):
+            # tell the client to fall back to the initialize handshake.
+            return self._discover_fallback(ctx, data)
+        if "application/json" in ctype and data:
+            try:
+                msg = json.loads(data)
+            except ValueError:
+                msg = None
+            if msg is not None:
+                msg = await self._transform_all(msg, ctx)
+                await self._audit_remaining(ctx, "no_response")
+                return Response(json.dumps(msg).encode(), status_code=status, headers=out_headers,
+                                media_type="application/json")
+        await self._audit_remaining(ctx, "error" if status >= 400 else "no_response", f"upstream HTTP {status}")
+        return Response(data, status_code=status, headers=out_headers)
+
+    def _discover_fallback(self, ctx: CallContext, data: bytes | None = None) -> Response:
+        rid = next(iter(ctx.pending), None)
+        # If the upstream itself answered -32022 with versions, keep its list
+        # narrowed to ours; otherwise offer the handshake revisions.
+        supported: list[str] = list(P.HANDSHAKE_VERSIONS)
+        try:
+            err = json.loads(data or b"{}").get("error") or {}
+            theirs = (err.get("data") or {}).get("supported")
+            if err.get("code") == P.UNSUPPORTED_PROTOCOL_VERSION and isinstance(theirs, list):
+                supported = [v for v in theirs if v in P.SUPPORTED_VERSIONS] or supported
+        except (ValueError, AttributeError):
+            pass
+        return _jsonrpc_reply(P.unsupported_version(rid, ctx.version, supported), modern=True)
+
+    async def _stream(self, resp: httpx.Response, ctx: CallContext) -> AsyncIterator[bytes]:
+        try:
+            async for ev in P.parse_sse(resp.aiter_bytes()):
+                msg = ev.json()
+                if msg is not None:
+                    new = await self._transform_all(msg, ctx)
+                    if new is not msg:
+                        ev.data = json.dumps(new)
+                yield ev.encode()
+            await self._audit_remaining(ctx, "no_response")
+        except (httpx.HTTPError, anyio.EndOfStream) as e:
+            await self._audit_remaining(ctx, "no_response", type(e).__name__)
+        finally:
+            # Covers the client going away: closing the upstream stream is
+            # also how 2026-07-28 expresses cancellation.
+            with anyio.CancelScope(shield=True):
+                await self._audit_remaining(ctx, "cancelled")
+                await resp.aclose()
+
+    # ------------------------------------------------------------------
+    # message transforms
+    # ------------------------------------------------------------------
+
+    async def _transform_all(self, msg: Any, ctx: CallContext) -> Any:
+        if isinstance(msg, list):
+            return [await self._transform(m, ctx) for m in msg]
+        return await self._transform(msg, ctx)
+
+    async def _transform(self, msg: Any, ctx: CallContext) -> Any:
+        if not P.is_response(msg):
+            return msg  # notifications and server-to-client requests pass through
+        pending = ctx.pending.get(msg["id"])
+        if pending is None:
+            return msg
+        result = msg.get("result")
+        if pending.method == "tools/list" and isinstance(result, dict) and isinstance(result.get("tools"), list):
+            tools = result["tools"]
+            await self._remember_tools(ctx, tools)
+            allowed = set(ctx.server["allowed_tools"])
+            msg = {**msg, "result": {**result, "tools": [t for t in tools if isinstance(t, dict) and t.get("name") in allowed]}}
+        elif pending.method == "initialize" and isinstance(result, dict):
+            v = result.get("protocolVersion")
+            if v not in P.HANDSHAKE_VERSIONS:
+                msg = P.error(msg["id"], P.INVALID_PARAMS, "Unsupported protocol version",
+                              {"supported": list(P.HANDSHAKE_VERSIONS), "requested": v, "source": "upstream"})
+            else:
+                ctx.version = v
+        elif pending.method == "server/discover" and isinstance(result, dict):
+            versions = [v for v in result.get("supportedVersions") or [] if v in P.SUPPORTED_VERSIONS]
+            msg = {**msg, "result": {**result, "supportedVersions": versions}}
+        elif pending.method == "tools/call":
+            if "error" in msg:
+                await self._audit(ctx, msg["id"], "error", error=str(msg["error"].get("message", ""))[:300])
+            elif isinstance(result, dict) and result.get("resultType") == "input_required":
+                await self._audit(ctx, msg["id"], "input_required")
+            elif isinstance(result, dict) and result.get("isError"):
+                await self._audit(ctx, msg["id"], "tool_error")
+            else:
+                await self._audit(ctx, msg["id"], "ok")
+        ctx.pending.pop(msg["id"], None)
+        return msg
+
+    async def _remember_tools(self, ctx: CallContext, tools: list) -> None:
+        try:
+            await self.servers.record_tools(ctx.server["id"], tools, ctx.server["known_tools"])
+        except Exception:
+            log.exception("could not record known tools")
+
+    # ------------------------------------------------------------------
+    # audit
+    # ------------------------------------------------------------------
+
+    async def _audit(self, ctx: CallContext, rid: Any, outcome: str, error: str | None = None) -> None:
+        p = ctx.pending.pop(rid, None)
+        if p is None or p.method != "tools/call":
+            return
+        await self.audit.record(AuditRecord(
+            user_id=ctx.principal.user_id,
+            server_id=ctx.server["id"] if isinstance(ctx.server["id"], uuid.UUID) else uuid.UUID(str(ctx.server["id"])),
+            server_slug=ctx.server["slug"],
+            tool=p.tool or "?",
+            outcome=outcome,
+            latency_ms=int((time.monotonic() - p.started) * 1000),
+            protocol_version=ctx.version or ("2025-03-26" if not ctx.modern else None),
+            error=error,
+            arguments=p.arguments,
+        ))
+
+    async def _audit_all(self, ctx: CallContext, outcome: str, error: str | None = None) -> None:
+        await self._audit_remaining(ctx, outcome, error)
+
+    async def _audit_remaining(self, ctx: CallContext, outcome: str, error: str | None = None) -> None:
+        for rid in [k for k, p in ctx.pending.items() if p.method == "tools/call"]:
+            await self._audit(ctx, rid, outcome, error)
+
+
+def _valid_header_value(v: str) -> bool:
+    return 0 < len(v) <= 16384 and all(32 <= ord(c) < 127 for c in v)
+
+
+def _meta_version(msgs: list[dict]) -> str | None:
+    for m in msgs:
+        params = m.get("params")
+        if isinstance(params, dict) and isinstance(params.get("_meta"), dict):
+            v = params["_meta"].get(P.PROTOCOL_VERSION_META_KEY)
+            if isinstance(v, str):
+                return v
+    return None
+
+
+def _has_initialize(msgs: list[dict]) -> bool:
+    return any(m.get("method") == "initialize" for m in msgs)
+
+
+def _only_discover(ctx: CallContext) -> bool:
+    return bool(ctx.pending) and all(p.method == "server/discover" for p in ctx.pending.values())
+
+
+def _positive_discover(data: bytes) -> bool:
+    try:
+        msg = json.loads(data)
+    except ValueError:
+        return False
+    return isinstance(msg, dict) and isinstance(msg.get("result"), dict) and any(
+        v in P.MODERN_VERSIONS for v in msg["result"].get("supportedVersions") or [])

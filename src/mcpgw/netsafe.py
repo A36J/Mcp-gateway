@@ -1,0 +1,226 @@
+"""Outbound network safety (SSRF protection).
+
+Rules:
+  * https to public addresses; http or https to private ranges (RFC 1918,
+    100.64/10, fc00::/7), for customers' internal servers.
+  * Always refused: loopback, `localhost`, link-local (169.254.169.254 too),
+    unspecified, multicast, reserved, broadcast, and the gateway's own hosts.
+
+Where it is enforced:
+  * `check_url` at save time and before every request (on the name).
+  * `SafeTransport` on every request the client makes, which includes every
+    redirect hop, because httpx sends each hop through the transport.
+  * `_SafeBackend.connect_tcp` at connect time: it resolves the name itself,
+    checks every address, and connects to the checked address. TLS still
+    uses the host name for SNI and certificate checks. A DNS answer cannot
+    change between the check and the connect, so DNS rebinding is closed
+    (except through an outbound proxy, see DESIGN.md).
+"""
+
+from __future__ import annotations
+
+import contextvars
+import ipaddress
+import socket
+from dataclasses import dataclass, field
+from urllib.parse import urlsplit
+
+import anyio
+import httpcore2
+import httpx2 as httpx
+
+IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+
+_PRIVATE_NETS = [
+    ipaddress.ip_network(n)
+    for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")
+]
+_EXTRA_FORBIDDEN = [
+    ipaddress.ip_network(n)
+    for n in ("0.0.0.0/8", "255.255.255.255/32", "192.0.0.0/24", "198.18.0.0/15", "64:ff9b::/96", "2001:db8::/32")
+]
+
+
+class UnsafeURLError(ValueError):
+    """The URL or an address it resolves to is not allowed."""
+
+
+@dataclass
+class NetPolicy:
+    own_hosts: list[str] = field(default_factory=list)  # names, IPs or CIDRs
+    allow_loopback: bool = False  # dev/test only
+
+    def __post_init__(self) -> None:
+        self._own_names = set()
+        self._own_nets = []
+        for h in self.own_hosts:
+            h = h.strip().lower()
+            if not h:
+                continue
+            try:
+                self._own_nets.append(ipaddress.ip_network(h, strict=False))
+            except ValueError:
+                self._own_names.add(h.rstrip("."))
+
+    # -- addresses ---------------------------------------------------------
+
+    def classify(self, ip: IPAddress) -> str:
+        """Return 'public', 'private', or a reason string starting with 'refused:'."""
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        if any(ip in n for n in self._own_nets):
+            return "refused: the gateway's own service"
+        if ip.is_loopback:
+            return "private" if self.allow_loopback else "refused: loopback"
+        if ip.is_link_local:
+            return "refused: link-local"
+        if ip.is_unspecified:
+            return "refused: unspecified address"
+        if ip.is_multicast:
+            return "refused: multicast"
+        if any(ip in n for n in _EXTRA_FORBIDDEN):
+            return "refused: reserved"
+        if any(ip in n for n in _PRIVATE_NETS):
+            return "private"
+        if ip.is_reserved or ip.is_private or not ip.is_global:
+            return "refused: reserved"
+        return "public"
+
+    def check_ip(self, ip: IPAddress, scheme: str) -> None:
+        kind = self.classify(ip)
+        if kind.startswith("refused"):
+            raise UnsafeURLError(f"{ip}: {kind}")
+        if scheme == "http" and kind == "public":
+            raise UnsafeURLError(f"{ip}: plain http is only allowed to private addresses")
+
+    # -- names ---------------------------------------------------------------
+
+    def check_name(self, host: str) -> None:
+        h = host.lower().rstrip(".")
+        if h == "localhost" or h.endswith(".localhost"):
+            if not self.allow_loopback:
+                raise UnsafeURLError(f"{host}: localhost is refused")
+        if h in self._own_names:
+            raise UnsafeURLError(f"{host}: the gateway's own service")
+
+    def check_url_syntax(self, url: str) -> tuple[str, str, int]:
+        parts = urlsplit(url)
+        scheme = parts.scheme.lower()
+        if scheme not in ("http", "https"):
+            raise UnsafeURLError(f"{url}: scheme must be http or https")
+        if parts.username or parts.password:
+            raise UnsafeURLError(f"{url}: credentials in URLs are not allowed")
+        host = parts.hostname
+        if not host:
+            raise UnsafeURLError(f"{url}: no host")
+        try:
+            port = parts.port or (443 if scheme == "https" else 80)
+        except ValueError as e:
+            raise UnsafeURLError(f"{url}: bad port") from e
+        self.check_name(host)
+        return scheme, host, port
+
+    async def resolve(self, host: str, port: int) -> list[IPAddress]:
+        try:
+            return [ipaddress.ip_address(host)]
+        except ValueError:
+            pass
+        try:
+            infos = await anyio.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError as e:
+            raise UnsafeURLError(f"{host}: cannot resolve ({e})") from e
+        return [ipaddress.ip_address(info[4][0].split("%")[0]) for info in infos]
+
+    async def check_url(self, url: str) -> None:
+        """Full check: syntax, name, and every address the name resolves to."""
+        scheme, host, port = self.check_url_syntax(url)
+        addrs = await self.resolve(host, port)
+        if not addrs:
+            raise UnsafeURLError(f"{host}: no addresses")
+        for ip in addrs:
+            self.check_ip(ip, scheme)
+
+
+# Scheme of the request being sent, so the connect-time check knows whether
+# plain http is in play.
+_scheme: contextvars.ContextVar[str] = contextvars.ContextVar("mcpgw_scheme", default="https")
+
+
+class _SafeBackend(httpcore2.AsyncNetworkBackend):
+    def __init__(self, policy: NetPolicy):
+        self._policy = policy
+        self._inner = httpcore2.AnyIOBackend()
+
+    async def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+        host_s = host.decode() if isinstance(host, bytes) else host
+        self._policy.check_name(host_s)
+        addrs = await self._policy.resolve(host_s, port)
+        scheme = _scheme.get()
+        for ip in addrs:  # every address must pass, not just the first
+            self._policy.check_ip(ip, scheme)
+        last: Exception | None = None
+        for ip in addrs:
+            try:
+                return await self._inner.connect_tcp(
+                    str(ip), port, timeout=timeout, local_address=local_address, socket_options=socket_options
+                )
+            except httpcore2.ConnectError as e:  # try the next checked address
+                last = e
+        raise last or httpcore2.ConnectError(f"cannot connect to {host_s}")
+
+    async def connect_unix_socket(self, *a, **kw):
+        raise UnsafeURLError("unix sockets are not allowed")
+
+    async def sleep(self, seconds: float) -> None:
+        await self._inner.sleep(seconds)
+
+
+class SafeTransport(httpx.AsyncHTTPTransport):
+    """An httpx transport that applies the policy to every request and connect."""
+
+    def __init__(self, policy: NetPolicy, proxy: str | None = None, **kw):
+        super().__init__(trust_env=False, proxy=proxy or None, **kw)
+        self._policy = policy
+        self._proxied = bool(proxy)
+        if not proxy:
+            self._pool = httpcore2.AsyncConnectionPool(
+                ssl_context=self._pool._ssl_context,
+                max_connections=100,
+                max_keepalive_connections=20,
+                keepalive_expiry=5.0,
+                network_backend=_SafeBackend(policy),
+            )
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        try:
+            await self._policy.check_url(url)
+        except UnsafeURLError as e:
+            raise httpx.ConnectError(f"refused by network policy: {e}", request=request) from e
+        token = _scheme.set(request.url.scheme)
+        try:
+            return await super().handle_async_request(request)
+        except httpx.ConnectError:
+            raise
+        finally:
+            _scheme.reset(token)
+
+
+def is_policy_refusal(exc: BaseException) -> bool:
+    while exc is not None:
+        if isinstance(exc, UnsafeURLError) or "refused by network policy" in str(exc):
+            return True
+        exc = exc.__cause__ or exc.__context__  # type: ignore[assignment]
+    return False
+
+
+def make_client(policy: NetPolicy, *, timeout: float = 30.0, read_timeout: float | None = 30.0,
+                proxy: str | None = None, follow_redirects: bool = False) -> httpx.AsyncClient:
+    """`read_timeout=None` for the relay, whose SSE streams may idle for long."""
+    return httpx.AsyncClient(
+        transport=SafeTransport(policy, proxy=proxy),
+        timeout=httpx.Timeout(timeout, read=read_timeout),
+        follow_redirects=follow_redirects,
+        max_redirects=5,
+        trust_env=False,
+    )
