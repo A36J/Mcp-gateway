@@ -22,7 +22,7 @@ from pathlib import Path
 import anyio
 import httpx2 as httpx
 
-from .flows import FlowError, Gateway, Store, login, refresh, with_session
+from .flows import FlowError, Gateway, Store, UpstreamAuthRequired, login, refresh, with_session
 
 
 def _jwt(args) -> str:
@@ -94,7 +94,19 @@ def main(argv: list[str] | None = None) -> int:
                     return [t.name for t in (await session.list_tools()).tools]
                 res = await session.call_tool(args.tool, json.loads(args.arguments))
                 return res.model_dump(mode="json", exclude_none=True)
-            print(json.dumps(anyio.run(with_session, gw, sid, cred, run, elicit), indent=2))
+            try:
+                out = anyio.run(with_session, gw, sid, cred, run, elicit)
+            except UpstreamAuthRequired as e:
+                # A rejected token gets one refresh and one retry; otherwise sign in again.
+                if not (e.reason == "rejected" and cred and cred.refresh_token):
+                    raise FlowError(f"{e} Run: mcpgw-cli login {args.server}") from None
+                try:
+                    creds[sid] = cred = refresh(gw, cred)
+                except FlowError as r:
+                    raise FlowError(f"{e} Refresh failed ({r}). Run: mcpgw-cli login {args.server}") from None
+                store.save(creds)
+                out = anyio.run(with_session, gw, sid, cred, run, elicit)
+            print(json.dumps(out, indent=2))
         return 0
     except FlowError as e:
         print(f"error: {e}", file=sys.stderr)

@@ -379,3 +379,60 @@ def test_pin_same_domain_proceeds_and_records(db_url):
         assert (await pool.fetchrow("SELECT sign_in_host FROM servers WHERE id=$1", sid))["sign_in_host"] is None
         await pool.close()
     asyncio.run(go())
+
+
+@pytest.mark.parametrize("flavor", ["v2025-03-26", "v2025-06-18", "v2025-11-25", "v2026-07-28"])
+def test_cli_negotiates_every_revision(gw, flavor):
+    """The reference CLI (SDK Client, auto mode) works against each revision through the gateway."""
+    s = gw.add_manual(f"{gw.upstreams}/none/{flavor}/mcp", "cli-" + flavor[1:].replace("-", ""), {"method": "none"})
+    assert call_echo(gw, s["id"], None, flavor) == flavor
+
+
+def test_cli_elicitation_modern_and_legacy(gw):
+    for flavor in ("v2025-11-25", "v2026-07-28"):
+        s = gw.add_manual(f"{gw.upstreams}/none/{flavor}/mcp", "el-" + flavor[1:].replace("-", ""), {"method": "none"},
+                          tools=("elicit",))
+
+        async def run(client):
+            res = await client.call_tool("elicit", {})
+            return res.content[0].text
+        out = anyio.run(flows.with_session, cli_gateway(gw), s["id"], None, run, lambda m, sch: {"name": "Lin"})
+        assert out == "hello Lin", flavor
+
+
+def test_cli_reports_upstream_auth_required(gw, tmp_path):
+    from mcpgw_cli.main import main
+
+    s = gw.add_manual(f"{gw.upstreams}/apikey/v2025-11-25/mcp", "cli-key", {"method": "api_key", "header": "X-Api-Key",
+                                                                          "scheme": "Key"}, tools=("echo",))
+    jwt = gw.token()
+    store = str(tmp_path / "creds.json")
+    base = ["--gateway", gw.url, "--jwt", jwt, "--store", store]
+    with pytest.raises(flows.UpstreamAuthRequired) as e:
+        anyio.run(flows.with_session, cli_gateway(gw), s["id"], None, lambda c: c.list_tools())
+    assert e.value.reason == "missing"
+    assert main(base + ["login", "cli-key", "--field", "token=wrong"]) == 0
+    assert main(base + ["call", "cli-key", "echo", '{"message": "x"}']) == 1  # rejected, no refresh token
+    assert main(base + ["login", "cli-key", "--field", "token=mock-key-alice"]) == 0
+    assert main(base + ["call", "cli-key", "echo", '{"message": "x"}']) == 0
+
+
+def test_cli_refreshes_rejected_token_and_retries(gw, tmp_path, capsys):
+    import json as _json
+
+    from mcpgw_cli.main import main
+
+    gw.add_manual(f"{gw.upstreams}/oauth/v2025-11-25/mcp", "cli-dcr", {"method": "oauth_dcr"}, tools=("echo",))
+    store = tmp_path / "creds.json"
+    base = ["--gateway", gw.url, "--jwt", gw.token(), "--store", str(store)]
+    assert main(base + ["login", "cli-dcr", "--headless"]) == 0
+    data = _json.loads(store.read_text())
+    (sid,) = data
+    old_refresh = data[sid]["refresh_token"]
+    data[sid]["access_token"] = "garbage"  # the upstream will reject it
+    store.write_text(_json.dumps(data))
+    capsys.readouterr()
+    assert main(base + ["call", "cli-dcr", "echo", '{"message": "after refresh"}']) == 0
+    assert "after refresh" in capsys.readouterr().out
+    data = _json.loads(store.read_text())
+    assert data[sid]["access_token"] != "garbage" and data[sid]["refresh_token"] != old_refresh

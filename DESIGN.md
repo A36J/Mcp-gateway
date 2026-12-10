@@ -222,7 +222,9 @@ Then every MCP request carries `Authorization: Bearer <gateway JWT>` and
 `401 upstream_auth_required` with `reason: rejected`, the client refreshes
 (directly, or through the relay) and retries once, else signs in again. The
 reference CLI (`mcpgw-cli`) implements all of this and checks `state` and the
-RFC 9207 `iss` redirect parameter.
+RFC 9207 `iss` redirect parameter. It connects with the SDK's `Client` in
+`auto` mode (`server/discover` first, then `initialize`), so one client works
+with every revision the gateway relays.
 
 ### 4.4 Token relay (confidential org apps)
 
@@ -378,7 +380,9 @@ refused.
   `server/discover` first, then `initialize`.
 
 Tested against one mock per revision, a mock built on the official SDK, and
-the SDK client through the gateway.
+the SDK client through the gateway in both `legacy` and `auto` modes. In
+`auto` mode against a 2025-only upstream, the SDK receives the gateway's
+`-32022` and falls back to `initialize`, which is the real fallback path.
 
 ## 7. Network safety
 

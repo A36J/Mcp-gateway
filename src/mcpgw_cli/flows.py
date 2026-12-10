@@ -32,6 +32,16 @@ class FlowError(Exception):
     pass
 
 
+class UpstreamAuthRequired(FlowError):
+    """The gateway answered 401 upstream_auth_required."""
+
+    def __init__(self, error: dict[str, Any]):
+        self.error = error
+        auth = error.get("auth") or {}
+        self.reason = auth.get("reason")
+        super().__init__(error.get("message") or "upstream credential required")
+
+
 @dataclass
 class Credential:
     server_id: str
@@ -279,10 +289,15 @@ def login(gw: Gateway, server_id: str, *, api_key_fields: dict[str, str] | None 
 
 async def with_session(gw: Gateway, server_id: str, cred: Credential | None,
                        fn: Callable, elicit: Callable[[str, dict], dict] | None = None) -> Any:
-    """Open an MCP session through the gateway and run `fn(session)`."""
-    from mcp.client.session import ClientSession
-    from mcp.client.streamable_http import streamable_http_client
+    """Open an MCP connection through the gateway and run `fn(client)`.
+
+    Uses the SDK's `Client` in `auto` mode: `server/discover` (2026-07-28)
+    first, falling back to the `initialize` handshake, so one client works with
+    every revision the gateway relays.
+    """
     import mcp_types as types
+    from mcp.client.client import Client
+    from mcp.client.streamable_http import streamable_http_client
 
     headers = gw.headers()
     if cred and cred.method != "none":
@@ -292,11 +307,26 @@ async def with_session(gw: Gateway, server_id: str, cred: Credential | None,
         answer = (elicit or _stdin_elicit)(params.message, getattr(params, "requested_schema", {}) or {})
         return types.ElicitResult(action="accept", content=answer)
 
-    async with httpx.AsyncClient(headers=headers, timeout=60) as http:
-        async with streamable_http_client(f"{gw.url}/mcp/{server_id}", http_client=http) as (read, write, *_):
-            async with ClientSession(read, write, elicitation_callback=on_elicit) as session:
-                await session.initialize()
-                return await fn(session)
+    seen: list[dict[str, Any]] = []
+
+    async def watch(resp: httpx.Response) -> None:
+        # The SDK reports any HTTP error generically; keep the gateway's answer.
+        if resp.status_code == 401 and resp.headers.get("www-authenticate", "").startswith("X-Upstream-Authorization"):
+            await resp.aread()
+            try:
+                seen.append(resp.json()["error"])
+            except (ValueError, KeyError):
+                pass
+
+    async with httpx.AsyncClient(headers=headers, timeout=60, event_hooks={"response": [watch]}) as http:
+        transport = streamable_http_client(f"{gw.url}/mcp/{server_id}", http_client=http)
+        try:
+            async with Client(transport, mode="auto", elicitation_callback=on_elicit, cache=None) as client:
+                return await fn(client)
+        except Exception:
+            if seen:
+                raise UpstreamAuthRequired(seen[0]) from None
+            raise
 
 
 def _stdin_elicit(message: str, schema: dict) -> dict:
