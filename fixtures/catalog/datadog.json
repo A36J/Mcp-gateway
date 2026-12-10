@@ -1,0 +1,35 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "com.datadoghq/datadog",
+  "title": "Datadog",
+  "description": "Query metrics, logs, monitors and incidents.",
+  "version": "1.0.0",
+  "remotes": [{
+    "type": "streamable-http",
+    "url": "https://mcp.{site}/v1/mcp",
+    "variables": {"site": {"description": "The site your Datadog account lives on.", "isRequired": true,
+      "choices": ["datadoghq.com", "us3.datadoghq.com", "us5.datadoghq.com", "datadoghq.eu", "ap1.datadoghq.com", "ap2.datadoghq.com", "uk1.datadoghq.com"]}}
+  }],
+  "_meta": {"ai.greenlight/recipe": {
+    "schema": 2,
+    "id": "datadog",
+    "inputs": {"site": {"label": "Datadog site", "help": "The domain in your Datadog URL.", "choices": {
+      "datadoghq.com": {"label": "US1 (app.datadoghq.com)", "sets": {"sign_in_host": "app.datadoghq.com"}},
+      "us3.datadoghq.com": {"label": "US3 (us3.datadoghq.com)", "sets": {"sign_in_host": "us3.datadoghq.com"}},
+      "us5.datadoghq.com": {"label": "US5 (us5.datadoghq.com)", "sets": {"sign_in_host": "us5.datadoghq.com"}},
+      "datadoghq.eu": {"label": "EU (app.datadoghq.eu)", "sets": {"sign_in_host": "app.datadoghq.eu"}},
+      "ap1.datadoghq.com": {"label": "AP1 (ap1.datadoghq.com)", "sets": {"sign_in_host": "ap1.datadoghq.com"}},
+      "ap2.datadoghq.com": {"label": "AP2 (ap2.datadoghq.com)", "sets": {"sign_in_host": "ap2.datadoghq.com"}},
+      "uk1.datadoghq.com": {"label": "UK1 (uk1.datadoghq.com)", "sets": {"sign_in_host": "uk1.datadoghq.com"}}}}},
+    "sign_in_host": "{sign_in_host}",
+    "auth": [
+      {"method": "oauth_dcr", "scopes": []},
+      {"method": "api_key", "header": "Authorization", "scheme": "Bearer",
+       "fields": [{"key": "token", "label": "Personal access token", "secret": true}],
+       "help": "Create a personal access token in your Datadog personal settings.",
+       "prerequisites": "An org admin must turn on MCP Access, and your role needs mcp_read (mcp_write for tools that change things)."}
+    ],
+    "read_tools": [],
+    "tags": ["datadog"]
+  }}
+}

@@ -1,0 +1,8 @@
+MCP Gateway
+Copyright 2026 the MCP Gateway authors.
+
+This product depends on the Model Context Protocol Python SDK (MIT licence).
+Design ideas were taken from, but no code was copied from:
+  IBM ContextForge (Apache-2.0), LiteLLM (MIT), Obot (Apache-2.0),
+  stacklok/toolhive-registry-server (Apache-2.0), docker/mcp-gateway (MIT),
+  modelcontextprotocol/registry (MIT).

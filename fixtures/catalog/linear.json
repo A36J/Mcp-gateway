@@ -1,0 +1,21 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "app.linear/linear",
+  "title": "Linear",
+  "description": "Find, create and update Linear issues and projects.",
+  "version": "1.0.0",
+  "remotes": [{"type": "streamable-http", "url": "https://mcp.linear.app/mcp"}],
+  "_meta": {"ai.greenlight/recipe": {
+    "schema": 2,
+    "id": "linear",
+    "sign_in_host": "mcp.linear.app",
+    "auth": [
+      {"method": "oauth_dcr", "scopes": []},
+      {"method": "api_key", "header": "Authorization", "scheme": "Bearer",
+       "fields": [{"key": "token", "label": "Linear API key", "secret": true}],
+       "help": "Create a personal API key in Linear under Settings, Security & access. A key with only the Read permission keeps the tools read-only."}
+    ],
+    "read_tools": [],
+    "tags": ["linear"]
+  }}
+}

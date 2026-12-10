@@ -1,0 +1,29 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "com.github/github",
+  "title": "GitHub",
+  "description": "Repositories, issues, pull requests and Actions.",
+  "version": "1.0.0",
+  "websiteUrl": "https://github.com/github/github-mcp-server",
+  "remotes": [{
+    "type": "streamable-http",
+    "url": "https://api.githubcopilot.com/mcp/{toolset}",
+    "variables": {"toolset": {"description": "Blank for GitHub's default toolsets, or x/<name> for one toolset (e.g. x/actions).", "default": "", "isRequired": false}}
+  }],
+  "_meta": {"ai.greenlight/recipe": {
+    "schema": 2,
+    "id": "github",
+    "inputs": {"toolset": {"label": "Toolset", "pattern": "^(x/[a-z_]+)?$", "placeholder": "x/actions"}},
+    "sign_in_host": "github.com",
+    "auth": [
+      {"method": "oauth_org_app", "client": "confidential", "scopes": [],
+       "help": "Create a GitHub OAuth App or GitHub App in your org. GitHub has no DCR and requires the client secret at the token endpoint even with PKCE. Loopback callbacks registered as http://127.0.0.1/callback accept any port."},
+      {"method": "api_key", "header": "Authorization", "scheme": "Bearer",
+       "fields": [{"key": "token", "label": "Personal access token", "secret": true}],
+       "help": "A fine-grained personal access token from github.com/settings/personal-access-tokens, with read access to the repositories you want to use.",
+       "prerequisites": "Organizations that restrict personal access tokens must approve the token."}
+    ],
+    "read_tools": [],
+    "tags": ["github"]
+  }}
+}

@@ -1,0 +1,19 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "com.slack/slack",
+  "title": "Slack",
+  "description": "Search channels and messages, and post to Slack.",
+  "version": "1.0.0",
+  "remotes": [{"type": "streamable-http", "url": "https://mcp.slack.com/mcp"}],
+  "_meta": {"ai.greenlight/recipe": {
+    "schema": 2,
+    "id": "slack",
+    "sign_in_host": "slack.com",
+    "auth": [
+      {"method": "oauth_org_app", "client": "confidential", "scopes": [],
+       "help": "Slack has no DCR and its token endpoint accepts client_secret_post only. Only Marketplace-published or internal Slack apps may use MCP."}
+    ],
+    "read_tools": [],
+    "tags": ["slack"]
+  }}
+}

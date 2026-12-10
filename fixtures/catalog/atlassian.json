@@ -1,0 +1,23 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "com.atlassian/atlassian",
+  "title": "Atlassian (Jira, Confluence, Compass)",
+  "description": "Jira, Confluence and Compass: search, read and update issues and pages.",
+  "version": "1.0.0",
+  "remotes": [{"type": "streamable-http", "url": "https://mcp.atlassian.com/v2/mcp"}],
+  "_meta": {"ai.greenlight/recipe": {
+    "schema": 2,
+    "id": "atlassian",
+    "sign_in_host": "auth.atlassian.com",
+    "auth": [
+      {"method": "oauth_dcr", "scopes": []},
+      {"method": "api_key", "header": "Authorization", "scheme": "Basic",
+       "fields": [{"key": "email", "label": "Atlassian account email", "secret": false},
+                  {"key": "token", "label": "API token", "secret": true}],
+       "help": "Create an API token WITH SCOPES (a classic token lists tools but cannot call them) at id.atlassian.com/manage-profile/security/api-tokens.",
+       "prerequisites": "An Atlassian organization admin must allow API-token authentication for the Rovo MCP server."}
+    ],
+    "read_tools": [],
+    "tags": ["atlassian", "jira", "confluence"]
+  }}
+}
