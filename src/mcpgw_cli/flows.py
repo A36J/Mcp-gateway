@@ -55,6 +55,9 @@ class Credential:
     relay_refresh_url: str | None = None
     resource: str | None = None
     scope: str | None = None
+    # The authorization server that issued these credentials. They are never
+    # used with another one (2026-07-28, SEP-2352).
+    issuer: str | None = None
 
     def header_value(self) -> str:
         if self.value:
@@ -203,9 +206,12 @@ def oauth_login(gw: Gateway, server_id: str, info: dict[str, Any], *, headless: 
     client_id = o.get("client_id")
     if method == "oauth_dcr":
         redirect_uri = redirect_uri or "http://127.0.0.1:8765/callback"
+        # application_type is required since 2026-07-28 (SEP-837): a CLI on a
+        # loopback redirect is a native app.
         r = http.post(o["registration_endpoint"], json={
-            "client_name": "mcpgw-cli", "redirect_uris": [redirect_uri], "grant_types": ["authorization_code", "refresh_token"],
-            "response_types": ["code"], "token_endpoint_auth_method": "none"})
+            "client_name": "mcpgw-cli", "application_type": "native", "redirect_uris": [redirect_uri],
+            "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"],
+            "token_endpoint_auth_method": "none"})
         if r.status_code not in (200, 201):
             raise FlowError(f"registration failed: {r.status_code} {r.text}")
         client_id = r.json()["client_id"]
@@ -242,7 +248,8 @@ def oauth_login(gw: Gateway, server_id: str, info: dict[str, Any], *, headless: 
         server_id=server_id, method=method, access_token=tok["access_token"], refresh_token=tok.get("refresh_token"),
         expires_at=time.time() + tok["expires_in"] if tok.get("expires_in") else None, client_id=client_id,
         token_endpoint=None if relay else o["token_endpoint"],
-        relay_refresh_url=relay["refresh_url"] if relay else None, resource=o["resource"], scope=o.get("scope"))
+        relay_refresh_url=relay["refresh_url"] if relay else None, resource=o["resource"], scope=o.get("scope"),
+        issuer=o["issuer"])
 
 
 def _token_response(r: httpx.Response) -> dict[str, Any]:
@@ -258,6 +265,10 @@ def _token_response(r: httpx.Response) -> dict[str, Any]:
 def refresh(gw: Gateway, cred: Credential) -> Credential:
     if not cred.refresh_token:
         raise FlowError("no refresh token; sign in again")
+    if cred.issuer:
+        current = (gw.connection_info(cred.server_id)["auth"].get("oauth") or {}).get("issuer")
+        if current and current.rstrip("/") != cred.issuer.rstrip("/"):
+            raise FlowError(f"the authorization server changed ({cred.issuer} -> {current}); sign in again")
     if cred.relay_refresh_url:
         r = gw.http.post(cred.relay_refresh_url, json={"refresh_token": cred.refresh_token}, headers=gw.headers())
     else:

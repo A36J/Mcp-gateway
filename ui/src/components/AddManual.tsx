@@ -8,7 +8,7 @@ import { ErrorBox } from "./common";
 function optionsFrom(d: DetectResult): MethodOption[] {
   return d.methods.map((m) => ({
     method: m.method, usable: m.usable, reason: m.reason, clients: m.clients,
-    header: m.defaults?.header, scheme: m.defaults?.scheme, fields: m.defaults?.fields, help: m.note ?? null,
+    header: m.defaults?.header, scheme: m.defaults?.scheme, fields: m.defaults?.fields, help: m.note ?? m.deprecated ?? null,
   }));
 }
 

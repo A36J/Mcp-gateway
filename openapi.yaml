@@ -355,6 +355,11 @@ paths:
         envelope) pass through; `server/discover` to an upstream that does not speak 2026-07-28 answers -32022 with
         the handshake revisions, so the client falls back to `initialize`. An unknown 2026-style version answers -32022.
 
+        2026-07-28 requests must carry `MCP-Protocol-Version` (equal to `_meta` `io.modelcontextprotocol/protocolVersion`),
+        `Mcp-Method`, and `Mcp-Name` for `tools/call`, `resources/read` and `prompts/get` (Base64 sentinel form decoded).
+        Otherwise the gateway answers 400 with JSON-RPC -32020 (HeaderMismatch) before contacting the upstream.
+        `subscriptions/listen` streams are relayed like any other SSE response.
+
         Filtering: `tools/list` results omit tools not on the allow-list; `tools/call` for such a tool answers
         JSON-RPC -32602 with `data.reason = "tool_not_allowed"`.
       requestBody:
@@ -363,7 +368,7 @@ paths:
       responses:
         "200": { description: "JSON-RPC response, as `application/json` or `text/event-stream`" }
         "202": { description: Accepted (notification or response) }
-        "400": { description: "JSON-RPC error, e.g. -32022 or -32020 (2026-07-28 status mapping)" }
+        "400": { description: "JSON-RPC error: -32022 (unsupported version), -32020 (header mismatch), -32600" }
         "401":
           description: |
             Either the gateway JWT is missing or invalid (`WWW-Authenticate: Bearer ... resource_metadata=...`), or the
@@ -677,6 +682,7 @@ components:
               usable: { type: boolean }
               reason: { type: [string, "null"] }
               clients: { type: array, items: { enum: [public, confidential] } }
+              deprecated: { type: string, description: "Set on oauth_dcr: DCR is deprecated since MCP 2026-07-28 in favour of CIMD." }
               defaults: { type: object }
         suggested_method: { $ref: "#/components/schemas/AuthMethod" }
     ConnectionInfo:

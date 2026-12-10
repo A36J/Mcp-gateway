@@ -449,8 +449,11 @@ def evaluate_methods(conn: ConnectResult, oauth: OAuthDiscovery | None, oauth_er
 
     out.append(oauth_option("oauth_cimd", bool(asm and asm.cimd_supported),
                             "the authorization server does not support Client ID Metadata Documents"))
-    out.append(oauth_option("oauth_dcr", bool(asm and asm.registration_endpoint),
-                            "the authorization server has no registration_endpoint (no DCR)"))
+    dcr = oauth_option("oauth_dcr", bool(asm and asm.registration_endpoint),
+                       "the authorization server has no registration_endpoint (no DCR)")
+    # Deprecated in 2026-07-28 in favour of CIMD; still offered for servers without CIMD.
+    dcr["deprecated"] = "DCR is deprecated since MCP 2026-07-28; prefer CIMD where the server supports it"
+    out.append(dcr)
     public_ok = bool(asm and "none" in asm.token_endpoint_auth_methods)
     out.append(oauth_option("oauth_org_app", True, "", clients=["public", "confidential"] if public_ok else ["confidential"]))
     out.append({"method": "api_key", "usable": True, "reason": None,

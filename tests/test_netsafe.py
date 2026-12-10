@@ -220,3 +220,19 @@ def test_relay_refuses_upstream_that_now_resolves_to_loopback(strict_gw, db_url)
     r = strict_gw.http.post(f"/mcp/{sid}", json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
                             headers={**strict_gw.user_headers(), "Accept": "application/json, text/event-stream"})
     assert r.status_code == 502 and "network policy" in r.json()["error"]["message"]
+
+
+def test_redirect_to_link_local_refused_always_runs():
+    """Same check as above without needing a private interface: loopback is
+    allowed for the test server, and the redirect target (metadata IP) is not."""
+    async def redirect(_):
+        return RedirectResponse("http://169.254.169.254/latest/meta-data", status_code=302)
+    app = Starlette(routes=[Route("/r", redirect), Route("/mcp", redirect, methods=["POST"])])
+    with ServerThread(app) as srv:
+        p = NetPolicy(allow_loopback=True)
+
+        async def go():
+            async with make_client(p, follow_redirects=True) as c:
+                await c.get(srv.url + "/r")
+        with pytest.raises(httpx.ConnectError, match="link-local"):
+            anyio.run(go)

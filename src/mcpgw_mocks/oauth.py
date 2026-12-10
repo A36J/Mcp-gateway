@@ -127,9 +127,14 @@ def create_app(public_url: str | None = None, *, allow_http_cimd: bool = True,
         uris = body.get("redirect_uris")
         if not isinstance(uris, list) or not uris:
             return JSONResponse({"error": "invalid_redirect_uri"}, 400)
+        if body.get("application_type") not in ("native", "web"):
+            # Required of MCP clients since 2026-07-28 (SEP-837).
+            return JSONResponse({"error": "invalid_client_metadata",
+                                 "error_description": "application_type must be native or web"}, 400)
         cid = "dcr-" + secrets.token_hex(8)
         clients[cid] = {"secret": None, "redirect_uris": uris, "auth": ["none"]}
         return JSONResponse({"client_id": cid, "redirect_uris": uris, "token_endpoint_auth_method": "none",
+                             "application_type": body["application_type"],
                              "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"]}, 201)
 
     async def client_for(client_id: str) -> dict[str, Any] | None:

@@ -52,13 +52,14 @@ Ideas taken from the references:
   key.
 
 **Source of the protocol facts.** `modelcontextprotocol.io` was blocked by
-this build environment's network policy. The 2026-07-28 behaviour (stateless
-per-request envelope, `server/discover`, the `Mcp-Method`/`Mcp-Name` headers,
-the `-32022` unsupported-version error, `InputRequiredResult` in place of
-server-to-client requests) is taken from the official Python SDK 2.3.0
-(`mcp_types.version`, `mcp.client._probe`, `mcp.server._streamable_http_modern`),
-which implements that revision. Check against the published spec before
-production.
+this build environment's network policy. The build first took the 2026-07-28
+behaviour from the official Python SDK 2.3.0. It was then checked against the
+published spec in the `modelcontextprotocol/modelcontextprotocol` repository
+(`docs/specification/2026-07-28/`, `schema/2026-07-28/schema.ts`): the
+changelog, Streamable HTTP (request metadata headers, server validation,
+backward compatibility), versioning (era detection, compatibility matrix),
+`server/discover`, MRTR and `subscriptions/listen`. §6 cites the sections
+the gateway relies on.
 
 ## 2. Architecture
 
@@ -222,7 +223,11 @@ Then every MCP request carries `Authorization: Bearer <gateway JWT>` and
 `401 upstream_auth_required` with `reason: rejected`, the client refreshes
 (directly, or through the relay) and retries once, else signs in again. The
 reference CLI (`mcpgw-cli`) implements all of this and checks `state` and the
-RFC 9207 `iss` redirect parameter. It connects with the SDK's `Client` in
+RFC 9207 `iss` redirect parameter (a MUST since 2026-07-28). It sends
+`application_type: native` when it registers with DCR (SEP-837), and keys
+its stored credentials to the issuer that granted them: it refuses to refresh
+them against a different authorization server and asks the user to sign in
+again (SEP-2352). It connects with the SDK's `Client` in
 `auto` mode (`server/discover` first, then `initialize`), so one client works
 with every revision the gateway relays.
 
@@ -379,6 +384,44 @@ refused.
 - The gateway's own probes (Detect, live tool lists) do the same: they try
   `server/discover` first, then `initialize`.
 
+**2026-07-28 request headers** (Streamable HTTP, "Request Metadata" and
+"Server Validation"). The gateway enforces policy on the body (the tool
+allow-list), while the upstream or another intermediary may route on the
+mirrored headers. So it validates them itself before forwarding: it checks
+that `MCP-Protocol-Version` is present and equals `_meta`
+`io.modelcontextprotocol/protocolVersion`, that `Mcp-Method` equals
+`method`, and that `Mcp-Name` equals `params.name` / `params.uri` for
+`tools/call`, `resources/read` and `prompts/get`. `Mcp-Name` is compared
+after decoding the `=?base64?…?=` sentinel form, so an encoded name cannot
+bypass the allow-list. Failures get 400 with `-32020` (HeaderMismatch).
+Batches do not exist in 2026-07-28 and are refused.
+
+**Era detection** (Versioning, "Backward Compatibility with
+Initialization-Based Versions"; Streamable HTTP, "Backward Compatibility"). A
+client falls back to `initialize` only when a 4xx body is *not* a recognised
+modern error. A recognised `-32022` tells it to retry with a version from
+`supported`. The gateway acts as a dual-era server in front of each upstream:
+for a 2025-only upstream it answers `server/discover` with `-32022` and
+`supported` = the 2025 revisions, which is the shape a dual-era server returns
+(the spec's own example lists `2025-11-25` in `supported`). The client picks
+2025-11-25 and uses `initialize`. The SDK client does this through the
+gateway, as the tests show.
+
+**Streams.** `subscriptions/listen` (which replaces the GET stream in
+2026-07-28) is a POST with a long-lived SSE response, relayed like any other.
+Request-scoped notifications stay on their request's stream. The gateway
+sends `X-Accel-Buffering: no` on every SSE response, and passes standalone
+keep-alive comment lines (`:\r\n`) on at once rather than waiting for an
+event boundary. Closing a response stream is cancellation in 2026-07-28: when
+the client goes away, the gateway closes the upstream stream. `Last-Event-ID`
+is forwarded only for 2025 sessions; 2026-07-28 has no resumability.
+
+**Removed in 2026-07-28** and therefore only relayed, never generated, for
+2025 sessions: `Mcp-Session-Id`, the GET stream, server-to-client requests on
+SSE (replaced by `InputRequiredResult`), `ping`, `logging/setLevel`. The
+audit log records `input_required` for an interim MRTR result. The retry is a
+new `tools/call` with its own audit row.
+
 Tested against one mock per revision, a mock built on the official SDK, and
 the SDK client through the gateway in both `legacy` and `auto` modes. In
 `auto` mode against a 2025-only upstream, the SDK receives the gateway's
@@ -477,6 +520,10 @@ schema in `modelcontextprotocol/registry` at the spike.
 - **Gateway endpoint per server:** `/mcp/{server_id}` (UUID, stable across
   renames). The registry name is `<MCPGW_REGISTRY_NAMESPACE>/<slug>`, and the
   registry exposes one version per server.
+- **DCR is deprecated** in 2026-07-28 in favour of CIMD. It stays in the
+  dropdown, because three of the five fixtures (Datadog, Linear, Atlassian)
+  offer only DCR among OAuth methods. Detect marks it deprecated, and the
+  suggestion order already prefers CIMD.
 - **Admins are users too:** admin rights do not grant access to servers;
   only group grants do.
 - **Not-granted servers answer 404**, not 403, so server ids cannot be probed.
@@ -502,6 +549,12 @@ schema in `modelcontextprotocol/registry` at the spike.
 
 ## 11. Known limits
 
+- **Era caching per origin.** The spec says clients SHOULD cache a server's
+  era per HTTP origin. Every gateway endpoint shares one origin, but the
+  upstreams behind them can be in different eras. A client that caches "this
+  origin is 2025-only" after talking to one endpoint could then fail on an
+  endpoint whose upstream speaks only 2026-07-28. Clients built for this
+  gateway should cache the era per endpoint URL. See open question 4.
 - **No cross-era translation.** A client that speaks only 2025 revisions
   cannot use an upstream that speaks only 2026-07-28, and the reverse holds
   too. The client gets a clear version error. See open question 1.
@@ -540,9 +593,12 @@ schema in `modelcontextprotocol/registry` at the spike.
 3. **Revoking user sessions on group removal.** Grants are checked on every
    request from the JWT, so removal takes effect when the JWT expires. Is the
    issuer's token lifetime short enough, or do we need introspection?
-4. **Spec check.** The 2026-07-28 behaviour was taken from the official Python
-   SDK 2.3.0 because modelcontextprotocol.io was unreachable from the build
-   environment. Confirm it against the published spec, in particular the
-   `-32022` fallback rule and `Mcp-Name` handling.
+4. **One origin, many eras.** Clients SHOULD cache a server's era per HTTP
+   origin, but all gateway endpoints share one origin. Options: (a) document
+   that Greenlight's client caches per endpoint URL (no cost, but third-party
+   clients may still cache per origin); (b) give each server its own host
+   name (`<slug>.mcp-gateway.example.com`), which needs wildcard DNS and TLS;
+   (c) make every endpoint look dual-era by translating (open question 1).
+   Recommendation: (a) now, (b) if third-party clients matter.
 5. **Audit retention.** How long should audit rows be kept, and should they be
    exported? Nothing prunes them today.

@@ -436,3 +436,13 @@ def test_cli_refreshes_rejected_token_and_retries(gw, tmp_path, capsys):
     assert "after refresh" in capsys.readouterr().out
     data = _json.loads(store.read_text())
     assert data[sid]["access_token"] != "garbage" and data[sid]["refresh_token"] != old_refresh
+
+
+def test_cli_credentials_bound_to_issuer(gw):
+    s = oauth_server(gw, "bound", {"method": "oauth_dcr"})
+    cg = cli_gateway(gw)
+    cred = flows.login(cg, s["id"], headless=True)
+    assert cred.issuer.endswith("/as/main")
+    cred.issuer = "https://another-as.example.com"
+    with pytest.raises(flows.FlowError, match="authorization server changed"):
+        flows.refresh(cg, cred)

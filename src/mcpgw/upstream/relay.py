@@ -225,6 +225,19 @@ class Relay:
         version = hdr_version or meta_version
         ctx = CallContext(principal, server, version, modern)
 
+        if modern:
+            if batch:
+                return _jsonrpc_reply(P.error(None, -32600, "2026-07-28 has no JSON-RPC batches"), modern=True,
+                                      status=400)
+            if P.is_request(msgs[0]):
+                problem = P.check_modern_headers(request.headers, msgs[0])
+                if problem:
+                    if msgs[0].get("method") == "tools/call":
+                        ctx.pending[msgs[0]["id"]] = _Pending("tools/call", time.monotonic(),
+                                                              tool=str((msgs[0].get("params") or {}).get("name")))
+                        await self._audit(ctx, msgs[0]["id"], "denied", error=problem)
+                    return _jsonrpc_reply(P.error(msgs[0]["id"], P.HEADER_MISMATCH, problem), modern=True)
+
         # 2026-07-28 requests name their version; an unknown one is refused
         # with the versions the gateway serves.
         if modern or (hdr_version and hdr_version not in P.SUPPORTED_VERSIONS and not _has_initialize(msgs)):
@@ -252,11 +265,7 @@ class Relay:
                 name = params.get("name")
                 ctx.pending[m["id"]].tool = name if isinstance(name, str) else "?"
                 ctx.pending[m["id"]].arguments = params.get("arguments")
-                hdr_name = request.headers.get(P.H_NAME)
-                if modern and hdr_name is not None and hdr_name != name:
-                    refusals.append(P.error(m["id"], P.HEADER_MISMATCH,
-                                            "Mcp-Name header does not match the request body's 'name'"))
-                elif name not in allowed:
+                if name not in allowed:
                     refusals.append(P.error(m["id"], P.INVALID_PARAMS, f"Tool not allowed: {name}",
                                             {"reason": "tool_not_allowed", "tool": name}))
         if refusals:
@@ -318,7 +327,9 @@ class Relay:
         ctype = resp.headers.get("content-type", "")
 
         if "text/event-stream" in ctype and status == 200:
-            return StreamingResponse(self._stream(resp, ctx), status_code=200, headers=out_headers,
+            # X-Accel-Buffering: reverse proxies must not buffer SSE (spec SHOULD).
+            return StreamingResponse(self._stream(resp, ctx), status_code=200,
+                                     headers={**out_headers, "X-Accel-Buffering": "no"},
                                      media_type="text/event-stream")
 
         data = await resp.aread()

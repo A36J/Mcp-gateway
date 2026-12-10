@@ -123,10 +123,15 @@ async def parse_sse(chunks: AsyncIterator[bytes]) -> AsyncIterator[SSEEvent]:
                     yield ev
                 ev, data_lines, seen = SSEEvent(), [], False
                 continue
-            seen = True
             if line.startswith(":"):
-                ev.comments.append(line[1:])
+                if not seen:
+                    # A standalone comment (e.g. a keep-alive): pass it on now,
+                    # without waiting for a blank line that may never come.
+                    yield SSEEvent(comments=[line[1:]])
+                else:
+                    ev.comments.append(line[1:])
                 continue
+            seen = True
             name, _, value = line.partition(":")
             if value.startswith(" "):
                 value = value[1:]
@@ -141,3 +146,65 @@ async def parse_sse(chunks: AsyncIterator[bytes]) -> AsyncIterator[SSEEvent]:
     if seen:
         ev.data = "\n".join(data_lines)
         yield ev
+
+
+# ---------------------------------------------------------------------------
+# 2026-07-28 standard request headers (Streamable HTTP §Request Metadata)
+# ---------------------------------------------------------------------------
+
+# Methods whose name (or URI) is mirrored in Mcp-Name, and the body field.
+NAME_BEARING = {"tools/call": "name", "resources/read": "uri", "prompts/get": "name"}
+_B64_PREFIX, _B64_SUFFIX = "=?base64?", "?="
+
+
+def decode_header_value(value: str) -> str:
+    """Undo the `=?base64?...?=` sentinel encoding. Raises ValueError if malformed."""
+    import base64
+    import binascii
+
+    if value.startswith(_B64_PREFIX) and value.endswith(_B64_SUFFIX) and len(value) >= len(_B64_PREFIX) + len(_B64_SUFFIX):
+        try:
+            return base64.b64decode(value[len(_B64_PREFIX):-len(_B64_SUFFIX)], validate=True).decode("utf-8")
+        except (binascii.Error, UnicodeDecodeError) as e:
+            raise ValueError("malformed Base64 header value") from e
+    return value
+
+
+def _header_safe(value: str) -> bool:
+    return all(c == "\t" or 0x20 <= ord(c) <= 0x7E for c in value)
+
+
+def check_modern_headers(headers: Any, msg: dict[str, Any]) -> str | None:
+    """Validate the mirrored headers of a 2026-07-28 request. Returns an error message or None.
+
+    The gateway enforces policy (the tool allow-list) on the body, and the
+    upstream or another intermediary may route on the headers, so the two
+    must agree (the spec's HeaderMismatch rule, -32020).
+    """
+    version = headers.get(H_VERSION)
+    method = headers.get(H_METHOD)
+    for label, value in ((H_VERSION, version), (H_METHOD, method), (H_NAME, headers.get(H_NAME))):
+        if value is not None and not _header_safe(value):
+            return f"{label} header has invalid characters"
+    if version is None:
+        return "MCP-Protocol-Version header is required"
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+    meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+    if meta.get(PROTOCOL_VERSION_META_KEY) != version:
+        return "MCP-Protocol-Version header does not match _meta io.modelcontextprotocol/protocolVersion"
+    if method is None:
+        return "Mcp-Method header is required"
+    if method != msg.get("method"):
+        return "Mcp-Method header does not match the request body's method"
+    field_name = NAME_BEARING.get(method)
+    if field_name:
+        raw = headers.get(H_NAME)
+        if raw is None:
+            return f"Mcp-Name header is required for {method}"
+        try:
+            name = decode_header_value(raw)
+        except ValueError as e:
+            return f"Mcp-Name header: {e}"
+        if name != params.get(field_name):
+            return f"Mcp-Name header does not match the request body's {field_name!r}"
+    return None

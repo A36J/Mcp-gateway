@@ -333,15 +333,17 @@ def create_app(*, as_url: str | None = None, api_keys: list[str] | None = None,
                 e["data"] = data
             return JSONResponse({"jsonrpc": "2.0", "id": rid, "error": e}, status)
 
-        meta_v = (params.get("_meta") or {}).get("io.modelcontextprotocol/protocolVersion")
-        hv = request.headers.get("mcp-protocol-version")
-        if method == "initialize" or meta_v != MODERN or hv != MODERN:
-            return err(-32022, "Unsupported protocol version", 400,
-                       {"supported": [MODERN], "requested": meta_v or (params.get("protocolVersion"))})
-        if request.headers.get("mcp-method") != method:
-            return err(-32020, "Mcp-Method header does not match the body", 400)
-        if method == "tools/call" and request.headers.get("mcp-name") not in (None, params.get("name")):
-            return err(-32020, "Mcp-Name header does not match the body", 400)
+        if method == "initialize":
+            # A modern-only server names its versions in the initialize error.
+            return err(-32022, "Unsupported protocol version: this server speaks only 2026-07-28", 400,
+                       {"supported": [MODERN], "requested": params.get("protocolVersion")})
+        # The official SDK's validation ladder: envelope, mirrored headers, version.
+        from mcp.shared.inbound import InboundLadderRejection, classify_inbound_request
+
+        verdict = classify_inbound_request(m, headers={k.lower(): v for k, v in request.headers.items()},
+                                           supported_modern_versions=[MODERN])
+        if isinstance(verdict, InboundLadderRejection):
+            return err(verdict.code, verdict.message, 400, verdict.data)
 
         def ok(result: dict) -> JSONResponse:
             return JSONResponse({"jsonrpc": "2.0", "id": rid, "result": {"resultType": "complete", **result}})
@@ -352,6 +354,21 @@ def create_app(*, as_url: str | None = None, api_keys: list[str] | None = None,
                        "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "mock-2026-07-28", "version": "1.0.0"}}})
         if method == "tools/list":
             return ok({"tools": _tools(MODERN, False), "ttlMs": 0, "cacheScope": "private"})
+        if method == "subscriptions/listen":
+            wanted = params.get("notifications") or {}
+
+            async def listen():
+                sub = {"io.modelcontextprotocol/subscriptionId": rid}
+                granted = {k: True for k in ("toolsListChanged",) if wanted.get(k)}
+                yield _sse({"jsonrpc": "2.0", "method": "notifications/subscriptions/acknowledged",
+                            "params": {"notifications": granted, "_meta": sub}})
+                if granted:
+                    await asyncio.sleep(0.05)
+                    yield _sse({"jsonrpc": "2.0", "method": "notifications/tools/list_changed", "params": {"_meta": sub}})
+                while True:  # stays open until the client closes it
+                    await asyncio.sleep(15)
+                    yield b":\r\n"
+            return StreamingResponse(listen(), media_type="text/event-stream")
         if method == "resources/list":
             return ok({"resources": [{"uri": "mock://readme", "name": "readme"}], "ttlMs": 0, "cacheScope": "private"})
         if method != "tools/call":

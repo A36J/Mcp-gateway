@@ -7,7 +7,7 @@ import time
 import pytest
 
 from conftest import gateway_settings, run_gateway
-from mcpclient import MODERN, RawClient
+from mcpclient import MODERN, RawClient, parse_sse
 
 HANDSHAKE = ["2025-03-26", "2025-06-18", "2025-11-25"]
 
@@ -330,3 +330,86 @@ def test_audit_records_calls_without_arguments(gw):
     assert "secret-arg" not in str(items)
     r = gw.http.get("/api/admin/audit", headers=gw.user_headers())
     assert r.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# 2026-07-28 header rules (Streamable HTTP §Request Metadata)
+# ---------------------------------------------------------------------------
+
+
+def _modern_body(method, params=None, rid=1):
+    p = dict(params or {})
+    p["_meta"] = {"io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {},
+                  "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "1"}}
+    return {"jsonrpc": "2.0", "id": rid, "method": method, "params": p}
+
+
+@pytest.mark.parametrize("headers,why", [
+    ({"Mcp-Method": "tools/call", "Mcp-Name": "echo"}, "MCP-Protocol-Version header is required"),
+    ({"MCP-Protocol-Version": MODERN, "Mcp-Name": "echo"}, "Mcp-Method header is required"),
+    ({"MCP-Protocol-Version": MODERN, "Mcp-Method": "tools/call"}, "Mcp-Name header is required"),
+    ({"MCP-Protocol-Version": MODERN, "Mcp-Method": "tools/list", "Mcp-Name": "echo"}, "Mcp-Method header does not match"),
+    ({"MCP-Protocol-Version": "2025-11-25", "Mcp-Method": "tools/call", "Mcp-Name": "echo"}, "does not match _meta"),
+    ({"MCP-Protocol-Version": MODERN, "Mcp-Method": "tools/call", "Mcp-Name": "=?base64?not base64?="}, "malformed"),
+])
+def test_modern_header_validation(gw, upstream_log, headers, why):
+    s = none_server(gw, "2026-07-28", tools=("echo",))
+    r = gw.http.post(f"/mcp/{s['id']}", json=_modern_body("tools/call", {"name": "echo", "arguments": {}}),
+                     headers={**gw.user_headers(), "Accept": "application/json, text/event-stream", **headers})
+    assert r.status_code == 400, r.text
+    assert r.json()["error"]["code"] == -32020 and why in r.json()["error"]["message"]
+    assert not [e for e in upstream_log() if "2026" in e["path"]]  # refused before the upstream
+
+
+def test_modern_base64_mcp_name_is_decoded(gw):
+    s = none_server(gw, "2026-07-28", tools=("echo",))
+    headers = {**gw.user_headers(), "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": MODERN,
+               "Mcp-Method": "tools/call", "Mcp-Name": "=?base64?ZWNobw==?="}
+    r = gw.http.post(f"/mcp/{s['id']}", json=_modern_body("tools/call", {"name": "echo", "arguments": {"message": "b64"}}),
+                     headers=headers)
+    assert r.status_code == 200, r.text
+    assert r.json()["result"]["content"][0]["text"] == "b64"
+    # Encoding cannot smuggle a disallowed tool past the allow-list.
+    headers["Mcp-Name"] = "=?base64?ZGFuZ2Vy?="  # "danger"
+    r = gw.http.post(f"/mcp/{s['id']}", json=_modern_body("tools/call", {"name": "danger", "arguments": {}}),
+                     headers=headers)
+    assert r.json()["error"]["data"]["reason"] == "tool_not_allowed"
+
+
+def test_modern_subscriptions_listen_passthrough(gw):
+    """subscriptions/listen (which replaces the GET stream) streams through the gateway."""
+    s = none_server(gw, "2026-07-28", tools=("echo",))
+    headers = {**gw.user_headers(), "Accept": "application/json, text/event-stream", "MCP-Protocol-Version": MODERN,
+               "Mcp-Method": "subscriptions/listen"}
+    body = _modern_body("subscriptions/listen", {"notifications": {"toolsListChanged": True}}, rid=7)
+    got = []
+    with gw.http.stream("POST", f"/mcp/{s['id']}", json=body, headers=headers) as r:
+        assert r.status_code == 200 and r.headers["x-accel-buffering"] == "no"
+        buf = ""
+        for chunk in r.iter_text():
+            buf += chunk
+            while "\n\n" in buf:
+                block, buf = buf.split("\n\n", 1)
+                got += parse_sse(block + "\n\n")
+            if len(got) >= 2:
+                break
+    assert got[0]["method"] == "notifications/subscriptions/acknowledged"
+    assert got[1]["method"] == "notifications/tools/list_changed"
+    assert got[1]["params"]["_meta"]["io.modelcontextprotocol/subscriptionId"] == 7
+
+
+def test_sse_keepalive_comment_passes_immediately():
+    import anyio
+
+    from mcpgw.upstream.protocol import parse_sse as gw_parse
+
+    async def chunks():
+        yield b":\r\n"
+        await anyio.sleep(0)
+        yield b'data: {"x": 1}\n\n'
+
+    async def go():
+        return [e async for e in gw_parse(chunks())]
+    events = anyio.run(go)
+    assert events[0].comments == [""] and events[0].data == ""
+    assert events[1].json() == {"x": 1}

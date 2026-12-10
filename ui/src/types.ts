@@ -2,7 +2,7 @@ export type AuthMethod = "none" | "oauth_cimd" | "oauth_dcr" | "oauth_org_app" |
 export const METHOD_LABELS: Record<AuthMethod, string> = {
   none: "No auth",
   oauth_cimd: "OAuth (Client ID Metadata Document)",
-  oauth_dcr: "OAuth (Dynamic Client Registration)",
+  oauth_dcr: "OAuth (Dynamic Client Registration, deprecated)",
   oauth_org_app: "OAuth (organization app)",
   api_key: "API key (per user)",
 };
@@ -67,7 +67,7 @@ export interface UpdateDiff {
 }
 
 export interface DetectMethod {
-  method: AuthMethod; usable: boolean; reason: string | null; clients?: ("public" | "confidential")[];
+  method: AuthMethod; usable: boolean; reason: string | null; clients?: ("public" | "confidential")[]; deprecated?: string;
   defaults?: { header: string; scheme: string; fields: KeyField[] }; note?: string;
 }
 export interface DetectResult {
