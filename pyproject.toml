@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "anyio>=4"]
+dev = ["pytest>=8", "anyio>=4", "pyyaml>=6", "openapi-spec-validator>=0.7"]
 
 [project.scripts]
 mcpgw = "mcpgw.main:run"

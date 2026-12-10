@@ -1,0 +1,774 @@
+openapi: 3.1.0
+info:
+  title: MCP Gateway
+  version: 0.1.0
+  description: |
+    MCP gateway with a curated marketplace registry.
+
+    **Auth.** Every route except `/.well-known/*`, `/oauth/client-metadata.json` and
+    `/healthz` takes `Authorization: Bearer <JWT>` from the configured issuer. The
+    user id, groups and admin rights come from configurable claims. `/api/admin/*`
+    needs the admin group.
+
+    **Errors.** Non-MCP errors share one shape: `{"error": {"code", "message", ...}}`
+    (see `Error`). MCP endpoints answer JSON-RPC errors where the protocol expects
+    them, and use the same `Error` shape for gateway-level refusals such as
+    `upstream_auth_required`.
+  license: { name: Apache-2.0 }
+servers:
+  - url: http://localhost:8080
+security:
+  - gatewayJwt: []
+tags:
+  - name: admin-catalog
+  - name: admin-servers
+  - name: admin-audit
+  - name: client
+  - name: registry
+    description: Per-user, filtered MCP Registry API (`/v0.1`), compatible with modelcontextprotocol/registry.
+  - name: mcp
+  - name: well-known
+
+paths:
+  # ------------------------------------------------------------------ admin: catalog
+  /api/admin/catalog:
+    get:
+      tags: [admin-catalog]
+      summary: List catalog entries (current, not removed)
+      parameters:
+        - { name: search, in: query, schema: { type: string }, description: "Substring of id, name, title or description." }
+        - { name: tag, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: Entries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  entries: { type: array, items: { $ref: "#/components/schemas/CatalogSummary" } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/admin/catalog/status:
+    get:
+      tags: [admin-catalog]
+      summary: Catalog status (version, last check, last error, skipped entries)
+      responses:
+        "200": { description: Status, content: { application/json: { schema: { $ref: "#/components/schemas/CatalogStatus" } } } }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/admin/catalog/refresh:
+    post:
+      tags: [admin-catalog]
+      summary: Force a feed poll now
+      description: Waits for any poll in progress on another replica, then polls without conditional headers. A failure keeps the last good catalog and is reported in the returned status.
+      responses:
+        "200": { description: Status after the poll, content: { application/json: { schema: { $ref: "#/components/schemas/CatalogStatus" } } } }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /api/admin/catalog/{entryId}:
+    get:
+      tags: [admin-catalog]
+      summary: Catalog entry detail
+      parameters: [{ name: entryId, in: path, required: true, schema: { type: string, pattern: "^[a-z0-9-]{1,64}$" } }]
+      responses:
+        "200": { description: Entry, content: { application/json: { schema: { $ref: "#/components/schemas/CatalogDetail" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # ------------------------------------------------------------------ admin: servers
+  /api/admin/servers:
+    get:
+      tags: [admin-servers]
+      summary: List servers
+      responses:
+        "200":
+          description: Servers
+          content:
+            application/json:
+              schema: { type: object, properties: { servers: { type: array, items: { $ref: "#/components/schemas/Server" } } } }
+    post:
+      tags: [admin-servers]
+      summary: Create a server from a catalog entry
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/CreateFromCatalog" } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Server" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { description: "`slug_taken`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { description: "`invalid_inputs`, `auth_method_not_offered`, `client_secret_required`, `invalid_auth_config`, `unsafe_url`, `invalid_slug`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+  /api/admin/servers/manual:
+    post:
+      tags: [admin-servers]
+      summary: Create a server manually
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/CreateManual" } } }
+      responses:
+        "201": { description: Created, content: { application/json: { schema: { $ref: "#/components/schemas/Server" } } } }
+        "409": { description: "`slug_taken`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { description: Validation or network-policy refusal, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+  /api/admin/servers/detect:
+    post:
+      tags: [admin-servers]
+      summary: Probe a URL with no credentials and report usable auth methods
+      description: |
+        Order: connect (`server/discover`, falling back to `initialize`; then `tools/list`); protected-resource
+        metadata (RFC 9728: `WWW-Authenticate resource_metadata`, then well-known URLs with path insertion);
+        authorization-server metadata (RFC 8414 / OIDC, spec order). The result only pre-fills the form.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [url], properties: { url: { type: string, format: uri } } } } }
+      responses:
+        "200": { description: Detection result, content: { application/json: { schema: { $ref: "#/components/schemas/DetectResult" } } } }
+        "422": { description: "`unsafe_url`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+  /api/admin/servers/{serverId}:
+    parameters: [{ $ref: "#/components/parameters/ServerId" }]
+    get:
+      tags: [admin-servers]
+      summary: Read a server
+      responses:
+        "200": { description: Server, content: { application/json: { schema: { $ref: "#/components/schemas/Server" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [admin-servers]
+      summary: Update title, description, auth, grants or allow-list
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/UpdateServer" } } }
+      responses:
+        "200": { description: Server, content: { application/json: { schema: { $ref: "#/components/schemas/Server" } } } }
+        "422": { description: Validation error, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+    delete:
+      tags: [admin-servers]
+      summary: Delete a server
+      responses:
+        "204": { description: Deleted }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/admin/servers/{serverId}/grants:
+    parameters: [{ $ref: "#/components/parameters/ServerId" }]
+    put:
+      tags: [admin-servers]
+      summary: Replace the group grants
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [grants], properties: { grants: { type: array, items: { type: string } } } } } }
+      responses:
+        "200": { description: Server, content: { application/json: { schema: { $ref: "#/components/schemas/Server" } } } }
+  /api/admin/servers/{serverId}/tools:
+    parameters: [{ $ref: "#/components/parameters/ServerId" }]
+    get:
+      tags: [admin-servers]
+      summary: Allowed, known and (when reachable) live tools
+      description: |
+        `live=true` connects to the upstream. For a server that needs auth, send your own upstream credential in
+        `X-Upstream-Authorization`; it is used for this one listing and not stored. `known_tools` are tools the
+        gateway has seen in upstream `tools/list` answers, including ones that appeared after `list_changed`.
+      parameters:
+        - { name: live, in: query, schema: { type: boolean, default: true } }
+        - { $ref: "#/components/parameters/UpstreamCredential" }
+      responses:
+        "200":
+          description: Tools
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  allowed_tools: { type: array, items: { type: string } }
+                  known_tools: { type: array, items: { $ref: "#/components/schemas/KnownTool" } }
+                  live: { type: [array, "null"], items: { type: object, description: An MCP Tool } }
+                  live_error: { type: [object, "null"], properties: { code: { type: string }, message: { type: string } } }
+                  protocol_version: { type: string }
+    put:
+      tags: [admin-servers]
+      summary: Replace the tool allow-list
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [allowed_tools], properties: { allowed_tools: { type: array, items: { type: string } } } } } }
+      responses:
+        "200": { description: Server, content: { application/json: { schema: { $ref: "#/components/schemas/Server" } } } }
+  /api/admin/servers/{serverId}/update:
+    parameters: [{ $ref: "#/components/parameters/ServerId" }]
+    get:
+      tags: [admin-servers]
+      summary: Diff between the server's catalog version and the entry's current version
+      responses:
+        "200": { description: Diff, content: { application/json: { schema: { $ref: "#/components/schemas/UpdateDiff" } } } }
+        "409": { description: "`manual_server`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+  /api/admin/servers/{serverId}/update/apply:
+    parameters: [{ $ref: "#/components/parameters/ServerId" }]
+    post:
+      tags: [admin-servers]
+      summary: Apply the available update
+      description: Keeps grants, the allow-list, org-app credentials and admin-overridden scopes. Resets the pin status to `pending` when the sign-in host changes.
+      requestBody:
+        content: { application/json: { schema: { $ref: "#/components/schemas/ApplyUpdate" } } }
+      responses:
+        "200": { description: Server, content: { application/json: { schema: { $ref: "#/components/schemas/Server" } } } }
+        "409": { description: "`no_update`, `entry_removed`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { description: "`auth_method_removed` (send `auth`), `invalid_inputs` (send `inputs`)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+  /api/admin/servers/{serverId}/sign-in/confirm:
+    parameters: [{ $ref: "#/components/parameters/ServerId" }]
+    post:
+      tags: [admin-servers]
+      summary: Re-confirm the sign-in host after a mismatch
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [host], properties: { host: { type: string } } } } }
+      responses:
+        "200": { description: Server, content: { application/json: { schema: { $ref: "#/components/schemas/Server" } } } }
+
+  # ------------------------------------------------------------------ admin: audit
+  /api/admin/audit:
+    get:
+      tags: [admin-audit]
+      summary: Query the tool-call audit log (newest first)
+      parameters:
+        - { name: server_id, in: query, schema: { type: string, format: uuid } }
+        - { name: user_id, in: query, schema: { type: string } }
+        - { name: tool, in: query, schema: { type: string } }
+        - { name: outcome, in: query, schema: { $ref: "#/components/schemas/AuditOutcome" } }
+        - { name: since, in: query, schema: { type: string, format: date-time } }
+        - { name: until, in: query, schema: { type: string, format: date-time } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
+        - { name: before_id, in: query, schema: { type: integer }, description: Page cursor (`next_before_id` of the previous page). }
+      responses:
+        "200":
+          description: Audit records
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: "#/components/schemas/AuditRecord" } }
+                  next_before_id: { type: [integer, "null"] }
+
+  # ------------------------------------------------------------------ client
+  /api/me:
+    get:
+      tags: [client]
+      summary: The caller as the gateway sees them
+      responses:
+        "200":
+          description: Principal
+          content:
+            application/json:
+              schema: { type: object, properties: { user_id: { type: string }, groups: { type: array, items: { type: string } }, is_admin: { type: boolean } } }
+  /api/client/servers/{serverId}/connection-info:
+    parameters: [{ $ref: "#/components/parameters/ServerId" }]
+    get:
+      tags: [client]
+      summary: How to obtain and send the upstream credential for this server
+      description: |
+        The gateway is the source of truth for OAuth endpoints: it runs discovery, refuses authorization servers
+        without PKCE S256, applies the sign-in host pin, and returns what the client needs. The client does not run
+        discovery itself. Servers not granted to the caller answer 404.
+      responses:
+        "200": { description: Connection info, content: { application/json: { schema: { $ref: "#/components/schemas/ConnectionInfo" } } } }
+        "403": { description: "`sign_in_host_mismatch`: refused until an admin re-confirms", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "502": { description: "`pkce_s256_unsupported`, `discovery_failed`, `dcr_unavailable`, `unsafe_url`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+  /api/client/servers/{serverId}/oauth/token:
+    parameters: [{ $ref: "#/components/parameters/ServerId" }]
+    post:
+      tags: [client]
+      summary: Token relay, code exchange (confidential org apps only)
+      description: |
+        The gateway adds `client_id`, the client secret (as `client_secret_post` or `client_secret_basic`) and
+        `resource`, calls the provider's token endpoint and returns the provider's response unchanged, with
+        `Cache-Control: no-store`. **No token is stored or logged.** The pin is checked first.
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: "#/components/schemas/CodeExchange" } }
+          application/x-www-form-urlencoded: { schema: { $ref: "#/components/schemas/CodeExchange" } }
+      responses:
+        "200": { description: The provider's token response, content: { application/json: { schema: { $ref: "#/components/schemas/TokenResponse" } } } }
+        "400": { description: "`invalid_request`, `relay_not_applicable`, or the provider's own OAuth error body", content: { application/json: { schema: {} } } }
+        "403": { description: "`sign_in_host_mismatch`" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/client/servers/{serverId}/oauth/refresh:
+    parameters: [{ $ref: "#/components/parameters/ServerId" }]
+    post:
+      tags: [client]
+      summary: Token relay, refresh (confidential org apps only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [refresh_token], properties: { refresh_token: { type: string }, scope: { type: string } } }
+      responses:
+        "200": { description: The provider's token response, content: { application/json: { schema: { $ref: "#/components/schemas/TokenResponse" } } } }
+        "400": { description: Error }
+
+  # ------------------------------------------------------------------ registry
+  /v0.1/servers:
+    get:
+      tags: [registry]
+      summary: Servers granted to the caller, as server.json
+      description: |
+        `remotes[0].url` is the gateway's MCP endpoint for the server; `remotes[0].headers` declares
+        `X-Upstream-Authorization`; `_meta["ai.greenlight/gateway"]` carries the auth method and the
+        connection-info URL. One version per server (its current one).
+      parameters:
+        - { name: search, in: query, schema: { type: string } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, default: 30, maximum: 100 } }
+        - { name: version, in: query, schema: { type: string }, description: "`latest` or an exact version" }
+        - { name: updated_since, in: query, schema: { type: string, format: date-time } }
+      responses:
+        "200": { description: Servers, content: { application/json: { schema: { $ref: "#/components/schemas/RegistryServerList" } } } }
+  /v0.1/servers/{serverName}/versions:
+    get:
+      tags: [registry]
+      summary: All versions of a server (one)
+      parameters: [{ name: serverName, in: path, required: true, schema: { type: string }, description: "URL-encoded, e.g. local.mcpgw%2Fgithub" }]
+      responses:
+        "200": { description: Versions, content: { application/json: { schema: { $ref: "#/components/schemas/RegistryServerList" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /v0.1/servers/{serverName}/versions/{version}:
+    get:
+      tags: [registry]
+      summary: One server version (`latest` allowed)
+      parameters:
+        - { name: serverName, in: path, required: true, schema: { type: string } }
+        - { name: version, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { description: Server, content: { application/json: { schema: { $ref: "#/components/schemas/RegistryServerResponse" } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # ------------------------------------------------------------------ MCP
+  /mcp/{serverId}:
+    parameters:
+      - { $ref: "#/components/parameters/ServerId" }
+      - { $ref: "#/components/parameters/UpstreamCredential" }
+      - { name: Mcp-Session-Id, in: header, schema: { type: string }, description: "Sealed by the gateway; bound to this server and user. Opaque to clients." }
+      - { name: MCP-Protocol-Version, in: header, schema: { type: string, enum: ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"] } }
+    post:
+      tags: [mcp]
+      summary: Streamable HTTP, one endpoint per upstream server
+      description: |
+        Relays MCP to the upstream. The inbound `Authorization` header is never forwarded; the
+        `X-Upstream-Authorization` value is sent upstream on the server's configured header.
+
+        Version negotiation: `initialize` offers outside 2025-03-26 / 2025-06-18 / 2025-11-25 are counter-offered as
+        2025-11-25; an upstream answer outside that set becomes a JSON-RPC error. 2026-07-28 requests (stateless
+        envelope) pass through; `server/discover` to an upstream that does not speak 2026-07-28 answers -32022 with
+        the handshake revisions, so the client falls back to `initialize`. An unknown 2026-style version answers -32022.
+
+        Filtering: `tools/list` results omit tools not on the allow-list; `tools/call` for such a tool answers
+        JSON-RPC -32602 with `data.reason = "tool_not_allowed"`.
+      requestBody:
+        required: true
+        content: { application/json: { schema: { description: "A JSON-RPC message (or a batch, 2025-03-26 only)" } } }
+      responses:
+        "200": { description: "JSON-RPC response, as `application/json` or `text/event-stream`" }
+        "202": { description: Accepted (notification or response) }
+        "400": { description: "JSON-RPC error, e.g. -32022 or -32020 (2026-07-28 status mapping)" }
+        "401":
+          description: |
+            Either the gateway JWT is missing or invalid (`WWW-Authenticate: Bearer ... resource_metadata=...`), or the
+            upstream credential is missing or was rejected (`WWW-Authenticate: X-Upstream-Authorization ...`, body
+            `UpstreamAuthRequired`).
+          content: { application/json: { schema: { $ref: "#/components/schemas/UpstreamAuthRequired" } } }
+        "404": { description: "Server not granted or not found; or the session is unknown, expired, or belongs to another user" }
+        "502": { description: "`upstream_unreachable` (including refusal by the network policy), `upstream_redirect`" }
+    get:
+      tags: [mcp]
+      summary: Server-to-client SSE stream for a 2025 session
+      responses:
+        "200": { description: text/event-stream }
+        "405": { description: The upstream does not offer a GET stream }
+    delete:
+      tags: [mcp]
+      summary: End a 2025 session
+      responses:
+        "200": { description: Ended }
+
+  # ------------------------------------------------------------------ well-known
+  /.well-known/oauth-protected-resource:
+    get:
+      tags: [well-known]
+      security: []
+      summary: Protected-resource metadata for the gateway (RFC 9728)
+      responses:
+        "200": { description: Metadata, content: { application/json: { schema: { $ref: "#/components/schemas/ProtectedResourceMetadata" } } } }
+  /.well-known/oauth-protected-resource/mcp/{serverId}:
+    get:
+      tags: [well-known]
+      security: []
+      summary: Protected-resource metadata for one MCP endpoint (path-inserted form)
+      parameters: [{ $ref: "#/components/parameters/ServerId" }]
+      responses:
+        "200": { description: Metadata, content: { application/json: { schema: { $ref: "#/components/schemas/ProtectedResourceMetadata" } } } }
+  /oauth/client-metadata.json:
+    get:
+      tags: [well-known]
+      security: []
+      summary: Client ID Metadata Document (its URL is the client_id for oauth_cimd)
+      responses:
+        "200":
+          description: CIMD
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  client_id: { type: string, format: uri }
+                  client_name: { type: string }
+                  client_uri: { type: string }
+                  redirect_uris: { type: array, items: { type: string } }
+                  grant_types: { type: array, items: { type: string } }
+                  response_types: { type: array, items: { type: string } }
+                  token_endpoint_auth_method: { const: none }
+
+components:
+  securitySchemes:
+    gatewayJwt: { type: http, scheme: bearer, bearerFormat: JWT }
+  parameters:
+    ServerId: { name: serverId, in: path, required: true, schema: { type: string, format: uuid } }
+    UpstreamCredential:
+      name: X-Upstream-Authorization
+      in: header
+      schema: { type: string }
+      description: The user's upstream credential, complete (e.g. `Bearer abc`, `Basic dXNlcjpzZWNyZXQ=`, `Key abc`).
+  responses:
+    Unauthorized:
+      description: Missing or invalid gateway JWT
+      headers: { WWW-Authenticate: { schema: { type: string }, description: "Bearer error=..., resource_metadata=..." } }
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    Forbidden: { description: "`admin_required`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+    NotFound: { description: Not found (or not granted), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string }
+            message: { type: string }
+          additionalProperties: true
+    UpstreamAuthRequired:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { const: upstream_auth_required }
+            message: { type: string }
+            server: { type: object, properties: { id: { type: string }, slug: { type: string }, title: { type: string } } }
+            auth:
+              type: object
+              properties:
+                method: { $ref: "#/components/schemas/AuthMethod" }
+                reason: { enum: [missing, rejected, forbidden, insufficient_scope] }
+                upstream_header: { type: [string, "null"] }
+                connection_info_url: { type: string, format: uri }
+                upstream_status: { type: integer }
+                upstream_challenge: { type: object, properties: { error: { type: string }, scope: { type: string } } }
+      example:
+        error:
+          code: upstream_auth_required
+          message: Sign in to Linear (oauth_dcr) and send the credential in X-Upstream-Authorization.
+          server: { id: 6f1c..., slug: linear, title: Linear }
+          auth: { method: oauth_dcr, reason: missing, upstream_header: Authorization, connection_info_url: "https://gw.example.com/api/client/servers/6f1c.../connection-info" }
+    AuthMethod: { enum: [none, oauth_cimd, oauth_dcr, oauth_org_app, api_key] }
+    KeyField:
+      type: object
+      required: [key, label, secret]
+      properties: { key: { type: string, pattern: "^[a-z0-9_]{1,32}$" }, label: { type: string }, secret: { type: boolean } }
+    AuthChoice:
+      type: object
+      required: [method]
+      description: The admin's dropdown choice and the fields that method needs. For catalog servers, curated values (client type, API-key header/scheme/fields) come from the entry.
+      properties:
+        method: { $ref: "#/components/schemas/AuthMethod" }
+        scopes: { type: [array, "null"], items: { type: string }, description: "null keeps the entry's; non-empty asks for exactly these; empty uses scopes_supported" }
+        client: { enum: [public, confidential] }
+        client_id: { type: string }
+        client_secret: { type: string, writeOnly: true, description: Confidential org apps; stored encrypted; never returned. }
+        redirect_uri: { type: string, description: "Exactly as registered at the provider, port included. https, http on loopback, or a reverse-DNS private-use scheme." }
+        token_endpoint_auth_method: { enum: [client_secret_post, client_secret_basic] }
+        header: { type: string }
+        scheme: { type: [string, "null"], description: "Bearer, Basic, a vendor prefix, or null for the raw value" }
+        fields: { type: array, items: { $ref: "#/components/schemas/KeyField" } }
+    AuthConfig:
+      description: Stored, typed config per method (discriminated by `method`). Never contains the client secret.
+      oneOf:
+        - { type: object, properties: { method: { const: none } } }
+        - type: object
+          properties:
+            method: { enum: [oauth_cimd, oauth_dcr] }
+            scopes: { type: array, items: { type: string } }
+            scopes_overridden: { type: boolean }
+        - type: object
+          properties:
+            method: { const: oauth_org_app }
+            client: { enum: [public, confidential] }
+            client_id: { type: string }
+            redirect_uri: { type: string }
+            scopes: { type: array, items: { type: string } }
+            scopes_overridden: { type: boolean }
+            token_endpoint_auth_method: { type: [string, "null"] }
+        - type: object
+          properties:
+            method: { const: api_key }
+            header: { type: string }
+            scheme: { type: [string, "null"] }
+            fields: { type: array, items: { $ref: "#/components/schemas/KeyField" } }
+      discriminator: { propertyName: method }
+    CreateFromCatalog:
+      type: object
+      required: [entry_id, auth]
+      properties:
+        entry_id: { type: string }
+        slug: { type: string, pattern: "^[a-z0-9][a-z0-9-]{0,62}$", description: Defaults to the entry id. }
+        title: { type: string }
+        inputs: { type: object, additionalProperties: { type: string } }
+        auth: { $ref: "#/components/schemas/AuthChoice" }
+        grants: { type: array, items: { type: string } }
+        allowed_tools: { type: array, items: { type: string } }
+    CreateManual:
+      type: object
+      required: [url, slug, title, auth]
+      properties:
+        url: { type: string, format: uri }
+        slug: { type: string }
+        title: { type: string }
+        description: { type: string }
+        auth: { $ref: "#/components/schemas/AuthChoice" }
+        sign_in_host: { type: [string, "null"], description: From Detect; recorded as the pin. Null records it on first discovery. }
+        grants: { type: array, items: { type: string } }
+        allowed_tools: { type: array, items: { type: string } }
+    UpdateServer:
+      type: object
+      properties:
+        title: { type: string }
+        description: { type: string }
+        auth: { $ref: "#/components/schemas/AuthChoice" }
+        grants: { type: array, items: { type: string } }
+        allowed_tools: { type: array, items: { type: string } }
+    ApplyUpdate:
+      type: object
+      properties:
+        inputs: { type: object, additionalProperties: { type: string }, description: Values for inputs the new version adds. }
+        auth: { $ref: "#/components/schemas/AuthChoice" }
+    KnownTool:
+      type: object
+      properties: { name: { type: string }, description: { type: string }, first_seen: { type: string, format: date-time } }
+    Server:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        slug: { type: string }
+        title: { type: string }
+        description: { type: string }
+        source: { enum: [catalog, manual, detached] }
+        catalog_entry_id: { type: [string, "null"] }
+        catalog_version: { type: [string, "null"] }
+        detached_at: { type: [string, "null"], format: date-time }
+        url: { type: string, description: Resolved upstream URL }
+        inputs: { type: object, additionalProperties: { type: string } }
+        auth_method: { $ref: "#/components/schemas/AuthMethod" }
+        auth_config: { $ref: "#/components/schemas/AuthConfig" }
+        client_secret_set: { type: boolean }
+        oauth_endpoints: { type: [object, "null"] }
+        sign_in:
+          type: object
+          properties:
+            expected_host: { type: [string, "null"] }
+            status: { enum: [pending, ok, mismatch] }
+            last_seen_host: { type: [string, "null"] }
+            checked_at: { type: [string, "null"], format: date-time }
+        grants: { type: array, items: { type: string } }
+        allowed_tools: { type: array, items: { type: string } }
+        known_tools: { type: array, items: { $ref: "#/components/schemas/KnownTool" } }
+        update_available: { type: boolean }
+        available_version: { type: [string, "null"] }
+        created_by: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    UpdateDiff:
+      type: object
+      properties:
+        server_id: { type: string }
+        entry_id: { type: string }
+        current_version: { type: string }
+        available_version: { type: string }
+        update_available: { type: boolean }
+        removed: { type: boolean }
+        changes:
+          type: array
+          items:
+            type: object
+            properties: { field: { type: string }, old: {}, new: {}, credential_affecting: { type: boolean } }
+        credential_affecting: { type: boolean, description: "URL, auth method, scopes, sign-in host or OAuth endpoints change." }
+        upgrade_note: { type: [string, "null"] }
+        warning: { type: [string, "null"] }
+        auth_method_dropped: { type: boolean }
+        new_inputs: { type: array, items: { type: string } }
+        unresolved_inputs: { type: [string, "null"] }
+    CatalogSummary:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        version: { type: string }
+        title: { type: [string, "null"] }
+        description: { type: [string, "null"] }
+        websiteUrl: { type: [string, "null"] }
+        icons: { type: [array, "null"] }
+        tags: { type: array, items: { type: string } }
+        auth_methods: { type: array, items: { $ref: "#/components/schemas/AuthMethod" } }
+        catalog_version: { type: string }
+    CatalogDetail:
+      allOf:
+        - { $ref: "#/components/schemas/CatalogSummary" }
+        - type: object
+          properties:
+            server_json: { type: object, description: The entry as published }
+            recipe: { type: object, description: "The parsed _meta[\"ai.greenlight/recipe\"]" }
+            variables: { type: object }
+            url_template: { type: string }
+            servers_using: { type: integer }
+    CatalogStatus:
+      type: object
+      properties:
+        feed_url: { type: [string, "null"] }
+        version: { type: [string, "null"] }
+        sequence: { type: [integer, "null"] }
+        loaded_at: { type: [string, "null"], format: date-time }
+        last_check_at: { type: [string, "null"], format: date-time }
+        last_success_at: { type: [string, "null"], format: date-time }
+        last_error: { type: [string, "null"] }
+        failure_count: { type: integer }
+        skipped:
+          type: array
+          items: { type: object, properties: { index: { type: integer }, id: { type: [string, "null"] }, name: { type: [string, "null"] }, error: { type: string } } }
+        entry_count: { type: integer }
+    DetectResult:
+      type: object
+      properties:
+        url: { type: string }
+        connect:
+          type: object
+          properties:
+            ok: { type: boolean }
+            status: { type: [integer, "null"] }
+            protocol_version: { type: [string, "null"] }
+            era: { enum: [modern, handshake, null] }
+            server_info: { type: [object, "null"] }
+            tools: { type: [array, "null"] }
+            error: { type: [string, "null"] }
+        resource_metadata: { type: [object, "null"] }
+        authorization_server: { type: [object, "null"] }
+        resource: { type: string }
+        scopes_supported: { type: array, items: { type: string } }
+        sign_in_host: { type: [string, "null"] }
+        methods:
+          type: array
+          items:
+            type: object
+            properties:
+              method: { $ref: "#/components/schemas/AuthMethod" }
+              usable: { type: boolean }
+              reason: { type: [string, "null"] }
+              clients: { type: array, items: { enum: [public, confidential] } }
+              defaults: { type: object }
+        suggested_method: { $ref: "#/components/schemas/AuthMethod" }
+    ConnectionInfo:
+      type: object
+      properties:
+        server: { type: object, properties: { id: { type: string }, slug: { type: string }, title: { type: string } } }
+        mcp_url: { type: string, format: uri }
+        upstream_credential_header: { const: X-Upstream-Authorization }
+        upstream_header: { type: [string, "null"], description: Header the gateway uses upstream }
+        auth:
+          type: object
+          properties:
+            method: { $ref: "#/components/schemas/AuthMethod" }
+            header: { type: string, description: api_key }
+            scheme: { type: [string, "null"], description: api_key }
+            fields: { type: array, items: { $ref: "#/components/schemas/KeyField" } }
+            value_format: { type: string, description: "api_key, e.g. \"Basic base64(<email>:<token>)\"" }
+            help: { type: [string, "null"] }
+            prerequisites: { type: [string, "null"] }
+            oauth:
+              type: object
+              properties:
+                issuer: { type: string }
+                authorization_endpoint: { type: string }
+                token_endpoint: { type: string }
+                registration_endpoint: { type: string, description: oauth_dcr }
+                client_id: { type: string, description: "oauth_org_app, or the CIMD URL for oauth_cimd" }
+                client_type: { enum: [public, confidential] }
+                redirect_uri: { type: string, description: oauth_org_app }
+                redirect_uris: { type: array, items: { type: string }, description: oauth_cimd (from the CIMD document) }
+                scopes: { type: array, items: { type: string } }
+                scope: { type: string, description: "Space-joined scopes, ready for the authorize request." }
+                resource: { type: string, description: RFC 8707 resource parameter. }
+                code_challenge_method: { const: S256 }
+                response_type: { const: code }
+                token_endpoint_auth_method: { enum: [none, gateway_relay] }
+                token_relay:
+                  type: object
+                  properties: { exchange_url: { type: string }, refresh_url: { type: string } }
+            sign_in:
+              type: object
+              properties:
+                expected_host: { type: [string, "null"] }
+                current_host: { type: string }
+                status: { enum: [ok, ok_same_domain, pending] }
+    CodeExchange:
+      type: object
+      required: [code, code_verifier]
+      properties:
+        code: { type: string }
+        code_verifier: { type: string, minLength: 43, maxLength: 128 }
+        redirect_uri: { type: string, description: "If sent, must equal the org app's." }
+    TokenResponse:
+      type: object
+      description: The provider's response, unchanged.
+      properties:
+        access_token: { type: string }
+        token_type: { type: string }
+        expires_in: { type: integer }
+        refresh_token: { type: string }
+        scope: { type: string }
+    AuditOutcome: { enum: [ok, tool_error, input_required, error, denied, upstream_auth_required, upstream_unreachable, no_response, cancelled] }
+    AuditRecord:
+      type: object
+      properties:
+        id: { type: integer }
+        at: { type: string, format: date-time }
+        user_id: { type: string }
+        server_id: { type: string }
+        server_slug: { type: string }
+        tool: { type: string }
+        outcome: { $ref: "#/components/schemas/AuditOutcome" }
+        latency_ms: { type: integer }
+        protocol_version: { type: [string, "null"] }
+        error: { type: [string, "null"] }
+        arguments: { description: Only when MCPGW_AUDIT_LOG_ARGUMENTS=true; null otherwise. }
+    ProtectedResourceMetadata:
+      type: object
+      properties:
+        resource: { type: string }
+        authorization_servers: { type: array, items: { type: string } }
+        bearer_methods_supported: { type: array, items: { type: string } }
+        resource_name: { type: string }
+    RegistryServerResponse:
+      type: object
+      properties:
+        server:
+          type: object
+          description: "A server.json (2025-12-11 schema). `_meta[\"ai.greenlight/gateway\"]`: server_id, auth_method, upstream_header, connection_info_url, source, catalog_entry_id, read_tools, tags."
+        _meta: { type: object }
+    RegistryServerList:
+      type: object
+      properties:
+        servers: { type: array, items: { $ref: "#/components/schemas/RegistryServerResponse" } }
+        metadata: { type: object, properties: { count: { type: integer }, nextCursor: { type: [string, "null"] } } }
