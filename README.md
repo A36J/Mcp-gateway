@@ -60,7 +60,7 @@ refreshes through the gateway's token relay.
 
 ```bash
 python -m venv .venv && .venv/bin/pip install -e '.[dev]'
-.venv/bin/pytest                 # 140 tests; needs PostgreSQL 16 binaries or MCPGW_TEST_DATABASE_URL
+.venv/bin/pytest                 # 141 tests; needs PostgreSQL 16 binaries or MCPGW_TEST_DATABASE_URL
 .venv/bin/pytest -m smoke        # one public no-auth MCP server (MCPGW_SMOKE_URL), needs internet
 cd ui && npm ci && npm run dev   # console on :5173, proxied to a gateway on :8080 (MCPGW_URL)
 ```

@@ -396,3 +396,30 @@ def test_admin_only(gwf):
         r = gwf.http.request(method, path, headers=gwf.user_headers(), json={})
         assert r.status_code == 403, (path, r.text)
         assert gwf.http.request(method, path, json={}).status_code == 401
+
+
+def test_explicit_oauth_block_skips_discovery(gwf, mock_oauth, upstream_log):
+    """An entry for a provider with no metadata gives its endpoints; connection-info uses them as is."""
+    as_base = mock_oauth.url + "/as/main"
+    entry = mock_entry("explicit", f"{gwf.upstreams}/oauth/v2025-11-25/mcp",
+                       [{"method": "oauth_org_app", "client": "public", "scopes": ["mcp.read"]}],
+                       oauth={"issuer": as_base, "authorization_url": as_base + "/authorize",
+                              "token_url": as_base + "/token"})
+    gwf.feed.publish("2026.12.1", entries_for(gwf, [entry]))
+    gwf.refresh()
+    s = _create(gwf, "explicit", {"method": "oauth_org_app", "client_id": "org-public",
+                                  "redirect_uri": "http://127.0.0.1:8765/callback"})
+    assert s["oauth_endpoints"]["token_url"] == as_base + "/token"
+    import httpx2
+
+    httpx2.post(gwf.upstreams + "/_inspect/clear")
+    info = gwf.http.get(f"/api/client/servers/{s['id']}/connection-info", headers=gwf.user_headers()).json()
+    o = info["auth"]["oauth"]
+    assert (o["authorization_endpoint"], o["token_endpoint"]) == (as_base + "/authorize", as_base + "/token")
+    assert o["scopes"] == ["mcp.read"] and info["auth"]["sign_in"]["status"] == "ok"
+    assert upstream_log() == []  # no probe of the upstream for its metadata
+
+    from mcpgw_cli import flows
+    cg = flows.Gateway(gwf.url, gwf.token())
+    cred = flows.login(cg, s["id"], headless=True)
+    assert cred.access_token
