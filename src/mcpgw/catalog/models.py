@@ -268,8 +268,8 @@ def _check_cross_rules(entry: CatalogEntry, fail) -> None:
         # CHANGE: static headers would be shared credentials or config the
         # gateway cannot attribute to a user; credentials are per user.
         raise fail("remotes[0].headers is not supported (credentials are per user)")
-    if not remote.url.startswith("https://"):
-        raise fail("remotes[0].url must be https")
+    if not remote.url.startswith(("https://", "http://")):
+        raise fail("remotes[0].url must be an http(s) URL")  # http only reaches private hosts (netsafe)
     variables = remote.variables
     recipe = entry.recipe
     for key, var in variables.items():
@@ -308,8 +308,8 @@ def _check_cross_rules(entry: CatalogEntry, fail) -> None:
             raise fail(f"{label} has unknown placeholders: {sorted(unknown)}")
     if recipe.oauth:
         for u in (recipe.oauth.issuer, recipe.oauth.authorization_url, recipe.oauth.token_url):
-            if not u.startswith("https://"):
-                raise fail("oauth endpoints must be https")
+            if not u.startswith(("https://", "http://")):
+                raise fail("oauth endpoints must be http(s) URLs")
 
 
 # --------------------------------------------------------------------------
