@@ -10,12 +10,14 @@ secret never leaves the gateway.
 from __future__ import annotations
 
 import base64
+import json
 import time
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx2 as httpx
 
+from .limits import MAX_METADATA_BYTES, NO_COMPRESSION, ResponseTooLarge, UnsupportedEncoding, read_bounded
 from .netsafe import NetPolicy, is_policy_refusal
 from .servers import (
     ApiKeyConfig,
@@ -25,7 +27,9 @@ from .servers import (
     OrgAppConfig,
     ServerError,
     ServerService,
+    credential_binding,
     parse_auth_config,
+    registrable_domain,
     upstream_header,
 )
 from .upstream.discovery import DiscoveryError, OAuthDiscovery, discover_oauth
@@ -95,6 +99,8 @@ class OAuthService:
             "server": {"id": sid, "slug": row["slug"], "title": row["title"]},
             "mcp_url": self.mcp_url(sid),
             "upstream_credential_header": "X-Upstream-Authorization",
+            # Send back in X-Upstream-Credential-Binding with every request.
+            "credential_binding": credential_binding(row),
             "upstream_header": upstream_header(cfg),
             "auth": {"method": cfg.method},
         }
@@ -140,6 +146,9 @@ class OAuthService:
             else:
                 oauth["token_endpoint_auth_method"] = "none"
         out["auth"]["oauth"] = oauth
+        # The pin check may have just recorded a manual server's first pin, so
+        # bind to the row as it is now.
+        out["credential_binding"] = credential_binding(await self.servers.get_row(sid))
         out["auth"]["sign_in"] = {"expected_host": pin["expected_host"], "current_host": pin["current_host"],
                                   "status": pin["status"]}
         return out
@@ -157,8 +166,24 @@ class OAuthService:
         if not secret:
             raise ServerError(500, "client_secret_missing", "the org app's client secret is not set")
         d = await self._discover(row)
-        await self._pinned(row, d)
+        pin = await self._pinned(row, d)
         asm = d.as_metadata
+        # The org's secret goes only to the pinned provider. The pin covers the
+        # authorization endpoint's host. A hostile metadata document could keep
+        # that host and point token_endpoint elsewhere, so the token endpoint
+        # and issuer must share the pinned registrable domain. An unpinned
+        # server gets no secret at all (a deliberate tightening; see DESIGN.md §10).
+        if pin["status"] == "pending":
+            raise ServerError(403, "sign_in_host_unpinned",
+                              "this server has no confirmed sign-in host; an admin must confirm one before the "
+                              "gateway will send the org app's client secret", sign_in=pin)
+        pinned = registrable_domain(pin["expected_host"] or pin["current_host"])
+        for label, url in (("token_endpoint", asm.token_endpoint), ("issuer", asm.issuer)):
+            host = (urlsplit(url).hostname or "").lower()
+            if registrable_domain(host) != pinned:
+                raise ServerError(403, "token_endpoint_mismatch",
+                                  f"the {label} host {host!r} is not on the pinned sign-in domain {pinned!r}; "
+                                  "the client secret is not sent")
 
         form: dict[str, str] = {"client_id": cfg.client_id, "resource": d.resource}
         if grant == "authorization_code":
@@ -191,16 +216,23 @@ class OAuthService:
         else:
             form["client_secret"] = secret
         try:
-            r = await self.http.post(asm.token_endpoint, data=form, headers=headers, follow_redirects=False)
+            req = self.http.build_request("POST", asm.token_endpoint, data=form, headers={**headers, **NO_COMPRESSION})
+            r = await self.http.send(req, stream=True, follow_redirects=False)
+            try:
+                content = await read_bounded(r, MAX_METADATA_BYTES)
+            finally:
+                await r.aclose()
         except httpx.HTTPError as e:
             code = "unsafe_url" if is_policy_refusal(e) else "token_endpoint_unreachable"
             raise ServerError(502, code, f"cannot reach the token endpoint: {type(e).__name__}") from None
+        except (ResponseTooLarge, UnsupportedEncoding):
+            raise ServerError(502, "token_endpoint_bad_response", "the token endpoint's response was refused") from None
         # Returned as is, never stored or logged.
         ctype = r.headers.get("content-type", "application/json")
         try:
-            return r.status_code, r.json(), ctype
+            return r.status_code, json.loads(content), ctype
         except ValueError:
-            return r.status_code, r.content, ctype
+            return r.status_code, content, ctype
 
 
 def _api_key_format(cfg: ApiKeyConfig) -> str:

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -37,10 +38,19 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from ..audit import AuditRecord, AuditSink
 from ..auth.inbound import Principal
 from ..crypto import CryptoError, Sealer
+from ..limits import (
+    MAX_EVENT_BYTES,
+    MAX_JSON_BYTES,
+    NO_COMPRESSION,
+    ResponseTooLarge,
+    UnsupportedEncoding,
+    iter_bounded,
+    read_bounded,
+)
 from ..netsafe import is_policy_refusal
 from ..servers import parse_auth_config, upstream_header
 from . import protocol as P
-from .credentials import ClientHeldCredentials, CredentialSource, InvalidCredential
+from .credentials import ClientHeldCredentials, CredentialSource, InvalidCredential, StaleCredential
 from .discovery import parse_www_authenticate
 
 log = logging.getLogger("mcpgw.relay")
@@ -89,6 +99,8 @@ def upstream_auth_required(server: Any, method: str, reason: str, *, header: str
             "code": "upstream_auth_required",
             "message": (f"Sign in to {server['title']} ({method}) and send the credential in X-Upstream-Authorization."
                         if reason == "missing" else
+                        f"{server['title']} changed (URL, auth, scopes or sign-in host) since this credential was "
+                        "obtained, or X-Upstream-Credential-Binding is missing; sign in again." if reason == "stale" else
                         f"{server['title']} rejected the upstream credential ({reason})."),
             "server": {"id": sid, "slug": server["slug"], "title": server["title"]},
             "auth": {"method": method, "reason": reason, "upstream_header": header,
@@ -99,7 +111,9 @@ def upstream_auth_required(server: Any, method: str, reason: str, *, header: str
         body["error"]["auth"]["upstream_status"] = upstream_status
     if challenge:
         # Only the parts a client needs for step-up; nothing else is echoed.
-        hints = {k: challenge[k] for k in ("error", "scope") if k in challenge}
+        # Upstream-chosen text: only well-formed values, bounded in size.
+        hints = {k: challenge[k][:512] for k in ("error", "scope")
+                 if k in challenge and re.fullmatch(r"[\x21\x23-\x5B\x5D-\x7E ]+", challenge[k])}
         if hints:
             body["error"]["auth"]["upstream_challenge"] = hints
     www = f'X-Upstream-Authorization realm="{sid}", method="{method}", reason="{reason}", connection_info="{info_url}"'
@@ -136,6 +150,8 @@ class Relay:
             credential = await self.credentials.credential(request, principal, server) if header_name else None
         except InvalidCredential as e:
             return JSONResponse({"error": {"code": "invalid_upstream_credential", "message": str(e)}}, 400)
+        except StaleCredential:
+            return upstream_auth_required(server, cfg.method, "stale", header=header_name, public_url=self.public_url)
         if header_name and not credential:
             return upstream_auth_required(server, cfg.method, "missing", header=header_name, public_url=self.public_url)
 
@@ -247,6 +263,11 @@ class Relay:
                 return _jsonrpc_reply(P.unsupported_version(first.get("id"), requested, P.SUPPORTED_VERSIONS),
                                       modern=True)
 
+        for m in msgs:
+            if "method" in m and P.bad_method(m["method"]):
+                return _jsonrpc_reply(P.error(m.get("id"), -32600, "Invalid Request: method names are case-sensitive"),
+                                      modern=modern, status=400)
+
         allowed = set(server["allowed_tools"])
         refusals: list[dict] = []
         for m in msgs:
@@ -291,9 +312,16 @@ class Relay:
     async def _forward(self, request: Request, verb: str, headers: dict[str, str], body: bytes | None,
                        ctx: CallContext, method: str, header_name: str | None) -> Response:
         server = ctx.server
-        req = self.http.build_request(verb, server["url"], headers=headers, content=body)
+        req = self.http.build_request(verb, server["url"], headers={**headers, **NO_COMPRESSION}, content=body)
         try:
-            resp = await self.http.send(req, stream=True, follow_redirects=False)
+            # If the client goes away while the call waits for a pooled
+            # connection or for the upstream's headers, stop: a queued call is
+            # never sent, and an in-flight one sees its connection close (which
+            # is cancellation in 2026-07-28).
+            resp = await _until_disconnect(request, lambda: self.http.send(req, stream=True, follow_redirects=False))
+        except _ClientGone:
+            await self._audit_all(ctx, "cancelled", "client disconnected before the upstream answered")
+            return Response(status_code=499)  # nobody is listening
         except httpx.HTTPError as e:
             reason = "refused by network policy" if is_policy_refusal(e) else type(e).__name__
             log.warning("upstream unreachable", extra={"server": server["slug"], "error": str(e)})
@@ -305,7 +333,6 @@ class Relay:
 
         status = resp.status_code
         if status in (401, 403):
-            await resp.aread()
             await resp.aclose()
             challenge = parse_www_authenticate(resp.headers.get("www-authenticate"))
             reason = "insufficient_scope" if challenge.get("error") == "insufficient_scope" else (
@@ -332,9 +359,18 @@ class Relay:
                                      headers={**out_headers, "X-Accel-Buffering": "no"},
                                      media_type="text/event-stream")
 
-        data = await resp.aread()
-        await resp.aclose()
-        if ctx.modern and _only_discover(ctx) and not _positive_discover(data):
+        try:
+            data = await _until_disconnect(request, lambda: read_bounded(resp, MAX_JSON_BYTES))
+        except _ClientGone:
+            await self._audit_all(ctx, "cancelled", "client disconnected while the upstream answered")
+            return Response(status_code=499)
+        except (ResponseTooLarge, UnsupportedEncoding, httpx.HTTPError) as e:
+            await self._audit_all(ctx, "error", str(e)[:200])
+            return JSONResponse({"error": {"code": "upstream_bad_response", "message": str(e)[:200]}}, status_code=502)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await resp.aclose()
+        if ctx.modern and _only_discover(ctx) and not _positive_discover(data) and not _modern_error(data):
             # The upstream does not speak 2026-07-28 (or failed the probe):
             # tell the client to fall back to the initialize handshake.
             return self._discover_fallback(ctx, data)
@@ -367,7 +403,7 @@ class Relay:
 
     async def _stream(self, resp: httpx.Response, ctx: CallContext) -> AsyncIterator[bytes]:
         try:
-            async for ev in P.parse_sse(resp.aiter_bytes()):
+            async for ev in P.parse_sse(iter_bounded(resp, None), max_event=MAX_EVENT_BYTES):
                 msg = ev.json()
                 if msg is not None:
                     new = await self._transform_all(msg, ctx)
@@ -375,8 +411,12 @@ class Relay:
                         ev.data = json.dumps(new)
                 yield ev.encode()
             await self._audit_remaining(ctx, "no_response")
-        except (httpx.HTTPError, anyio.EndOfStream) as e:
+        except (httpx.HTTPError, anyio.EndOfStream, ResponseTooLarge, UnsupportedEncoding) as e:
             await self._audit_remaining(ctx, "no_response", type(e).__name__)
+            # Abort the client's stream instead of ending it cleanly, so the
+            # client sees the break and can re-issue the request (2026-07-28:
+            # "a broken response stream loses the in-flight request").
+            raise UpstreamStreamBroken(str(e)[:200]) from e
         finally:
             # Covers the client going away: closing the upstream stream is
             # also how 2026-07-28 expresses cancellation.
@@ -461,6 +501,49 @@ class Relay:
             await self._audit(ctx, rid, outcome, error)
 
 
+class _ClientGone(Exception):
+    pass
+
+
+class UpstreamStreamBroken(Exception):
+    """Raised inside a streaming response so the server aborts the client's stream."""
+
+
+async def _until_disconnect(request: Request, fn):
+    """Run `fn()` unless the client disconnects first (then raise _ClientGone).
+
+    `fn` runs as a child task so its own exceptions come out unwrapped.
+    """
+    outcome: dict[str, Any] = {}
+    cancelled = anyio.get_cancelled_exc_class()
+    async with anyio.create_task_group() as tg:
+        async def run() -> None:
+            try:
+                outcome["value"] = await fn()
+            except cancelled:
+                raise
+            except Exception as e:  # re-raised below, outside the task group
+                outcome["error"] = e
+            finally:
+                tg.cancel_scope.cancel()
+
+        async def watch() -> None:
+            while True:
+                message = await request.receive()
+                if message["type"] == "http.disconnect":
+                    outcome["gone"] = True
+                    tg.cancel_scope.cancel()
+                    return
+
+        tg.start_soon(run)
+        tg.start_soon(watch)
+    if "error" in outcome:
+        raise outcome["error"]
+    if "value" not in outcome:
+        raise _ClientGone()
+    return outcome["value"]
+
+
 def _meta_version(msgs: list[dict]) -> str | None:
     for m in msgs:
         params = m.get("params")
@@ -477,6 +560,17 @@ def _has_initialize(msgs: list[dict]) -> bool:
 
 def _only_discover(ctx: CallContext) -> bool:
     return bool(ctx.pending) and all(p.method == "server/discover" for p in ctx.pending.values())
+
+
+def _modern_error(data: bytes) -> bool:
+    """A HeaderMismatch or MissingRequiredClientCapability error comes from a
+    2026-07-28 server: pass it on rather than signalling a fall back (spec:
+    Streamable HTTP, Backward Compatibility)."""
+    try:
+        msg = json.loads(data)
+    except ValueError:
+        return False
+    return isinstance(msg, dict) and isinstance(msg.get("error"), dict) and msg["error"].get("code") in P.MODERN_ERRORS
 
 
 def _positive_discover(data: bytes) -> bool:

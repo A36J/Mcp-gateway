@@ -60,6 +60,9 @@ class Credential:
     issuer: str | None = None
     # Only for a DCR registration whose AS issued this client its own secret.
     client_secret: str | None = None
+    # connection-info's credential_binding at sign-in; sent back on every request
+    # so the gateway never forwards this credential to a changed server.
+    binding: str | None = None
 
     def header_value(self) -> str:
         if self.value:
@@ -101,6 +104,19 @@ class Gateway:
 
     def headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.jwt}"}
+
+    @property
+    def user(self) -> str:
+        """The JWT's subject (unverified; only used to separate stored credentials)."""
+        try:
+            payload = self.jwt.split(".")[1]
+            return str(json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))["sub"])
+        except (IndexError, ValueError, KeyError):
+            return "unknown"
+
+    def store_key(self, server_id: str) -> str:
+        """Credentials belong to one person on one gateway: never shared across sign-ins."""
+        return f"{self.user}@{self.url}#{server_id}"
 
     def get(self, path: str) -> Any:
         r = self.http.get(self.url + path, headers=self.headers())
@@ -281,7 +297,7 @@ def oauth_login(gw: Gateway, server_id: str, info: dict[str, Any], *, headless: 
         expires_at=time.time() + tok["expires_in"] if tok.get("expires_in") else None, client_id=client_id,
         token_endpoint=None if relay else o["token_endpoint"],
         relay_refresh_url=relay["refresh_url"] if relay else None, resource=o["resource"], scope=o.get("scope"),
-        issuer=o["issuer"], client_secret=client_secret)
+        issuer=o["issuer"], client_secret=client_secret, binding=info.get("credential_binding"))
 
 
 def _token_response(r: httpx.Response) -> dict[str, Any]:
@@ -322,7 +338,8 @@ def login(gw: Gateway, server_id: str, *, api_key_fields: dict[str, str] | None 
     if method == "none":
         return Credential(server_id=server_id, method="none")
     if method == "api_key":
-        return Credential(server_id=server_id, method=method, value=api_key_value(info["auth"], api_key_fields or {}))
+        return Credential(server_id=server_id, method=method, value=api_key_value(info["auth"], api_key_fields or {}),
+                          binding=info.get("credential_binding"))
     return oauth_login(gw, server_id, info, headless=headless, login_hint=login_hint, redirect_uri=redirect_uri)
 
 
@@ -346,6 +363,8 @@ async def with_session(gw: Gateway, server_id: str, cred: Credential | None,
     headers = gw.headers()
     if cred and cred.method != "none":
         headers["X-Upstream-Authorization"] = cred.header_value()
+        if cred.binding:
+            headers["X-Upstream-Credential-Binding"] = cred.binding
 
     async def on_elicit(context, params):  # noqa: ANN001
         answer = (elicit or _stdin_elicit)(params.message, getattr(params, "requested_schema", {}) or {})

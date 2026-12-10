@@ -238,7 +238,7 @@ def test_simple_auth_dcr_sign_in_call_refresh(gw, simple_auth):
 
 def test_simple_auth_rejects_bad_token_as_upstream_auth_required(gw, simple_auth):
     s = gw.add_manual(simple_auth["mcp"], "simple-auth-bad", {"method": "oauth_dcr"}, tools=("get_time",))
-    headers = {**gw.user_headers(), "X-Upstream-Authorization": "Bearer not-a-real-token"}
+    headers = {**gw.user_headers(), **gw.upstream_headers(s["id"], "Bearer not-a-real-token")}
     c = RawClient(gw.http, f"/mcp/{s['id']}", headers)
     r, _, _ = c.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
                                        "clientInfo": {"name": "t", "version": "1"}})

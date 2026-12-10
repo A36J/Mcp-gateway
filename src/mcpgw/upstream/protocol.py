@@ -6,6 +6,8 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Iterable
 
+from ..limits import ResponseTooLarge
+
 # 2024-11-05 is out of scope (its HTTP+SSE transport is not supported).
 HANDSHAKE_VERSIONS: tuple[str, ...] = ("2025-03-26", "2025-06-18", "2025-11-25")
 MODERN_VERSIONS: tuple[str, ...] = ("2026-07-28",)
@@ -30,6 +32,30 @@ H_METHOD = "mcp-method"
 H_NAME = "mcp-name"
 
 GATEWAY_INFO = {"name": "mcpgw", "version": "0.1.0"}
+
+# MCP method names are case-sensitive and lowercase. A request that names one
+# of them in another case, or with odd characters, is refused, so an upstream
+# that normalises names cannot run a call the gateway did not recognise.
+CORE_METHODS = {
+    "initialize", "ping", "server/discover", "subscriptions/listen", "tools/list", "tools/call",
+    "resources/list", "resources/read", "resources/templates/list", "resources/subscribe", "resources/unsubscribe",
+    "prompts/list", "prompts/get", "completion/complete", "logging/setLevel", "sampling/createMessage",
+    "elicitation/create", "roots/list",
+}
+_CORE_FOLDED = {m.lower() for m in CORE_METHODS}
+MODERN_ERRORS = {HEADER_MISMATCH, -32021}  # MissingRequiredClientCapability
+
+
+def bad_method(method: Any) -> bool:
+    if not isinstance(method, str) or not method:
+        return True
+    if method in CORE_METHODS or method.startswith("notifications/"):
+        return False
+    # Custom methods are allowed, unless they mimic a core method or carry
+    # whitespace or control characters.
+    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in method):
+        return True
+    return method.lower() in _CORE_FOLDED
 
 
 def is_modern(version: str | None) -> bool:
@@ -98,14 +124,21 @@ class SSEEvent:
             return None
 
 
-async def parse_sse(chunks: AsyncIterator[bytes]) -> AsyncIterator[SSEEvent]:
-    """Incremental SSE parser (WHATWG rules, enough for MCP)."""
+async def parse_sse(chunks: AsyncIterator[bytes], max_event: int | None = None) -> AsyncIterator[SSEEvent]:
+    """Incremental SSE parser (WHATWG rules, enough for MCP).
+
+    `max_event` bounds one event (and any partial line), so an upstream cannot
+    grow the buffer without limit by never ending an event.
+    """
     buf = ""
     ev = SSEEvent()
     data_lines: list[str] = []
+    data_size = 0
     seen = False
     async for chunk in chunks:
         buf += chunk.decode("utf-8", errors="replace")
+        if max_event is not None and len(buf) + data_size > max_event:
+            raise ResponseTooLarge(f"SSE event larger than {max_event} bytes")
         while True:
             # Accept \r\n, \r and \n line endings.
             idx = min((i for i in (buf.find("\r\n"), buf.find("\n"), buf.find("\r")) if i >= 0), default=-1)
@@ -121,7 +154,7 @@ async def parse_sse(chunks: AsyncIterator[bytes]) -> AsyncIterator[SSEEvent]:
                 if seen:
                     ev.data = "\n".join(data_lines)
                     yield ev
-                ev, data_lines, seen = SSEEvent(), [], False
+                ev, data_lines, seen, data_size = SSEEvent(), [], False, 0
                 continue
             if line.startswith(":"):
                 if not seen:
@@ -137,6 +170,7 @@ async def parse_sse(chunks: AsyncIterator[bytes]) -> AsyncIterator[SSEEvent]:
                 value = value[1:]
             if name == "data":
                 data_lines.append(value)
+                data_size += len(value)
             elif name == "event":
                 ev.event = value
             elif name == "id":

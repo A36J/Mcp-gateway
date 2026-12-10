@@ -16,12 +16,18 @@ from typing import Any, Protocol
 from starlette.requests import Request
 
 from ..auth.inbound import Principal
+from ..servers import credential_binding
 
 UPSTREAM_CREDENTIAL_HEADER = "x-upstream-authorization"
+CREDENTIAL_BINDING_HEADER = "x-upstream-credential-binding"
 
 
 class InvalidCredential(ValueError):
     pass
+
+
+class StaleCredential(Exception):
+    """The credential was obtained for an earlier configuration of the server."""
 
 
 class CredentialSource(Protocol):
@@ -39,4 +45,8 @@ class ClientHeldCredentials:
             return None
         if not (0 < len(value) <= 16384 and all(32 <= ord(c) < 127 for c in value)):
             raise InvalidCredential("X-Upstream-Authorization has invalid characters")
+        # Never forward a token to a configuration it was not obtained for
+        # (e.g. the server's URL or sign-in host changed since sign-in).
+        if request.headers.get(CREDENTIAL_BINDING_HEADER) != credential_binding(server):
+            raise StaleCredential()
         return value

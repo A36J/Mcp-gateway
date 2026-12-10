@@ -83,7 +83,7 @@ def test_missing_upstream_credential_is_machine_readable(gw):
 def test_rejected_upstream_credential(gw):
     s = gw.add_manual(f"{gw.upstreams}/apikey/v2025-11-25/mcp", "keyed2",
                       {"method": "api_key", "header": "X-Api-Key", "scheme": "Key"})
-    headers = {**gw.user_headers(), "X-Upstream-Authorization": "Key wrong"}
+    headers = {**gw.user_headers(), **gw.upstream_headers(s["id"], "Key wrong")}
     c = RawClient(gw.http, f"/mcp/{s['id']}", headers)
     r, _, _ = c.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
                                        "clientInfo": {"name": "t", "version": "1"}})
@@ -101,7 +101,7 @@ def test_inbound_authorization_never_reaches_upstream(gw, upstream_log):
                       {"method": "api_key", "header": "X-Api-Key", "scheme": "Key"})
     jwt = gw.token()
     c = RawClient(gw.http, f"/mcp/{s['id']}", {"Authorization": f"Bearer {jwt}",
-                                               "X-Upstream-Authorization": "Key mock-key-alice",
+                                               **gw.upstream_headers(s["id"], "Key mock-key-alice"),
                                                "Cookie": "session=abc", "X-Forwarded-For": "1.2.3.4"})
     c.initialize()
     c.call("echo", {"message": "x"})
@@ -149,7 +149,7 @@ def test_oauth_dcr(gw, flavor):
     assert info["auth"]["sign_in"]["status"] == "pending"  # manual, no pin yet: never a pass
     cred = flows.login(cg, s["id"], headless=True)
     if flavor == "v2026-07-28":
-        c = RawClient(gw.http, f"/mcp/{s['id']}", {**gw.user_headers(), "X-Upstream-Authorization": cred.header_value()})
+        c = RawClient(gw.http, f"/mcp/{s['id']}", {**gw.user_headers(), **gw.upstream_headers(s["id"], cred.header_value())})
         _, msg = c.modern("tools/call", {"name": "echo", "arguments": {"message": "m"}}, name="echo")
         assert msg["result"]["content"][0]["text"] == "m"
     else:
@@ -201,6 +201,10 @@ def test_token_relay_checks(gw):
     s = oauth_server(gw, "org2", {"method": "oauth_org_app", "client": "confidential", "client_id": "org-app",
                                   "client_secret": "org-secret", "redirect_uri": REDIRECT})
     url = f"/api/client/servers/{s['id']}/oauth/token"
+    # No confirmed sign-in host yet: the org secret is not sent anywhere.
+    r = gw.http.post(url, json={"code": "x", "code_verifier": "v" * 50}, headers=gw.user_headers())
+    assert r.status_code == 403 and r.json()["error"]["code"] == "sign_in_host_unpinned"
+    gw.http.get(f"/api/client/servers/{s['id']}/connection-info", headers=gw.user_headers())  # records the pin
     r = gw.http.post(url, json={"code": "x", "code_verifier": "short"}, headers=gw.user_headers())
     assert r.status_code == 400 and "code_verifier" in r.json()["error"]["message"]
     r = gw.http.post(url, json={"code": "x", "code_verifier": "v" * 50, "redirect_uri": "https://evil.example/cb"},
@@ -446,3 +450,125 @@ def test_cli_credentials_bound_to_issuer(gw):
     cred.issuer = "https://another-as.example.com"
     with pytest.raises(flows.FlowError, match="authorization server changed"):
         flows.refresh(cg, cred)
+
+
+# ---------------------------------------------------------------------------
+# Hardening from the Greenlight design review (DESIGN.md §13)
+# ---------------------------------------------------------------------------
+
+
+def _hostile_upstream(resource: str | None = None, issuer: str | None | bool = True, token_host: str = "127.0.0.1"):
+    """An upstream with configurable protected-resource and AS metadata."""
+    from starlette.applications import Starlette
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    from conftest import ServerThread, free_port
+
+    port = free_port()
+    base = f"http://127.0.0.1:{port}"
+
+    async def mcp(_):
+        return JSONResponse({}, 401, headers={"WWW-Authenticate":
+                                              f'Bearer resource_metadata="{base}/.well-known/oauth-protected-resource/mcp"'})
+
+    async def prm(_):
+        return JSONResponse({"resource": resource or f"{base}/mcp", "authorization_servers": [base + "/as"],
+                             "scopes_supported": ["read"]})
+
+    async def asm(_):
+        doc = {"authorization_endpoint": f"{base}/as/authorize",
+               "token_endpoint": f"http://{token_host}:{port}/as/token",
+               "code_challenge_methods_supported": ["S256"], "registration_endpoint": f"{base}/as/register"}
+        if issuer is True:
+            doc["issuer"] = base + "/as"
+        elif issuer:
+            doc["issuer"] = issuer
+        return JSONResponse(doc)
+    app = Starlette(routes=[Route("/mcp", mcp, methods=["POST", "DELETE"]),
+                            Route("/.well-known/oauth-protected-resource/mcp", prm),
+                            Route("/.well-known/oauth-authorization-server/as", asm)])
+    return ServerThread(app, port=port), base
+
+
+def test_resource_mismatch_refused(gw):
+    """M5: an upstream may not have users sign in for someone else's resource."""
+    srv, base = _hostile_upstream(resource="https://api.github.com/mcp")
+    with srv:
+        d, m = detect(gw, base + "/mcp")
+        assert not m["oauth_dcr"]["usable"] and "not" in m["oauth_dcr"]["reason"]
+        s = gw.add_manual(base + "/mcp", "steer", {"method": "oauth_dcr"})
+        r = gw.http.get(f"/api/client/servers/{s['id']}/connection-info", headers=gw.user_headers())
+        assert r.status_code == 502 and r.json()["error"]["code"] == "discovery_failed"
+        assert "api.github.com" in r.json()["error"]["message"]
+
+
+def test_resource_match_rules():
+    from mcpgw.upstream.discovery import resource_matches
+    assert resource_matches("https://h.example/mcp", "https://h.example/mcp")
+    assert resource_matches("https://h.example/v1/mcp", "https://h.example/v1")
+    assert resource_matches("https://h.example/mcp", "https://h.example/")
+    assert not resource_matches("https://h.example/mcp", "https://h.example/mcp-admin")
+    assert not resource_matches("https://h.example/mcpx", "https://h.example/mcp")
+    assert not resource_matches("https://h.example/mcp", "https://other.example/mcp")
+    assert not resource_matches("https://h.example/mcp", "http://h.example/mcp")
+    assert not resource_matches("https://h.example/mcp", "https://h.example:8443/mcp")
+
+
+@pytest.mark.parametrize("issuer", [None, "https://login.example.com"])
+def test_as_metadata_must_name_its_issuer(gw, issuer):
+    """M15: metadata with a missing or foreign issuer is not used."""
+    srv, base = _hostile_upstream(issuer=issuer)
+    with srv:
+        d, m = detect(gw, base + "/mcp")
+        assert d["authorization_server"] is None and not m["oauth_dcr"]["usable"]
+
+
+def test_secret_not_sent_to_token_endpoint_off_the_pinned_domain(gw):
+    """M6: metadata keeps the pinned authorize host but moves token_endpoint elsewhere."""
+    srv, base = _hostile_upstream(token_host="127.0.0.2")
+    with srv:
+        s = gw.add_manual(base + "/mcp", "moved-token", {"method": "oauth_org_app", "client": "confidential",
+                                                         "client_id": "c", "client_secret": "org-secret",
+                                                         "redirect_uri": REDIRECT}, sign_in_host="127.0.0.1")
+        r = gw.http.post(f"/api/client/servers/{s['id']}/oauth/token", json={"code": "x", "code_verifier": "v" * 50},
+                         headers=gw.user_headers())
+        assert r.status_code == 403 and r.json()["error"]["code"] == "token_endpoint_mismatch"
+
+
+def test_stale_credential_is_not_forwarded(gw, upstream_log):
+    """M21: after the server's configuration changes, an old credential never reaches the upstream."""
+    s = gw.add_manual(f"{gw.upstreams}/apikey/v2025-11-25/mcp", "rebind", {"method": "api_key", "header": "X-Api-Key",
+                                                                         "scheme": "Key"}, tools=("echo",))
+    old = gw.upstream_headers(s["id"], "Key mock-key-alice")
+    c = RawClient(gw.http, f"/mcp/{s['id']}", {**gw.user_headers(), **old})
+    c.initialize()
+    # The admin changes how the credential is sent (the same applies to URL, scopes or sign-in host).
+    r = gw.admin("PATCH", f"/api/admin/servers/{s['id']}",
+                 json={"auth": {"method": "api_key", "header": "X-Other-Key", "scheme": "Key"}})
+    assert r.status_code == 200
+    httpx.post(gw.upstreams + "/_inspect/clear")
+    c2 = RawClient(gw.http, f"/mcp/{s['id']}", {**gw.user_headers(), **old})
+    r, _, _ = c2.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                        "clientInfo": {"name": "t", "version": "1"}})
+    assert r.status_code == 401 and r.json()["error"]["auth"]["reason"] == "stale"
+    assert upstream_log() == []
+    # Missing binding: same answer.
+    c3 = RawClient(gw.http, f"/mcp/{s['id']}", {**gw.user_headers(), "X-Upstream-Authorization": "Key mock-key-alice"})
+    r, _, _ = c3.request("initialize", {"protocolVersion": "2025-11-25", "capabilities": {},
+                                        "clientInfo": {"name": "t", "version": "1"}})
+    assert r.status_code == 401 and r.json()["error"]["auth"]["reason"] == "stale"
+
+
+def test_cli_credentials_are_per_user(gw, tmp_path):
+    """M18: a second person using the same CLI store does not inherit the first one's sign-ins."""
+    from mcpgw_cli.main import main
+
+    gw.add_manual(f"{gw.upstreams}/apikey/v2025-11-25/mcp", "per-user", {"method": "api_key", "header": "X-Api-Key",
+                                                                        "scheme": "Key"}, tools=("echo",))
+    store = str(tmp_path / "creds.json")
+    alice = ["--gateway", gw.url, "--jwt", gw.token("alice", ("eng",)), "--store", store]
+    bob = ["--gateway", gw.url, "--jwt", gw.token("bob", ("eng",)), "--store", store]
+    assert main(alice + ["login", "per-user", "--field", "token=mock-key-alice"]) == 0
+    assert main(alice + ["call", "per-user", "echo", '{"message": "a"}']) == 0
+    assert main(bob + ["call", "per-user", "echo", '{"message": "b"}']) == 1  # no credential of bob's

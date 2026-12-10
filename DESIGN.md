@@ -524,6 +524,16 @@ schema in `modelcontextprotocol/registry` at the spike.
   dropdown, because three of the five fixtures (Datadog, Linear, Atlassian)
   offer only DCR among OAuth methods. Detect marks it deprecated, and the
   suggestion order already prefers CIMD.
+- **The token relay needs a confirmed sign-in host** (a tightening of the
+  brief, which says "no pin yet: proceed"). Connection-info still follows the
+  brief: it answers with status `pending`, and a manual server records its pin
+  on that first answer. But the relay sends the org's client secret only when
+  a pin exists, and only to a token endpoint and issuer on the pinned
+  registrable domain (403 `sign_in_host_unpinned` /
+  `token_endpoint_mismatch`). Otherwise hostile metadata could keep the real
+  authorization host and point `token_endpoint` at itself to collect the
+  secret. Revert in `oauth.py` if the brief's wording must hold literally;
+  see open question 5.
 - **Admins are users too:** admin rights do not grant access to servers;
   only group grants do.
 - **Not-granted servers answer 404**, not 403, so server ids cannot be probed.
@@ -575,6 +585,64 @@ authorization server plus protected MCP server). What they showed:
 - With `--oauth-strict`, the server checks the RFC 8707 audience: sign-in
   through the gateway works because connection-info hands out the `resource`
   from the server's protected-resource metadata.
+
+## 10b. Checked against the Greenlight MCP design review
+
+A design review of another MCP gateway in the same programme (Greenlight
+`dev`, 2026-11-25) listed findings M1–M34. Each was checked against this
+gateway.
+
+**Fixed here** (tests in `tests/test_hardening.py`, `tests/test_auth.py`,
+`tests/test_netsafe.py`):
+
+| Review | Same class of issue here | Fix |
+|---|---|---|
+| M5 sign-in steering | `discover_oauth` took the protected-resource `resource` as published | `resource` must have the MCP URL's origin and a path that is a segment prefix of it (RFC 9728 §3.3, §7.3); otherwise discovery fails |
+| M15 issuer match | AS metadata without `issuer` was accepted | `issuer` must be present and equal the issuer it was fetched for |
+| M6 secret to any token endpoint | the relay posted the org secret to the discovered `token_endpoint` | token endpoint and issuer must share the pinned registrable domain; no pin means no secret (§10) |
+| M21 config change keeps tokens flowing | a client-held token was forwarded to whatever `url` the server had now | `credential_binding`: a fingerprint of URL, auth method and config, scopes, client id, OAuth endpoints and pin. Clients echo it in `X-Upstream-Credential-Binding`. A mismatch is 401 `upstream_auth_required` with reason `stale`, and nothing is forwarded |
+| M24 gzip bomb, unbounded streams | relay and discovery let httpx inflate whole chunks | `limits.py` reads raw bytes and inflates at most 64 KiB per step: 16 MiB per JSON body or SSE event, 1 MiB per metadata document or token response. Upstreams are asked for `identity` encoding, and unknown encodings are refused |
+| M26 queued call runs after the client left | the relay kept waiting for a pooled connection | the relay watches for client disconnect while waiting; a queued request is never sent (audit `cancelled`, 499) |
+| M27 cancel not propagated | same, while waiting for upstream headers or a JSON body | the upstream request is closed, which is cancellation in 2026-07-28 |
+| R7-F8 broken stream ends cleanly | the relay ended the client's SSE response normally | it aborts the client's stream so the client sees the break and re-issues |
+| M33 silent downgrade | an upstream `-32020`/`-32021` on `server/discover` became "use 2025" | modern errors pass through; the gateway's own probe reports them instead of falling back |
+| R5-T5 case variants | `Tools/Call` reached the upstream unchecked | core method names in another case, or with whitespace or control characters, are refused (400, `-32600`) |
+| M8 private ranges | AWS (`fd00:ec2::254`) and GCP (`fd20:ce::254`) IPv6 metadata and Alibaba's `100.100.100.200` sat in allowed private ranges | explicitly refused |
+| M9 no egress backstop | no NetworkPolicy shipped | `deploy/k8s/networkpolicy.yaml`; the ConfigMap's `MCPGW_OWN_HOSTS` carries the cluster CIDRs |
+| M18 credentials not per person | the CLI store was keyed by server only | keyed by gateway user, gateway URL and server |
+| R3-C7 upstream text relayed | the challenge's `scope` and `error` were echoed as is | well-formed tokens only, at most 512 characters |
+| audit gaps | admin changes were not logged | structured `admin_action` log with actor, action and before/after of non-secret fields |
+| `X-Forwarded-*` | uvicorn trusted them from anyone | only from `FORWARDED_ALLOW_IPS` (default loopback) |
+
+**Already handled by this design:**
+
+- **M4 token passthrough.** The client's upstream token is obtained for the
+  *upstream's* resource (connection-info hands out the resource from the
+  upstream's own metadata, now validated). The gateway's JWT is a separate
+  credential and is never forwarded (tested). This is the "transparent relay"
+  option the review recommends.
+- **M3 access control.** Every MCP request needs the JWT and a group grant;
+  there are no other key kinds.
+- **M7/M16 unauthenticated OAuth endpoints.** Connection-info and the relay
+  need the JWT and a grant on every call. The discovery cache never skips
+  either check. The PKCE verifier stays with the client, so a leaked code
+  cannot be redeemed through the gateway.
+- **M22 DNS rebinding.** Connect-time resolution pins the judged address.
+- **M25 well-known.** The protected-resource documents make no outbound calls,
+  reveal no server data and use the configured `public_url`.
+- **R5-T6 legacy sessions.** Sealed session ids are bound to user and server.
+- **M20 alias reuse.** Grants live on the server row (by id), and clients key
+  credentials by server id.
+- **M1/M2 annotations, duplicates.** The allow-list is by name and set by an
+  admin; server-supplied hints are never trusted.
+- **Body/header confusion.** The relay forwards its own re-serialisation of
+  the JSON it judged, so duplicate JSON keys cannot make the upstream see
+  something else.
+- **M29/M30 deleting logins on a 400.** The CLI never deletes a credential;
+  it asks the user to sign in again.
+
+**Not applicable:** client-sidecar policy, idempotency and approval items
+(M10–M14, M28, M31, M32, M34), and the backend-specific M19 and M23.
 
 ## 11. Known limits
 
@@ -629,5 +697,8 @@ authorization server plus protected MCP server). What they showed:
    name (`<slug>.mcp-gateway.example.com`), which needs wildcard DNS and TLS;
    (c) make every endpoint look dual-era by translating (open question 1).
    Recommendation: (a) now, (b) if third-party clients matter.
-5. **Audit retention.** How long should audit rows be kept, and should they be
+5. **Relay without a pin.** The brief says an unpinned server proceeds with
+   status `pending`. The relay now refuses to send an org secret until a pin
+   exists (§10). Keep this tightening, or follow the brief literally?
+6. **Audit retention.** How long should audit rows be kept, and should they be
    exported? Nothing prunes them today.

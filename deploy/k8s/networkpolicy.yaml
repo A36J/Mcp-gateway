@@ -1,0 +1,40 @@
+# Network-level backstop for the gateway's own SSRF checks (netsafe.py).
+# The gateway must reach public MCP servers and customers' internal servers on
+# private ranges, but never the cluster itself or cloud metadata.
+# REPLACE the two CIDRs with this cluster's pod and service ranges, and keep
+# MCPGW_OWN_HOSTS in the ConfigMap in step with them.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mcpgw-egress
+spec:
+  podSelector:
+    matchLabels: { app: mcpgw }
+  policyTypes: [Egress, Ingress]
+  ingress:
+    - ports: [{ port: 8080, protocol: TCP }]   # from the ingress controller; narrow with a namespaceSelector
+  egress:
+    # DNS
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels: { k8s-app: kube-dns }
+      ports: [{ port: 53, protocol: UDP }, { port: 53, protocol: TCP }]
+    # Postgres
+    - to:
+        - podSelector:
+            matchLabels: { app: postgres }
+      ports: [{ port: 5432, protocol: TCP }]
+    # Everything else, except the cluster and link-local (cloud metadata)
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.244.0.0/16      # REPLACE: pod CIDR
+              - 10.96.0.0/12       # REPLACE: service CIDR
+              - 169.254.0.0/16     # link-local, including 169.254.169.254
+        - ipBlock:
+            cidr: ::/0
+            except:
+              - fe80::/10
+              - fd00:ec2::/32       # AWS IMDS over IPv6

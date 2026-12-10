@@ -8,6 +8,8 @@ and is never returned by any API.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import uuid
 from datetime import datetime, timezone
@@ -135,6 +137,24 @@ def upstream_header(cfg: AuthConfig) -> str | None:
     if isinstance(cfg, ApiKeyConfig):
         return cfg.header
     return "Authorization"
+
+
+def credential_binding(row: Any) -> str:
+    """Fingerprint of everything an upstream credential was obtained for.
+
+    It changes when the URL, auth method, upstream header, scopes, client id,
+    OAuth endpoints or pinned sign-in host change. Clients send it back with
+    their credential, and the gateway refuses to forward a credential obtained
+    for an earlier configuration, for example to a server whose URL now points
+    at a different host.
+    """
+    cfg = dict(row["auth_config"] or {})
+    cfg.pop("help", None)
+    cfg.pop("prerequisites", None)
+    cfg.pop("scopes_overridden", None)
+    material = {"id": str(row["id"]), "url": row["url"], "method": row["auth_method"], "auth": cfg,
+                "oauth": row["oauth_endpoints"], "pin": row["sign_in_host"]}
+    return hashlib.sha256(json.dumps(material, sort_keys=True, default=str).encode()).hexdigest()[:32]
 
 
 # ---------------------------------------------------------------------------

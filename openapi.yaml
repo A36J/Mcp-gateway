@@ -266,7 +266,7 @@ paths:
         "200": { description: Connection info, content: { application/json: { schema: { $ref: "#/components/schemas/ConnectionInfo" } } } }
         "403": { description: "`sign_in_host_mismatch`: refused until an admin re-confirms", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "404": { $ref: "#/components/responses/NotFound" }
-        "502": { description: "`pkce_s256_unsupported`, `discovery_failed`, `dcr_unavailable`, `unsafe_url`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "502": { description: "`pkce_s256_unsupported`, `discovery_failed` (including a protected-resource `resource` that is not this server, or AS metadata without a matching `issuer`), `dcr_unavailable`, `unsafe_url`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/client/servers/{serverId}/oauth/token:
     parameters: [{ $ref: "#/components/parameters/ServerId" }]
     post:
@@ -284,7 +284,7 @@ paths:
       responses:
         "200": { description: The provider's token response, content: { application/json: { schema: { $ref: "#/components/schemas/TokenResponse" } } } }
         "400": { description: "`invalid_request`, `relay_not_applicable`, or the provider's own OAuth error body", content: { application/json: { schema: {} } } }
-        "403": { description: "`sign_in_host_mismatch`" }
+        "403": { description: "`sign_in_host_mismatch`; `sign_in_host_unpinned` (no confirmed sign-in host: the secret is not sent); `token_endpoint_mismatch` (token endpoint or issuer off the pinned registrable domain)" }
         "404": { $ref: "#/components/responses/NotFound" }
   /api/client/servers/{serverId}/oauth/refresh:
     parameters: [{ $ref: "#/components/parameters/ServerId" }]
@@ -341,6 +341,7 @@ paths:
     parameters:
       - { $ref: "#/components/parameters/ServerId" }
       - { $ref: "#/components/parameters/UpstreamCredential" }
+      - { $ref: "#/components/parameters/CredentialBinding" }
       - { name: Mcp-Session-Id, in: header, schema: { type: string }, description: "Sealed by the gateway; bound to this server and user. Opaque to clients." }
       - { name: MCP-Protocol-Version, in: header, schema: { type: string, enum: ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"] } }
     post:
@@ -368,7 +369,7 @@ paths:
       responses:
         "200": { description: "JSON-RPC response, as `application/json` or `text/event-stream`" }
         "202": { description: Accepted (notification or response) }
-        "400": { description: "JSON-RPC error: -32022 (unsupported version), -32020 (header mismatch), -32600" }
+        "400": { description: "JSON-RPC error: -32022 (unsupported version), -32020 (header mismatch), -32600 (including a core method name in another case, e.g. Tools/Call)" }
         "401":
           description: |
             Either the gateway JWT is missing or invalid (`WWW-Authenticate: Bearer ... resource_metadata=...`), or the
@@ -376,7 +377,8 @@ paths:
             `UpstreamAuthRequired`).
           content: { application/json: { schema: { $ref: "#/components/schemas/UpstreamAuthRequired" } } }
         "404": { description: "Server not granted or not found; or the session is unknown, expired, or belongs to another user" }
-        "502": { description: "`upstream_unreachable` (including refusal by the network policy), `upstream_redirect`" }
+        "499": { description: The client disconnected before the upstream answered; the upstream request was closed (never sent if it was still queued). }
+        "502": { description: "`upstream_unreachable` (including refusal by the network policy), `upstream_redirect`, `upstream_bad_response` (too large, or an unsupported Content-Encoding)" }
     get:
       tags: [mcp]
       summary: Server-to-client SSE stream for a 2025 session
@@ -436,6 +438,11 @@ components:
       in: header
       schema: { type: string }
       description: The user's upstream credential, complete (e.g. `Bearer abc`, `Basic dXNlcjpzZWNyZXQ=`, `Key abc`).
+    CredentialBinding:
+      name: X-Upstream-Credential-Binding
+      in: header
+      schema: { type: string }
+      description: "connection-info's `credential_binding` at sign-in. Required with X-Upstream-Authorization. If the server's URL, auth, scopes or sign-in host changed since, the gateway answers 401 upstream_auth_required with reason `stale` and does not forward the credential."
   responses:
     Unauthorized:
       description: Missing or invalid gateway JWT
@@ -469,7 +476,7 @@ components:
               type: object
               properties:
                 method: { $ref: "#/components/schemas/AuthMethod" }
-                reason: { enum: [missing, rejected, forbidden, insufficient_scope] }
+                reason: { enum: [missing, stale, rejected, forbidden, insufficient_scope] }
                 upstream_header: { type: [string, "null"] }
                 connection_info_url: { type: string, format: uri }
                 upstream_status: { type: integer }
@@ -691,6 +698,7 @@ components:
         server: { type: object, properties: { id: { type: string }, slug: { type: string }, title: { type: string } } }
         mcp_url: { type: string, format: uri }
         upstream_credential_header: { const: X-Upstream-Authorization }
+        credential_binding: { type: string, description: "Send back in X-Upstream-Credential-Binding with the credential obtained now." }
         upstream_header: { type: [string, "null"], description: Header the gateway uses upstream }
         auth:
           type: object

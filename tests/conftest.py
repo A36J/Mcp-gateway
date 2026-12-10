@@ -238,6 +238,11 @@ class GW:
     def user_headers(self, sub: str = "alice", groups: tuple[str, ...] = ("eng",)) -> dict[str, str]:
         return {"Authorization": "Bearer " + self.token(sub, groups)}
 
+    def upstream_headers(self, server_id: str, credential: str, user=("alice", ("eng",))) -> dict[str, str]:
+        """The two headers plus the credential binding from connection-info."""
+        info = self.http.get(f"/api/client/servers/{server_id}/connection-info", headers=self.user_headers(*user)).json()
+        return {"X-Upstream-Authorization": credential, "X-Upstream-Credential-Binding": info["credential_binding"]}
+
     def admin(self, method: str, path: str, **kw) -> httpx.Response:
         return self.http.request(method, path, headers={**self.admin_headers(), **kw.pop("headers", {})}, **kw)
 

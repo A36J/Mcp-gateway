@@ -35,6 +35,14 @@ _PRIVATE_NETS = [
     ipaddress.ip_network(n)
     for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7")
 ]
+# Cloud metadata services that live inside otherwise-allowed private ranges
+# (169.254.169.254 is already refused as link-local).
+_METADATA = [
+    ipaddress.ip_network(n)
+    for n in ("fd00:ec2::254/128",      # AWS IMDS over IPv6
+              "fd20:ce::254/128",       # GCP metadata over IPv6
+              "100.100.100.200/32")     # Alibaba Cloud metadata (inside 100.64/10)
+]
 _EXTRA_FORBIDDEN = [
     ipaddress.ip_network(n)
     for n in ("0.0.0.0/8", "255.255.255.255/32", "192.0.0.0/24", "198.18.0.0/15", "64:ff9b::/96", "2001:db8::/32")
@@ -73,6 +81,8 @@ class NetPolicy:
             ip = ip.ipv4_mapped
         if any(ip in n for n in self._own_nets):
             return "refused: the gateway's own service"
+        if any(ip in n for n in _METADATA):
+            return "refused: cloud metadata service"
         if ip.is_loopback:
             return "private" if self.allow_loopback else "refused: loopback"
         if ip.is_link_local:

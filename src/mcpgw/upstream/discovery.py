@@ -16,6 +16,15 @@ from urllib.parse import urlsplit, urlunsplit
 
 import httpx2 as httpx
 
+from ..limits import (
+    MAX_JSON_BYTES,
+    MAX_METADATA_BYTES,
+    NO_COMPRESSION,
+    ResponseTooLarge,
+    UnsupportedEncoding,
+    iter_bounded,
+    read_bounded,
+)
 from ..netsafe import NetPolicy, UnsafeURLError, is_policy_refusal
 from . import protocol as P
 
@@ -65,12 +74,12 @@ class ConnectResult:
 async def _read_jsonrpc(resp: httpx.Response, want_id: Any) -> dict[str, Any] | None:
     ctype = resp.headers.get("content-type", "")
     if "text/event-stream" in ctype:
-        async for ev in P.parse_sse(resp.aiter_bytes()):
+        async for ev in P.parse_sse(iter_bounded(resp, MAX_JSON_BYTES), max_event=MAX_JSON_BYTES):
             msg = ev.json()
             if isinstance(msg, dict) and msg.get("id") == want_id and P.is_response(msg):
                 return msg
         return None
-    body = await resp.aread()
+    body = await read_bounded(resp, MAX_JSON_BYTES)
     try:
         msg = json.loads(body)
     except ValueError:
@@ -81,13 +90,15 @@ async def _read_jsonrpc(resp: httpx.Response, want_id: Any) -> dict[str, Any] | 
 
 
 async def _post(client: httpx.AsyncClient, url: str, body: dict, headers: dict[str, str]) -> tuple[httpx.Response, dict | None]:
-    req = client.build_request("POST", url, json=body, headers={"accept": ACCEPT, **headers})
+    req = client.build_request("POST", url, json=body, headers={"accept": ACCEPT, **NO_COMPRESSION, **headers})
     resp = await client.send(req, stream=True, follow_redirects=False)
     try:
         if resp.status_code >= 300:
-            await resp.aread()
             return resp, None
-        return resp, await _read_jsonrpc(resp, body.get("id"))
+        try:
+            return resp, await _read_jsonrpc(resp, body.get("id"))
+        except (ResponseTooLarge, UnsupportedEncoding):
+            return resp, None
     finally:
         await resp.aclose()
 
@@ -125,6 +136,11 @@ async def _try_modern(client, url, headers) -> ConnectResult | None:
                             {**h, "mcp-method": "server/discover"})
     if resp.status_code in (401, 403):
         return _auth_fail(resp)
+    err = (msg or {}).get("error") if isinstance((msg or {}).get("error"), dict) else None
+    if err and err.get("code") in P.MODERN_ERRORS:
+        # A modern server rejected our probe: report it, do not downgrade.
+        return ConnectResult(ok=False, status=resp.status_code, era="modern", protocol_version=v,
+                             error=f"server/discover failed: {err.get('message')}")
     if not msg or "result" not in msg or v not in (msg["result"].get("supportedVersions") or []):
         return None  # not positive modern evidence: fall back
     server_info = (msg["result"].get("_meta") or {}).get(P.SERVER_INFO_META_KEY)
@@ -242,16 +258,23 @@ def _well_known(url: str, suffix: str, *, insert: bool = True) -> str:
 
 async def _get_json(client: httpx.AsyncClient, url: str) -> dict | None:
     try:
-        r = await client.get(url, headers={"accept": "application/json", "MCP-Protocol-Version": P.LATEST_HANDSHAKE},
-                             follow_redirects=True)
+        req = client.build_request("GET", url, headers={"accept": "application/json", **NO_COMPRESSION,
+                                                        "MCP-Protocol-Version": P.LATEST_HANDSHAKE})
+        r = await client.send(req, stream=True, follow_redirects=True)
+        try:
+            if r.status_code != 200:
+                return None
+            body = await read_bounded(r, MAX_METADATA_BYTES)
+        finally:
+            await r.aclose()
     except httpx.HTTPError as e:
         if is_policy_refusal(e):
             raise DiscoveryError("unsafe_url", str(e)) from e
         return None
-    if r.status_code != 200:
+    except (ResponseTooLarge, UnsupportedEncoding):
         return None
     try:
-        doc = r.json()
+        doc = json.loads(body)
     except ValueError:
         return None
     return doc if isinstance(doc, dict) else None
@@ -300,11 +323,13 @@ async def fetch_as_metadata(client: httpx.AsyncClient, issuer: str, policy: NetP
         doc = await _get_json(client, url)
         if not doc or not doc.get("authorization_endpoint") or not doc.get("token_endpoint"):
             continue
-        if doc.get("issuer") and doc["issuer"].rstrip("/") != issuer.rstrip("/"):
-            continue  # RFC 8414 §3.3: issuer must match
+        # RFC 8414 §3.3: the metadata must name the issuer it was fetched for.
+        # A missing issuer is refused too, so metadata cannot be borrowed.
+        if not isinstance(doc.get("issuer"), str) or doc["issuer"].rstrip("/") != issuer.rstrip("/"):
+            continue
         asm = ASMetadata(
             url=url,
-            issuer=doc.get("issuer") or issuer,
+            issuer=doc["issuer"],
             authorization_endpoint=doc["authorization_endpoint"],
             token_endpoint=doc["token_endpoint"],
             registration_endpoint=doc.get("registration_endpoint"),
@@ -340,6 +365,22 @@ class OAuthDiscovery:
         return self.as_metadata.scopes_supported
 
 
+def resource_matches(mcp_url: str, resource: str) -> bool:
+    """RFC 9728 §3.3 / §7.3: the advertised resource must identify this server.
+
+    Same scheme, host and port, and the resource's path must be the MCP URL's
+    path or a parent of it on a segment boundary. Otherwise an upstream could
+    have users sign in for, and send it tokens meant for, someone else's resource.
+    """
+    a, b = urlsplit(mcp_url), urlsplit(resource)
+    if (a.scheme.lower(), (a.hostname or "").lower(), a.port) != (b.scheme.lower(), (b.hostname or "").lower(), b.port):
+        return False
+    if b.query or b.fragment:
+        return False
+    rp = b.path.rstrip("/")
+    return rp == "" or a.path.rstrip("/") == rp or a.path.startswith(rp + "/")
+
+
 def canonical_resource(url: str) -> str:
     p = urlsplit(url)
     return urlunsplit((p.scheme.lower(), p.netloc.lower(), p.path, p.query, ""))
@@ -359,6 +400,10 @@ async def discover_oauth(client: httpx.AsyncClient, mcp_url: str, policy: NetPol
     if www_authenticate is None:
         www_authenticate = await _unauthenticated_challenge(client, mcp_url)
     prm = await fetch_resource_metadata(client, mcp_url, www_authenticate, policy)
+    if prm and prm.resource and not resource_matches(mcp_url, prm.resource):
+        raise DiscoveryError("resource_mismatch",
+                             f"the server's protected-resource metadata names {prm.resource!r}, "
+                             f"which is not {mcp_url!r}; refusing to sign in for another resource")
     issuers = prm.authorization_servers if prm else []
     if not issuers:
         # 2025-03-26 servers have no resource metadata: the authorization

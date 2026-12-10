@@ -14,6 +14,7 @@ data:
   MCPGW_FEED_PUBLIC_KEYS: REPLACE_WITH_BASE64_ED25519_PUBLIC_KEY
   MCPGW_FEED_POLL_SECONDS: "900"
   MCPGW_CIMD_REDIRECT_URIS: http://127.0.0.1:53682/callback
-  # The gateway's own services: never allowed as upstreams. Add the cluster's
-  # service and pod CIDRs if upstreams must not reach in-cluster services.
-  MCPGW_OWN_HOSTS: mcpgw,mcpgw.default.svc,mcpgw.default.svc.cluster.local
+  # Never allowed as upstreams: the gateway's own names, and the cluster's pod
+  # and service CIDRs (REPLACE with this cluster's), so an "internal" upstream
+  # cannot be an in-cluster service. networkpolicy.yaml repeats this at L3/L4.
+  MCPGW_OWN_HOSTS: mcpgw,mcpgw.default.svc,mcpgw.default.svc.cluster.local,10.244.0.0/16,10.96.0.0/12

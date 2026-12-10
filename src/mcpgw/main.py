@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import random
 import uuid
 from contextlib import asynccontextmanager
@@ -149,6 +150,23 @@ async def admin(request: Request) -> Principal:
     return p
 
 
+_audit_log = logging.getLogger("mcpgw.admin")
+_LOGGED_FIELDS = ("slug", "title", "url", "auth_method", "auth_config", "grants", "allowed_tools", "catalog_version",
+                  "sign_in")
+
+
+def _admin_log(p: Principal, action: str, before: dict | None, after: dict | None) -> None:
+    """Structured log of an admin change: who, what, and the before/after of
+    non-secret fields (the client secret is never in a server view)."""
+    changes = {}
+    for f in _LOGGED_FIELDS:
+        b, a = (before or {}).get(f), (after or {}).get(f)
+        if b != a:
+            changes[f] = {"before": b, "after": a}
+    _audit_log.info("admin_action", extra={"admin": {
+        "actor": p.user_id, "action": action, "server_id": (after or before or {}).get("id"), "changes": changes}})
+
+
 def _granted(p: Principal, row) -> bool:
     return bool(p.groups & set(row["grants"]))
 
@@ -253,12 +271,16 @@ def _routes(app: FastAPI, settings: Settings) -> None:
     @app.post("/api/admin/servers", status_code=201, tags=["admin-servers"])
     async def servers_create(request: Request, body: CreateFromCatalog, p: Principal = Depends(admin)):
         gw = gw_of(request)
-        return await gw.servers.create_from_catalog(body, p.user_id, gw.policy)
+        out = await gw.servers.create_from_catalog(body, p.user_id, gw.policy)
+        _admin_log(p, "server.create_from_catalog", None, out)
+        return out
 
     @app.post("/api/admin/servers/manual", status_code=201, tags=["admin-servers"])
     async def servers_create_manual(request: Request, body: CreateManual, p: Principal = Depends(admin)):
         gw = gw_of(request)
-        return await gw.servers.create_manual(body, p.user_id, gw.policy)
+        out = await gw.servers.create_manual(body, p.user_id, gw.policy)
+        _admin_log(p, "server.create_manual", None, out)
+        return out
 
     @app.post("/api/admin/servers/detect", tags=["admin-servers"])
     async def servers_detect(request: Request, body: dict = Body(..., examples=[{"url": "https://mcp.example.com/mcp"}]),
@@ -274,21 +296,32 @@ def _routes(app: FastAPI, settings: Settings) -> None:
         return await gw_of(request).servers.get_view(server_id)
 
     @app.patch("/api/admin/servers/{server_id}", tags=["admin-servers"])
-    async def servers_update(request: Request, server_id: str, body: UpdateServer, _: Principal = Depends(admin)):
-        return await gw_of(request).servers.update(server_id, body)
+    async def servers_update(request: Request, server_id: str, body: UpdateServer, p: Principal = Depends(admin)):
+        svc = gw_of(request).servers
+        before = await svc.get_view(server_id)
+        out = await svc.update(server_id, body)
+        _admin_log(p, "server.update", before, out)
+        return out
 
     @app.delete("/api/admin/servers/{server_id}", status_code=204, tags=["admin-servers"])
-    async def servers_delete(request: Request, server_id: str, _: Principal = Depends(admin)):
-        await gw_of(request).servers.delete(server_id)
+    async def servers_delete(request: Request, server_id: str, p: Principal = Depends(admin)):
+        svc = gw_of(request).servers
+        before = await svc.get_view(server_id)
+        await svc.delete(server_id)
+        _admin_log(p, "server.delete", before, None)
         return Response(status_code=204)
 
     @app.put("/api/admin/servers/{server_id}/grants", tags=["admin-servers"])
     async def servers_grants(request: Request, server_id: str, body: dict = Body(..., examples=[{"grants": ["eng"]}]),
-                             _: Principal = Depends(admin)):
+                             p: Principal = Depends(admin)):
         grants = body.get("grants")
         if not isinstance(grants, list) or not all(isinstance(g, str) for g in grants):
             raise ServerError(422, "invalid_request", "grants must be a list of group names")
-        return await gw_of(request).servers.update(server_id, UpdateServer(grants=grants))
+        svc = gw_of(request).servers
+        before = await svc.get_view(server_id)
+        out = await svc.update(server_id, UpdateServer(grants=grants))
+        _admin_log(p, "server.grants", before, out)
+        return out
 
     @app.get("/api/admin/servers/{server_id}/tools", tags=["admin-servers"])
     async def servers_tools(request: Request, server_id: str, live: bool = True, _: Principal = Depends(admin)):
@@ -317,11 +350,15 @@ def _routes(app: FastAPI, settings: Settings) -> None:
     @app.put("/api/admin/servers/{server_id}/tools", tags=["admin-servers"])
     async def servers_set_tools(request: Request, server_id: str,
                                 body: dict = Body(..., examples=[{"allowed_tools": ["search"]}]),
-                                _: Principal = Depends(admin)):
+                                p: Principal = Depends(admin)):
         tools = body.get("allowed_tools")
         if not isinstance(tools, list) or not all(isinstance(t, str) for t in tools):
             raise ServerError(422, "invalid_request", "allowed_tools must be a list of tool names")
-        return await gw_of(request).servers.update(server_id, UpdateServer(allowed_tools=tools))
+        svc = gw_of(request).servers
+        before = await svc.get_view(server_id)
+        out = await svc.update(server_id, UpdateServer(allowed_tools=tools))
+        _admin_log(p, "server.allowed_tools", before, out)
+        return out
 
     @app.get("/api/admin/servers/{server_id}/update", tags=["admin-servers"])
     async def servers_diff(request: Request, server_id: str, _: Principal = Depends(admin)):
@@ -329,18 +366,25 @@ def _routes(app: FastAPI, settings: Settings) -> None:
 
     @app.post("/api/admin/servers/{server_id}/update/apply", tags=["admin-servers"])
     async def servers_apply(request: Request, server_id: str, body: ApplyUpdate = Body(default_factory=ApplyUpdate),
-                            _: Principal = Depends(admin)):
+                            p: Principal = Depends(admin)):
         gw = gw_of(request)
-        return await gw.servers.apply_update(server_id, body, gw.policy)
+        before = await gw.servers.get_view(server_id)
+        out = await gw.servers.apply_update(server_id, body, gw.policy)
+        _admin_log(p, "server.apply_update", before, out)
+        return out
 
     @app.post("/api/admin/servers/{server_id}/sign-in/confirm", tags=["admin-servers"])
     async def servers_confirm_pin(request: Request, server_id: str,
                                   body: dict = Body(..., examples=[{"host": "login.example.com"}]),
-                                  _: Principal = Depends(admin)):
+                                  p: Principal = Depends(admin)):
         host = body.get("host")
         if not isinstance(host, str) or not host or "/" in host:
             raise ServerError(422, "invalid_request", "host is required")
-        return await gw_of(request).servers.confirm_pin(server_id, host)
+        svc = gw_of(request).servers
+        before = await svc.get_view(server_id)
+        out = await svc.confirm_pin(server_id, host)
+        _admin_log(p, "server.confirm_sign_in_host", before, out)
+        return out
 
     # ------------------------------------------------------------------ admin: audit
 
@@ -496,6 +540,8 @@ def run() -> None:
 
     setup_logging()
     s = get_settings()
+    # Trust X-Forwarded-* only from the proxies named in FORWARDED_ALLOW_IPS
+    # (uvicorn's own setting; default: none but loopback).
     uvicorn.run(create_app(s), host="0.0.0.0", port=8080, log_config=None, proxy_headers=True,
-                forwarded_allow_ips="*")
+                forwarded_allow_ips=os.environ.get("FORWARDED_ALLOW_IPS", "127.0.0.1"))
 

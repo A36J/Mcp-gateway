@@ -70,22 +70,23 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{s['name']:40} {m['auth_method']:14} {s['remotes'][0]['url']}")
             return 0
         sid = gw.resolve(args.server)
+        key = gw.store_key(sid)
         if args.cmd == "info":
             print(json.dumps(gw.connection_info(sid), indent=2))
         elif args.cmd == "login":
             fields = dict(f.split("=", 1) for f in args.field)
-            creds[sid] = login(gw, sid, api_key_fields=fields, headless=args.headless, login_hint=args.login_hint,
+            creds[key] = login(gw, sid, api_key_fields=fields, headless=args.headless, login_hint=args.login_hint,
                                redirect_uri=args.redirect_uri)
             store.save(creds)
-            print(f"signed in to {args.server} ({creds[sid].method})")
+            print(f"signed in to {args.server} ({creds[key].method})")
         elif args.cmd == "refresh":
-            creds[sid] = refresh(gw, creds[sid])
+            creds[key] = refresh(gw, creds[key])
             store.save(creds)
             print("refreshed")
         elif args.cmd in ("tools", "call"):
-            cred = creds.get(sid)
+            cred = creds.get(key)
             if cred and cred.expired and cred.refresh_token:
-                creds[sid] = cred = refresh(gw, cred)
+                creds[key] = cred = refresh(gw, cred)
                 store.save(creds)
             elicit = (lambda msg, schema: json.loads(args.elicit_answer)) if getattr(args, "elicit_answer", None) else None
 
@@ -101,7 +102,7 @@ def main(argv: list[str] | None = None) -> int:
                 if not (e.reason == "rejected" and cred and cred.refresh_token):
                     raise FlowError(f"{e} Run: mcpgw-cli login {args.server}") from None
                 try:
-                    creds[sid] = cred = refresh(gw, cred)
+                    creds[key] = cred = refresh(gw, cred)
                 except FlowError as r:
                     raise FlowError(f"{e} Refresh failed ({r}). Run: mcpgw-cli login {args.server}") from None
                 store.save(creds)

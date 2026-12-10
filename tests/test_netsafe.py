@@ -31,6 +31,10 @@ from mcpgw.upstream.discovery import DiscoveryError, detect, discover_oauth
     ("http://[::1]/mcp", False),
     ("http://[::ffff:127.0.0.1]/mcp", False),
     ("http://169.254.169.254/latest/meta-data", False),
+    ("http://[fd00:ec2::254]/latest/meta-data", False),   # AWS IMDS, IPv6 (inside fc00::/7)
+    ("http://[fd20:ce::254]/computeMetadata/v1", False),  # GCP metadata, IPv6
+    ("http://100.100.100.200/latest/meta-data", False),   # Alibaba (inside 100.64/10)
+    ("http://[::ffff:169.254.169.254]/", False),
     ("http://[fe80::1]/mcp", False),
     ("http://0.0.0.0/mcp", False),
     ("http://224.0.0.1/mcp", False),
