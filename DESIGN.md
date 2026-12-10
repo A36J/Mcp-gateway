@@ -59,3 +59,486 @@ server-to-client requests) is taken from the official Python SDK 2.3.0
 (`mcp_types.version`, `mcp.client._probe`, `mcp.server._streamable_http_modern`),
 which implements that revision. Check against the published spec before
 production.
+
+## 2. Architecture
+
+```
+            browser (console)                    user's MCP client (desktop app, mcpgw-cli)
+                  │                                Authorization: Bearer <gateway JWT>
+                  │ JWT                            X-Upstream-Authorization: <user's upstream credential>
+                  ▼                                       │
+        ┌──────────────────── load balancer ──────────────┴───────────┐
+        ▼                         ▼                                   ▼
+  ┌───────────┐             ┌───────────┐                       ┌───────────┐
+  │ gateway   │   ...       │ gateway   │   stateless replicas  │ gateway   │
+  └─────┬─────┘             └─────┬─────┘                       └─────┬─────┘
+        └────────────┬────────────┴───────────────┬───────────────────┘
+                     ▼                            ▼
+               ┌──────────┐            outbound, through the network policy:
+               │ Postgres │              upstream MCP servers, their OAuth
+               └──────────┘              metadata and token endpoints,
+                                         the signed catalog feed, the JWKS
+```
+
+One Python process (`mcpgw`, FastAPI on Starlette and uvicorn) serves
+everything. Modules map to the brief:
+
+| Module | Job |
+|---|---|
+| `auth/inbound.py` | Pluggable `Authenticator`; `JWTAuthenticator` (JWKS, configurable claims, admin group). |
+| `catalog/models.py` | `server.json` + recipe models, cross-field rules, template resolution. |
+| `catalog/feed.py` | Feed poll: conditional GET, Ed25519, sha256, per-entry validation, detach. |
+| `servers.py` | Server rows, typed `auth_config`, sign-in pin, update diff and apply. |
+| `upstream/discovery.py` | Connect probe, RFC 9728, RFC 8414/OIDC, Detect evaluation. |
+| `upstream/relay.py` | The MCP relay: negotiation, allow-list, session sealing, audit. |
+| `upstream/credentials.py` | Where the upstream credential comes from (the gateway-held seam). |
+| `upstream/protocol.py` | Versions, JSON-RPC helpers, SSE parser. |
+| `oauth.py` | Connection-info, token relay, CIMD document. |
+| `netsafe.py` | SSRF policy, enforced in an httpx transport and at TCP connect. |
+| `audit.py` | Audit sink (Postgres + JSON stdout) and query. |
+| `main.py` | Routes and wiring. |
+
+Supporting code, not part of the product: `mcpgw_mocks` (mock OAuth server,
+mock upstreams, test-feed writer), `mcpgw_cli` (reference client), `ui/`
+(console page).
+
+**Kubernetes.** `deploy/k8s/` has a Deployment (2+ replicas, liveness and
+readiness on `/healthz`), a Service, a ConfigMap and a Secret template. The
+replicas hold no state, so any of them can serve any request, and no session
+affinity is needed. Migrations run at start under a Postgres advisory lock, so
+replicas can start together.
+
+**No Redis.** The only cross-replica state a gateway needs is the upstream
+session id, and it travels inside the sealed `Mcp-Session-Id` (§5). Catalog
+polling is coordinated with a Postgres advisory lock. With no concrete need,
+Redis is not added.
+
+## 3. Data model
+
+Four tables (`src/mcpgw/migrations/001_init.sql`). There are no user or team
+tables: identity and groups come from the JWT.
+
+**`catalog_state`** (one row): the loaded catalog `version`, index `sequence`
+and `sha256`, the `index_etag` / `index_last_modified` for conditional GET,
+`loaded_at`, `last_check_at`, `last_success_at`, `last_error`,
+`failure_count`, and `skipped` (JSON list of invalid entries in the loaded
+version).
+
+**`catalog_entries`**: `id` (recipe id, the stable link), `name`, `version`
+(entry semver), `sha256` (canonical JSON hash), `catalog_version` (last feed
+version it was seen in), `document` (the `server.json` as published), and
+`removed_at` (set when it leaves the feed).
+
+**`servers`**:
+
+| Column | Notes |
+|---|---|
+| `id`, `slug`, `title`, `description` | `slug` is unique; it names the server in the registry API. |
+| `catalog_entry_id`, `catalog_version`, `catalog_sha256` | All null for manual servers. `catalog_version` is the **entry's** semver at create/apply. |
+| `catalog_document` | The entry as applied. The update diff compares it with the current entry. |
+| `detached_at` | Set while the entry is missing from the feed. |
+| `url`, `inputs` | Resolved URL and the input values. |
+| `auth_method`, `auth_config` | Typed union validated by Pydantic (`servers.AuthConfig`): scopes (+ `scopes_overridden`), org app `client`, `client_id`, `redirect_uri`, `token_endpoint_auth_method`; API key `header`, `scheme`, `fields`. |
+| `client_secret_enc` | Fernet-encrypted (`MCPGW_SECRET_KEY`, rotatable). Never returned or logged. |
+| `oauth_endpoints` | The entry's explicit `oauth` block, for providers with no metadata. |
+| `sign_in_host`, `sign_in_status`, `sign_in_last_seen`, `sign_in_checked_at` | The pin (§4.5). |
+| `grants`, `allowed_tools` | Group names; tool names. |
+| `known_tools` | Tool names seen in upstream `tools/list` answers, so admins can allow tools that appear later. |
+
+**`audit_log`**: `at`, `user_id`, `server_id`, `server_slug`, `tool`,
+`outcome`, `latency_ms`, `protocol_version`, `error`, and `arguments` (null
+unless `MCPGW_AUDIT_LOG_ARGUMENTS=true`). Results are never stored.
+
+## 4. Flows
+
+### 4.1 Detect (manual server)
+
+```
+admin ──POST /api/admin/servers/detect {url}──▶ gateway
+gateway: network policy check of url (refuse → 422 unsafe_url)
+gateway ──POST server/discover (2026-07-28 envelope, no credentials)──▶ upstream
+   positive answer listing 2026-07-28 → tools/list (modern)            ─┐
+   anything else → POST initialize (2025-11-25 offer)                   │ step 1: connect
+                   → notifications/initialized → tools/list → DELETE   ─┘ success ⇒ `none` works
+   401/403 → keep WWW-Authenticate
+gateway ──GET resource_metadata from WWW-Authenticate, else            ─┐
+          /.well-known/oauth-protected-resource/<path>, else root ──▶   │ step 2: RFC 9728
+gateway ──GET AS metadata, spec order:                                  │ step 3: RFC 8414/OIDC
+          /.well-known/oauth-authorization-server/<path>,               │ (every URL checked
+          /.well-known/openid-configuration/<path>,                     │  against the network
+          <issuer>/.well-known/openid-configuration ──▶ AS              │  policy, redirects too)
+   (no resource metadata: the AS is at the server's origin, as in      ─┘
+    2025-03-26)
+gateway ──▶ admin: connect result, resource metadata, AS metadata,
+            scopes_supported, sign_in_host, and every method with
+            {usable, reason}; api_key is always usable.
+```
+
+Evaluation: `none` usable iff the connect succeeded. `oauth_*` need AS
+metadata **with S256** (otherwise greyed out with the reason). `oauth_dcr`
+needs `registration_endpoint`; `oauth_cimd` needs
+`client_id_metadata_document_supported: true`; `oauth_org_app` is offered
+with `public` only if `token_endpoint_auth_methods_supported` contains
+`none`. The suggestion order is none, CIMD, DCR, org app, API key. The form
+is only pre-filled: the stored row is what the admin submits. The Detect
+result's `sign_in_host` is sent with the create and becomes the pin.
+
+### 4.2 Add from catalog
+
+```
+admin → console: pick entry; fill inputs (pattern-validated text, or choices with derived values)
+console → gateway: POST /api/admin/servers {entry_id, inputs, auth: {method, ...}, grants, allowed_tools}
+gateway: resolve_inputs (pattern/choices; derived `sets`; reject template metacharacters)
+         url = fill(remotes[0].url); sign_in_host = fill(recipe.sign_in_host)   (the pin)
+         network policy on url (save time; a name that does not resolve yet is accepted)
+         build_auth_config: the method must be offered by the entry; curated values
+           (org-app client type, API-key header/scheme/fields, scopes) come from the entry
+         confidential org app: client_secret required, encrypted
+         store catalog_entry_id, catalog_version = entry.version, catalog_document
+```
+
+Catalog servers are not probed. Their OAuth endpoints are discovered at
+connect time like any other server, unless the entry has an `oauth` block.
+
+### 4.3 Client-held sign-in
+
+Every method starts with `GET /api/client/servers/{id}/connection-info`
+(gateway JWT; 404 unless granted). For OAuth methods the gateway runs
+discovery (cached `MCPGW_DISCOVERY_CACHE_SECONDS`, default 60 s), refuses
+missing S256, applies the pin, and answers the endpoints. The client never
+runs discovery.
+
+| Method | Client steps |
+|---|---|
+| `none` | Nothing; send no `X-Upstream-Authorization`. |
+| `api_key` | Ask the user for `fields`; build the value from `scheme` (`Bearer <token>`, `Basic base64(user:secret)`, `<Vendor> <token>`, or the raw value). Send it in `X-Upstream-Authorization`. The gateway sends it upstream on `header`. |
+| `oauth_dcr` | `POST registration_endpoint` (public client, its own redirect URI); authorize with PKCE S256 + `resource` + `scope`; exchange the code at `token_endpoint` directly. |
+| `oauth_cimd` | `client_id` = the gateway's CIMD URL (`/oauth/client-metadata.json`), `redirect_uri` one of its `redirect_uris` (deployment config); authorize with PKCE; exchange directly. |
+| `oauth_org_app` public | `client_id` and `redirect_uri` from connection-info; authorize with PKCE; exchange directly. |
+| `oauth_org_app` confidential | Same authorize step; exchange **through the token relay** (§4.4). |
+
+Then every MCP request carries `Authorization: Bearer <gateway JWT>` and
+`X-Upstream-Authorization: Bearer <upstream access token>`. On
+`401 upstream_auth_required` with `reason: rejected`, the client refreshes
+(directly, or through the relay) and retries once, else signs in again. The
+reference CLI (`mcpgw-cli`) implements all of this and checks `state` and the
+RFC 9207 `iss` redirect parameter.
+
+### 4.4 Token relay (confidential org apps)
+
+```
+client ──POST /api/client/servers/{id}/oauth/token {code, code_verifier, redirect_uri?}──▶ gateway
+gateway: JWT + grant; method must be oauth_org_app/confidential (else 400 relay_not_applicable)
+         code_verifier 43..128 chars; redirect_uri, if sent, must equal the configured one
+         discovery (cached) → PKCE S256 check → pin check (refuse on mismatch)
+         form: grant_type, code, code_verifier, redirect_uri (configured), client_id, resource
+         client auth: entry/admin `token_endpoint_auth_method`, else client_secret_post when the AS
+           lists it (or lists nothing), else client_secret_basic
+gateway ──POST token_endpoint (network policy, no redirects)──▶ provider
+gateway ──▶ client: provider status + body unchanged, Cache-Control: no-store
+```
+
+`/oauth/refresh` is the same with `grant_type=refresh_token`. Nothing is
+stored, and token bodies are never logged. The relay adds only what the
+client cannot hold, which is the secret.
+
+### 4.5 Sign-in host pin
+
+The pin is the host of the authorization endpoint. A catalog server takes it
+from `recipe.sign_in_host` (placeholders filled; `null` keeps it pending
+forever). A manual server takes it from Detect, or records it on its first
+discovery. Every connection-info answer and token relay compares the pin with
+the current discovery result:
+
+| Result | Action | Reported status |
+|---|---|---|
+| same host | proceed | `ok` |
+| other host, same registrable domain | proceed, record `sign_in_last_seen` | `ok_same_domain` |
+| other registrable domain | refuse (403 `sign_in_host_mismatch`) until an admin confirms the new host | `mismatch` |
+| no pin | proceed (and, for a manual server, record the pin) | `pending`, never a pass |
+
+"Registrable domain" uses the Public Suffix List (`publicsuffixlist`,
+including private suffixes, so `a.github.io` and `b.github.io` differ). A
+mismatch stays a mismatch even if the host later changes back, until an admin
+clears it with `POST /api/admin/servers/{id}/sign-in/confirm`.
+
+### 4.6 Relay
+
+```
+client ──POST /mcp/{id}──▶ gateway
+  1. JWT → principal (401 Bearer challenge with resource_metadata if missing)
+  2. server granted to one of the user's groups? (else 404)
+  3. upstream credential from the CredentialSource (client-held: X-Upstream-Authorization);
+     required unless method = none → else 401 upstream_auth_required {reason: missing}
+  4. Mcp-Session-Id → unseal → must match (server, user) → upstream session id (else 404)
+  5. version checks (§6); allow-list on tools/call (refuse -32602 tool_not_allowed, audited `denied`)
+  6. forward with an allow-list of headers: Accept, Content-Type, MCP-Protocol-Version,
+     Mcp-Method, Mcp-Name, Mcp-Param-*, Last-Event-ID, the upstream session id, and the
+     credential on the configured header. Authorization, Cookie and everything else are dropped.
+  7. upstream 401/403 → 401 upstream_auth_required {reason: rejected | forbidden | insufficient_scope,
+     upstream_status, upstream_challenge: {error, scope}}; 3xx → 502 (not followed)
+  8. JSON or SSE answer: transform tools/list, initialize, server/discover answers; audit tools/call
+     answers; seal any new upstream session id. Everything else passes byte-for-byte in meaning.
+```
+
+The `upstream_auth_required` 401 uses the challenge scheme
+`X-Upstream-Authorization`, not `Bearer`. A spec-compliant client therefore
+does not confuse it with a gateway sign-in challenge.
+
+```json
+{"error": {"code": "upstream_auth_required",
+  "message": "Sign in to Linear (oauth_dcr) and send the credential in X-Upstream-Authorization.",
+  "server": {"id": "…", "slug": "linear", "title": "Linear"},
+  "auth": {"method": "oauth_dcr", "reason": "missing", "upstream_header": "Authorization",
+           "connection_info_url": "https://gw/api/client/servers/…/connection-info"}}}
+```
+
+**Allow-list and `list_changed`.** `notifications/tools/list_changed` passes
+through. When the client re-lists, a new tool is filtered out, because only
+listed names are allowed. The gateway records every tool name it sees in
+`known_tools`, so the admin sees the new tool and can allow it.
+
+### 4.7 Update
+
+```
+feed poll stores entry v1.1.0 ──▶ servers with catalog_version 1.0.0 report update_available
+admin ──GET /api/admin/servers/{id}/update──▶ diff of the applied catalog_document vs the current entry:
+        title, description, url_template, url (resolved with the server's inputs), sign_in_host,
+        inputs, auth_methods, scopes (unless the admin overrode them), the server's auth option,
+        oauth endpoints, read_tools, tags.
+        credential_affecting = url | auth method dropped/changed | scopes | sign_in_host | oauth endpoints
+        → upgrade_note + "users will have to reconnect"
+admin ──POST …/update/apply {inputs?, auth?}──▶ recompute url/pin from the new entry; keep grants,
+        allow-list, org-app client_id/secret/redirect_uri and overridden scopes; reset the pin status
+        to pending when the host changed. 422 if the server's method was removed and no `auth` given.
+```
+
+"Update available" means the entry's semver is newer than the server's
+`catalog_version`, **or** the versions are equal and the content hash differs
+(a curator forgot to bump). Nothing changes until apply.
+
+## 5. Sessions across replicas
+
+2025 revisions use `Mcp-Session-Id`: the upstream holds the session state,
+and every later request must carry its id. The gateway is a pass-through for
+that state, so the state can live in the id itself:
+
+- When an upstream answers with `Mcp-Session-Id: U`, the gateway returns
+  `Mcp-Session-Id: seal({srv: server_id, usr: user_id, sid: U})`. The seal is
+  Fernet (AES-128-CBC + HMAC-SHA256) under `MCPGW_SESSION_KEY`, shared by all
+  replicas (several keys are allowed, for rotation).
+- On each request, any replica opens the seal, checks that the server and the
+  user match the request (else 404, so the client re-initializes), and
+  forwards `U` upstream.
+- The client's answers to server-to-client requests (elicitation, sampling,
+  roots) are ordinary POSTs with the same session id. Any replica forwards
+  them, and the upstream matches them to its pending request.
+- GET streams and `Last-Event-ID` resumption are forwarded the same way;
+  event ids are the upstream's own.
+- 2026-07-28 requests are stateless (no session id), so any replica serves
+  them as they are.
+
+This needs no shared store and no sticky routing. The compose stack runs two
+replicas behind round-robin nginx, and the tests run two gateway processes on
+one session. The upstream id is encrypted, not just signed, because some
+servers use bearer-like session ids.
+
+Limits: the gateway cannot end a session itself (a client's DELETE is
+forwarded). An upstream that keeps sessions in memory behind its own load
+balancer needs its own affinity, which is outside the gateway.
+
+## 6. Protocol versions
+
+Supported: 2025-03-26, 2025-06-18, 2025-11-25 (`initialize` handshake) and
+2026-07-28 (stateless per-request envelope, `server/discover`). 2024-11-05
+and its HTTP+SSE transport are out of scope, and `remotes[].type: "sse"` is
+refused.
+
+**Client ↔ gateway.**
+- `initialize` with an offer outside the handshake set (2024-11-05 or a
+  2026-style string) is forwarded as 2025-11-25, which is the counter-offer.
+  The client decides whether it can use the answer.
+- A 2026-07-28 request (header or `_meta` names the version, or the method is
+  `server/discover`) naming a version the gateway does not know gets `-32022`
+  with the gateway's versions.
+- 2026-07-28 `tools/call` must have `Mcp-Name` equal to the body's `name`
+  (else `-32020`), so the allow-list cannot be split from what the upstream
+  executes.
+
+**Gateway ↔ upstream.**
+- `initialize` answers must name a handshake revision the gateway supports,
+  otherwise the client gets a JSON-RPC error. An upstream on an older 2025
+  revision is never refused for that reason.
+- `server/discover` answers have `supportedVersions` narrowed to the
+  gateway's. If the upstream does not answer it positively (HTTP 4xx, missing
+  session, method not found), the client gets `-32022` with the handshake
+  revisions, and a 2026-aware client then falls back to `initialize`. This is
+  the "newest discovery mechanism fails, fall back to `initialize`" rule.
+- The gateway's own probes (Detect, live tool lists) do the same: they try
+  `server/discover` first, then `initialize`.
+
+Tested against one mock per revision, a mock built on the official SDK, and
+the SDK client through the gateway.
+
+## 7. Network safety
+
+| Where | What |
+|---|---|
+| save time (create, Detect) | scheme http(s), no userinfo, name not `localhost`/own host; every address the name resolves to is checked. A name that does not resolve **yet** is accepted, because the connect-time check is authoritative. |
+| every request (`SafeTransport`) | the same check on each request's URL. This covers every redirect hop, because httpx sends each hop through the transport. |
+| connect time (`_SafeBackend.connect_tcp`) | the backend resolves the name itself, checks **every** address, and connects to the checked address (TLS still uses the name). This closes DNS rebinding. |
+| discovery | `resource_metadata`, each authorization server, AS metadata URLs, and the authorization, token and registration endpoints are checked before use, as well as by the transport. |
+| relay | MCP redirects are not followed (502). |
+
+Allowed: https to public addresses; http or https to RFC 1918, 100.64/10 and
+fc00::/7. Refused: loopback and `localhost`, link-local (169.254.169.254),
+unspecified, multicast, reserved/benchmark/documentation ranges, IPv4-mapped
+forms of those, and `MCPGW_OWN_HOSTS` (names or CIDRs). Unix sockets and
+non-http schemes are refused. `MCPGW_UNSAFE_ALLOW_LOOPBACK` exists only for
+the test suite.
+
+## 8. Gateway-held mode (design only)
+
+**Why.** Standard third-party MCP clients send one `Authorization` header and
+cannot hold a second credential. They can still use authenticated upstreams
+if the gateway holds each user's upstream token.
+
+**Seam.** The relay gets its upstream credential from a `CredentialSource`
+(`upstream/credentials.py`). Client-held mode is `ClientHeldCredentials`.
+Gateway-held mode is a second implementation; the relay, the allow-list,
+audit and sessions do not change.
+
+**Storage.** A new table `upstream_tokens (server_id, user_id, access_token_enc,
+refresh_token_enc, expires_at, scope, client_id, updated_at, PRIMARY KEY
+(server_id, user_id))`. Token columns are encrypted with a dedicated key
+(envelope encryption with a KMS in production). A row is deleted when the
+server or its auth method changes, or when a credential-affecting update is
+applied.
+
+**Flow.**
+1. The client calls `/mcp/{id}` with only `Authorization: Bearer <gateway
+   JWT>`. With no stored token, the gateway answers 401 with a
+   *gateway-hosted* sign-in URL. For a spec MCP client this can be a URL-mode
+   elicitation (2025-11-25 and later) on the first request.
+2. The user opens `/connect/{id}` in a browser. The gateway runs the
+   authorization-code + PKCE flow as the OAuth client, with its own redirect
+   URI, `state` bound to the user's JWT `sub`, the `resource` parameter, the
+   pin and the S256 checks.
+3. The callback exchanges the code (adding the secret for confidential apps)
+   and stores the tokens.
+4. Later requests: the gateway looks up `(server, user)`, refreshes under a
+   per-row advisory lock when the token is near expiry, and sends it upstream.
+   An upstream 401 triggers one refresh and retry, then 401 with the sign-in
+   URL.
+5. API keys: a gateway-hosted form stores the user's key in the same table.
+
+**Switching modes.** A per-server `credential_mode: client_held |
+gateway_held` column. Client-held stays the default. Switching to gateway-held
+keeps working for clients that still send `X-Upstream-Authorization` (it takes
+precedence, so desktop clients are unaffected). Switching back deletes the
+stored tokens. Connection-info reports the mode, so clients know which flow
+applies.
+
+**One-header clients.** In gateway-held mode the client's `Authorization`
+is the gateway JWT. The gateway publishes its protected-resource metadata
+(already served), so a spec client can sign in to the gateway's issuer and
+then use every granted server with no further client-side work.
+
+**Costs.** The gateway becomes a token store (encryption, rotation, breach
+impact, user offboarding: delete rows on deprovisioning), and refresh needs
+coordination across replicas, which the advisory lock provides.
+
+## 9. Schema changes from §3
+
+| Change | Reason |
+|---|---|
+| `OAuthOrgApp.token_endpoint_auth_method` (optional: `client_secret_post` or `client_secret_basic`) | Slack accepts only `client_secret_post`; GitHub accepts both. Null picks from AS metadata (post preferred). |
+| `remotes[0].headers` must be absent | Static headers would be shared credentials or config the gateway cannot attribute to a user; credentials are per user. |
+| `remotes[0].variables.*.isSecret: true` is refused | A secret variable is a shared credential (the docker/mcp-gateway mapper turns these into secrets; here they are out of scope). |
+| `remotes[0].url` may be `http://` | Only for internal servers; the network policy allows plain http to private addresses only. Same for the `oauth` block. |
+| `ApiKey.fields`: 1 field unless `scheme: "Basic"`, which needs exactly 2; at least one `secret`; `header` must not be one the gateway owns (`Mcp-*`, `Content-Type`, `Cookie`, …) | Makes the "client builds the value" rule unambiguous and stops a recipe from overriding protocol headers. |
+| `KeyField.key` matches `^[a-z0-9_]{1,32}$` | Keys appear in UI forms and value templates. |
+| `InputExtra.pattern` must be anchored `^…$` | The brief says anchored; enforced. |
+| Every choice of a variable must `sets` the same keys | Otherwise a derived placeholder (e.g. `{sign_in_host}`) could be undefined for some choice. |
+| A choice may not `sets` a key that is also a variable | Two sources for one placeholder. |
+| `version` must be semver | The brief says semver; enforced so "update available" can compare. |
+| Input values may not contain `{ } ? # @ \` whitespace or `..` | Template injection and path traversal through inputs (e.g. GitHub's `toolset`). |
+| Entries are keyed by `recipe.id`; a duplicate id in one catalog version is skipped | `id` is the stable link from servers. |
+
+The schema URL stays `2025-12-11`, which was the newest dated `server.json`
+schema in `modelcontextprotocol/registry` at the spike.
+
+## 10. Decisions where the brief left room
+
+- **Gateway endpoint per server:** `/mcp/{server_id}` (UUID, stable across
+  renames). The registry name is `<MCPGW_REGISTRY_NAMESPACE>/<slug>`, and the
+  registry exposes one version per server.
+- **Admins are users too:** admin rights do not grant access to servers;
+  only group grants do.
+- **Not-granted servers answer 404**, not 403, so server ids cannot be probed.
+- **Batches (2025-03-26 only):** a batch containing a disallowed call is
+  refused whole, with an error per request id. Splitting it would reorder the
+  client's messages.
+- **Scopes:** non-empty means exactly these. Empty means the server's
+  `scopes_supported` (resource metadata first, then AS metadata). An admin
+  edit sets `scopes_overridden`, which later catalog updates respect.
+- **Redirect URI rules for org apps:** https anywhere; http only on loopback;
+  or a reverse-DNS private-use scheme (RFC 8252). Stored exactly as typed.
+- **The CIMD document** is one per deployment, at
+  `<public_url>/oauth/client-metadata.json`, with `redirect_uris` from
+  `MCPGW_CIMD_REDIRECT_URIS`. `public_url` must be https in production.
+- **Audit outcomes:** `ok`, `tool_error`, `input_required`, `error`,
+  `denied`, `upstream_auth_required`, `upstream_unreachable`, `no_response`,
+  `cancelled`.
+- **Live tool list for an authenticated server:** the admin sends their own
+  upstream credential for that one request. The gateway holds none.
+- **Save-time DNS:** a name that does not resolve yet is accepted (split
+  horizons, servers not yet up), because the connect-time check is
+  authoritative.
+
+## 11. Known limits
+
+- **No cross-era translation.** A client that speaks only 2025 revisions
+  cannot use an upstream that speaks only 2026-07-28, and the reverse holds
+  too. The client gets a clear version error. See open question 1.
+- **Outbound proxy weakens the connect-time check.** With
+  `MCPGW_OUTBOUND_PROXY`, the TCP connect goes to the proxy, so only the
+  pre-request DNS check applies, and DNS rebinding is open again. Enforce
+  egress at the proxy in that setup.
+- **Feed freeze.** The index has no expiry, so a host that keeps serving an
+  old index is not detected beyond `last_success_at` (see FEED_FORMAT.md).
+- **Session ids are not revocable.** A sealed session id is valid as long as
+  the upstream session lives and the key is configured. Rotating
+  `MCPGW_SESSION_KEY` ends all sessions.
+- **The discovery cache is per replica** (60 s). A pin change can take that
+  long to take effect on every replica.
+- **`known_tools` grows** with every tool name an upstream ever reports. It
+  is informational.
+- **Registrable domain** comes from the Public Suffix List snapshot that ships
+  with the `publicsuffixlist` package, so updates need a package upgrade.
+- **The mock OAuth server accepts `http://` CIMD URLs** (dev only). Real
+  authorization servers will require https.
+- **No rate limits, health checks or OpenTelemetry** (out of scope).
+
+## 12. Open questions
+
+1. **Cross-era bridging.** Should the gateway translate a 2025 session to a
+   2026-07-28-only upstream (and the reverse)? Options: (a) no, as built:
+   report version errors; (b) translate legacy → modern only, by answering
+   `initialize` itself, wrapping each request in the per-request envelope, and
+   turning `InputRequiredResult` into server-to-client elicitation on the
+   session's stream (this needs per-session state, so Redis or sticky
+   routing); (c) wait for vendors, since current SDKs serve both eras.
+   Recommendation: (a) until a real upstream is modern-only.
+2. **Feed expiry.** Add `expires_at` to `index.json` and stop serving catalog
+   *updates* (but keep servers working) after it passes? This needs a
+   publishing cadence commitment from the central team.
+3. **Revoking user sessions on group removal.** Grants are checked on every
+   request from the JWT, so removal takes effect when the JWT expires. Is the
+   issuer's token lifetime short enough, or do we need introspection?
+4. **Spec check.** The 2026-07-28 behaviour was taken from the official Python
+   SDK 2.3.0 because modelcontextprotocol.io was unreachable from the build
+   environment. Confirm it against the published spec, in particular the
+   `-32022` fallback rule and `Mcp-Name` handling.
+5. **Audit retention.** How long should audit rows be kept, and should they be
+   exported? Nothing prunes them today.

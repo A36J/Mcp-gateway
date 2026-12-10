@@ -49,6 +49,9 @@ class UnsafeURLError(ValueError):
 class NetPolicy:
     own_hosts: list[str] = field(default_factory=list)  # names, IPs or CIDRs
     allow_loopback: bool = False  # dev/test only
+    # Behind an outbound proxy the proxy resolves names; a name that does not
+    # resolve here is passed on, and the proxy must enforce egress.
+    proxied: bool = False
 
     def __post_init__(self) -> None:
         self._own_names = set()
@@ -141,7 +144,7 @@ class NetPolicy:
         try:
             addrs = await self.resolve(host, port)
         except UnsafeURLError:
-            if require_resolution:
+            if require_resolution and not self.proxied:
                 raise
             return
         if not addrs:

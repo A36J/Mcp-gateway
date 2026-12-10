@@ -47,7 +47,8 @@ class Gateway:
                  upstream_http: httpx.AsyncClient | None = None, feed_http: httpx.AsyncClient | None = None):
         self.settings = settings
         self.pool = pool
-        self.policy = NetPolicy(own_hosts=settings.own_hosts, allow_loopback=settings.unsafe_allow_loopback)
+        self.policy = NetPolicy(own_hosts=settings.own_hosts, allow_loopback=settings.unsafe_allow_loopback,
+                                proxied=bool(settings.outbound_proxy))
         proxy = settings.outbound_proxy or None
         self.http = upstream_http or make_client(self.policy, timeout=settings.upstream_timeout_seconds,
                                                  read_timeout=None, proxy=proxy)
@@ -439,13 +440,13 @@ def _routes(app: FastAPI, settings: Settings) -> None:
                             updated_since: datetime | None = None, p: Principal = Depends(principal)):
         gw = gw_of(request)
         rows = await _visible(request, p)
+        if updated_since:
+            rows = [r for r in rows if r["updated_at"] >= updated_since]
         items = [_server_json(gw, r) for r in rows]
         if search:
             items = [i for i in items if search.lower() in i["server"]["name"].lower()]
         if version and version != "latest":
             items = [i for i in items if i["server"]["version"] == version]
-        if updated_since:
-            items = [i for i, r in zip(items, rows) if r["updated_at"] >= updated_since]
         if cursor:
             items = [i for i in items if i["server"]["name"] > cursor]
         page = items[:limit]

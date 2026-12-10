@@ -31,7 +31,6 @@ from typing import Any, AsyncIterator
 
 import anyio
 import httpx2 as httpx
-from starlette.background import BackgroundTask
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
@@ -41,12 +40,12 @@ from ..crypto import CryptoError, Sealer
 from ..netsafe import is_policy_refusal
 from ..servers import parse_auth_config, upstream_header
 from . import protocol as P
+from .credentials import ClientHeldCredentials, CredentialSource, InvalidCredential
 from .discovery import parse_www_authenticate
 
 log = logging.getLogger("mcpgw.relay")
 
 MAX_BODY = 8 * 1024 * 1024
-UPSTREAM_CREDENTIAL_HEADER = "x-upstream-authorization"
 
 # Client headers that may be forwarded upstream. Everything else is dropped,
 # in particular Authorization (the gateway JWT), Cookie and
@@ -117,7 +116,9 @@ def _jsonrpc_reply(payload: Any, *, modern: bool, status: int | None = None) -> 
 
 
 class Relay:
-    def __init__(self, *, http: httpx.AsyncClient, sessions: Sealer, audit: AuditSink, servers, public_url: str):
+    def __init__(self, *, http: httpx.AsyncClient, sessions: Sealer, audit: AuditSink, servers, public_url: str,
+                 credentials: CredentialSource | None = None):
+        self.credentials = credentials or ClientHeldCredentials()
         self.http = http
         self.sessions = sessions
         self.audit = audit
@@ -131,10 +132,10 @@ class Relay:
     async def handle(self, request: Request, principal: Principal, server: Any) -> Response:
         cfg = parse_auth_config(server["auth_config"])
         header_name = upstream_header(cfg)
-        credential = request.headers.get(UPSTREAM_CREDENTIAL_HEADER)
-        if credential is not None and not _valid_header_value(credential):
-            return JSONResponse({"error": {"code": "invalid_upstream_credential",
-                                           "message": "X-Upstream-Authorization has invalid characters"}}, 400)
+        try:
+            credential = await self.credentials.credential(request, principal, server) if header_name else None
+        except InvalidCredential as e:
+            return JSONResponse({"error": {"code": "invalid_upstream_credential", "message": str(e)}}, 400)
         if header_name and not credential:
             return upstream_auth_required(server, cfg.method, "missing", header=header_name, public_url=self.public_url)
 
@@ -447,10 +448,6 @@ class Relay:
     async def _audit_remaining(self, ctx: CallContext, outcome: str, error: str | None = None) -> None:
         for rid in [k for k, p in ctx.pending.items() if p.method == "tools/call"]:
             await self._audit(ctx, rid, outcome, error)
-
-
-def _valid_header_value(v: str) -> bool:
-    return 0 < len(v) <= 16384 and all(32 <= ord(c) < 127 for c in v)
 
 
 def _meta_version(msgs: list[dict]) -> str | None:

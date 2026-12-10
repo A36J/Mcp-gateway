@@ -1,0 +1,6 @@
+# kubectl apply -k deploy/k8s   (after filling secret.example.yaml as a real Secret)
+resources:
+  - configmap.yaml
+  - deployment.yaml
+  - service.yaml
+  - pdb.yaml

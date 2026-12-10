@@ -262,6 +262,16 @@ def test_registry_api_filters_by_grant(gwf):
     assert gwf.http.get("/v0.1/servers/local.mcpgw%2Fmock-none/versions", headers=gwf.user_headers()).json()["metadata"]["count"] == 1
     hidden = gwf.http.get("/v0.1/servers/local.mcpgw%2Fmock-dcr/versions/latest", headers=gwf.user_headers())
     assert hidden.status_code == 404
+    # Filters combine without misaligning results.
+    _create(gwf, "mock-dcr", {"method": "oauth_dcr"}, slug="dcr-eng")
+    r = gwf.http.get("/v0.1/servers", params={"search": "dcr", "updated_since": "2000-01-01T00:00:00Z"},
+                     headers=gwf.user_headers()).json()
+    assert [x["server"]["name"] for x in r["servers"]] == ["local.mcpgw/dcr-eng"]
+    r = gwf.http.get("/v0.1/servers", params={"limit": 1}, headers=gwf.user_headers()).json()
+    assert r["metadata"]["nextCursor"] == "local.mcpgw/dcr-eng"
+    r = gwf.http.get("/v0.1/servers", params={"limit": 1, "cursor": r["metadata"]["nextCursor"]},
+                     headers=gwf.user_headers()).json()
+    assert [x["server"]["name"] for x in r["servers"]] == ["local.mcpgw/mock-none"]
 
 
 def test_update_available_diff_and_apply(gwf):

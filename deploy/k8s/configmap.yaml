@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mcpgw
+data:
+  MCPGW_PUBLIC_URL: https://mcp-gateway.example.com
+  MCPGW_REGISTRY_NAMESPACE: com.example.mcp
+  MCPGW_JWT_ISSUER: https://login.example.com
+  MCPGW_JWT_AUDIENCE: mcp-gateway
+  MCPGW_JWT_USER_CLAIM: sub
+  MCPGW_JWT_GROUPS_CLAIM: groups
+  MCPGW_JWT_ADMIN_GROUP: mcp-admins
+  MCPGW_FEED_URL: https://catalog.example.com/mcp/v1
+  MCPGW_FEED_PUBLIC_KEYS: REPLACE_WITH_BASE64_ED25519_PUBLIC_KEY
+  MCPGW_FEED_POLL_SECONDS: "900"
+  MCPGW_CIMD_REDIRECT_URIS: http://127.0.0.1:53682/callback
+  # The gateway's own services: never allowed as upstreams. Add the cluster's
+  # service and pod CIDRs if upstreams must not reach in-cluster services.
+  MCPGW_OWN_HOSTS: mcpgw,mcpgw.default.svc,mcpgw.default.svc.cluster.local

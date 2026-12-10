@@ -216,7 +216,7 @@ class FeedClient:
         now = datetime.now(timezone.utc)
         async with conn.transaction():
             present: set[str] = set()
-            for entry, raw in zip(entries, raws):
+            for entry, raw in zip(entries, raws, strict=True):
                 present.add(entry.id)
                 await conn.execute(
                     """INSERT INTO catalog_entries (id, name, version, sha256, catalog_version, document, removed_at)
