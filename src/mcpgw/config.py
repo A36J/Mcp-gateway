@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 from typing import Annotated
 
@@ -71,9 +71,10 @@ class Settings(BaseSettings):
     # --- audit --------------------------------------------------------------
     audit_log_arguments: bool = False
 
+    _split = field_validator("own_hosts", "feed_public_keys", "cimd_redirect_uris", mode="before")(
+        classmethod(lambda cls, v: _csv(v)))
+
     def model_post_init(self, __context: object) -> None:  # noqa: D401
-        for name in ("own_hosts", "feed_public_keys", "cimd_redirect_uris"):
-            setattr(self, name, _csv(getattr(self, name)))
         self.public_url = self.public_url.rstrip("/")
         if self.feed_url:
             self.feed_url = self.feed_url.rstrip("/")

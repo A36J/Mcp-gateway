@@ -1,0 +1,58 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "dev.mock/mock-oauth",
+  "title": "Mock OAuth server",
+  "description": "2025-11-25 mock behind the mock authorization server.",
+  "version": "1.0.0",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "http://mock-upstreams:9100/oauth/v2025-11-25/mcp"
+    }
+  ],
+  "_meta": {
+    "ai.greenlight/recipe": {
+      "schema": 2,
+      "id": "mock-oauth",
+      "sign_in_host": "mock-oauth",
+      "auth": [
+        {
+          "method": "oauth_dcr",
+          "scopes": []
+        },
+        {
+          "method": "oauth_cimd",
+          "scopes": [
+            "mcp.read",
+            "offline_access"
+          ]
+        },
+        {
+          "method": "oauth_org_app",
+          "client": "confidential",
+          "scopes": [],
+          "help": "Use client_id org-app, secret org-secret, redirect http://127.0.0.1:8765/callback."
+        },
+        {
+          "method": "api_key",
+          "header": "X-Api-Key",
+          "scheme": "Key",
+          "fields": [
+            {
+              "key": "token",
+              "label": "Mock key",
+              "secret": true
+            }
+          ],
+          "help": "Not accepted by this mock; shows the API-key form."
+        }
+      ],
+      "read_tools": [
+        "echo"
+      ],
+      "tags": [
+        "mock"
+      ]
+    }
+  }
+}

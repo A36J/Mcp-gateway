@@ -1,0 +1,32 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "dev.mock/mock-sdk",
+  "title": "Mock SDK server",
+  "description": "Built on the official MCP Python SDK.",
+  "version": "1.0.0",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "http://mock-sdk:9200/mcp"
+    }
+  ],
+  "_meta": {
+    "ai.greenlight/recipe": {
+      "schema": 2,
+      "id": "mock-sdk",
+      "sign_in_host": null,
+      "auth": [
+        {
+          "method": "none"
+        }
+      ],
+      "read_tools": [
+        "echo",
+        "add"
+      ],
+      "tags": [
+        "mock"
+      ]
+    }
+  }
+}

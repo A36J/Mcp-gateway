@@ -1,0 +1,86 @@
+# Local stack: `docker compose up --build`, then open http://localhost:8080
+# Everything here is for development: keys and secrets below are dev values.
+x-dev-image: &dev-image
+  build: .
+  image: mcpgw:dev
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: mcpgw
+      POSTGRES_PASSWORD: mcpgw
+      POSTGRES_DB: mcpgw
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mcpgw"]
+      interval: 2s
+      retries: 30
+
+  mock-oauth:
+    <<: *dev-image
+    command: ["mcpgw-mock-oauth"]
+    environment:
+      MOCK_OAUTH_PUBLIC_URL: http://mock-oauth:9000
+      PORT: "9000"
+    ports: ["9000:9000"]
+
+  mock-upstreams:
+    <<: *dev-image
+    command: ["mcpgw-mock-upstreams"]
+    environment:
+      MOCK_AS_URL: http://mock-oauth:9000
+      MOCK_UPSTREAM_PUBLIC_URL: http://mock-upstreams:9100
+      PORT: "9100"
+
+  mock-sdk:
+    <<: *dev-image
+    command: ["mcpgw-mock-upstreams"]
+    environment:
+      MOCK_KIND: sdk
+      PORT: "9200"
+
+  # A signed dev feed: the five fixtures plus entries for the mocks.
+  feed:
+    <<: *dev-image
+    command: ["sh", "-c", "python -m mcpgw_mocks.feedgen /tmp/feed 2026.12.1 fixtures/catalog/*.json deploy/dev/catalog/*.json --key deploy/dev/feed-signing.key && python -m http.server 8000 -d /tmp/feed"]
+
+  gateway:
+    <<: *dev-image
+    command: ["mcpgw"]
+    deploy:
+      replicas: 2
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      MCPGW_DATABASE_URL: postgresql://mcpgw:mcpgw@postgres:5432/mcpgw
+      MCPGW_PUBLIC_URL: http://console:8080
+      MCPGW_OWN_HOSTS: console,gateway,postgres,feed
+      MCPGW_SECRET_KEY: qOzZAkj9MVVpFNj-RksnFuKafS57ZyBDv3d9RH12mmw=
+      MCPGW_SESSION_KEY: i_wkCPPx8D0kfDr0onXHN32ugaUi3kkeJc9kcOAf-2Y=
+      MCPGW_JWT_ISSUER: http://mock-oauth:9000/idp
+      MCPGW_JWT_ADMIN_GROUP: mcp-admins
+      MCPGW_FEED_URL: http://feed:8000
+      MCPGW_FEED_PUBLIC_KEYS: +6Qo0Ex9FcX7ScQvOvaz+x5hbEc1THI5ZjUNHZK0R4c=
+      MCPGW_FEED_POLL_SECONDS: "60"
+      MCPGW_CIMD_REDIRECT_URIS: http://127.0.0.1:8765/callback
+
+  console:
+    build: ./ui
+    image: mcpgw-console:dev
+    depends_on: [gateway, mock-oauth]
+    ports: ["8080:8080"]
+
+  # Reference CLI, inside the compose network:
+  #   docker compose run --rm cli servers
+  #   docker compose run --rm cli login mock-oauth --headless
+  #   docker compose run --rm cli call mock-oauth echo '{"message":"hi"}'
+  cli:
+    <<: *dev-image
+    profiles: ["cli"]
+    user: "0"
+    entrypoint: ["mcpgw-cli", "--gateway", "http://console:8080", "--idp", "http://mock-oauth:9000/idp",
+                 "--dev-login", "alice:eng", "--store", "/tmp/cli/credentials.json"]
+    volumes: ["cli-store:/tmp/cli"]
+
+volumes:
+  cli-store:

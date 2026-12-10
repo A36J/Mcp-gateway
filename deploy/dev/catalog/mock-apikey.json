@@ -1,0 +1,41 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "dev.mock/mock-apikey",
+  "title": "Mock API-key server",
+  "description": "Accepts X-Api-Key: Key mock-key-alice.",
+  "version": "1.0.0",
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "http://mock-upstreams:9100/apikey/v2025-06-18/mcp"
+    }
+  ],
+  "_meta": {
+    "ai.greenlight/recipe": {
+      "schema": 2,
+      "id": "mock-apikey",
+      "sign_in_host": null,
+      "auth": [
+        {
+          "method": "api_key",
+          "header": "X-Api-Key",
+          "scheme": "Key",
+          "fields": [
+            {
+              "key": "token",
+              "label": "Mock key",
+              "secret": true
+            }
+          ],
+          "help": "Try mock-key-alice."
+        }
+      ],
+      "read_tools": [
+        "echo"
+      ],
+      "tags": [
+        "mock"
+      ]
+    }
+  }
+}
