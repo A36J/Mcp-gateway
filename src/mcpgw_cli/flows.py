@@ -58,6 +58,8 @@ class Credential:
     # The authorization server that issued these credentials. They are never
     # used with another one (2026-07-28, SEP-2352).
     issuer: str | None = None
+    # Only for a DCR registration whose AS issued this client its own secret.
+    client_secret: str | None = None
 
     def header_value(self) -> str:
         if self.value:
@@ -189,12 +191,38 @@ def _wait_for_code(redirect_uri: str, open_url: str, timeout: float = 300) -> di
         srv.shutdown()
 
 
-def _headless_code(http: httpx.Client, url: str) -> dict[str, str]:
-    """For auto-approving providers (the mock): follow the authorize URL without a browser."""
-    r = http.get(url, follow_redirects=False)
-    if r.status_code not in (301, 302, 303, 307):
-        raise FlowError(f"authorize did not redirect: {r.status_code} {r.text[:200]}")
-    return {k: v[0] for k, v in parse_qs(urlsplit(r.headers["location"]).query).items()}
+def _headless_code(http: httpx.Client, url: str, redirect_uri: str) -> dict[str, str]:
+    """Sign in without a browser, for dev and test providers only.
+
+    Follows redirects until one points at `redirect_uri`. If the provider shows
+    a simple HTML login form whose fields are pre-filled (the mock, and the MCP
+    SDK's demo authorization server), the form is submitted as is.
+    """
+    import html
+    import re
+    from urllib.parse import urljoin
+
+    method, target, data = "GET", url, None
+    for _ in range(10):
+        r = http.request(method, target, data=data, follow_redirects=False)
+        if r.status_code in (301, 302, 303, 307, 308):
+            location = urljoin(target, r.headers["location"])
+            if location.startswith(redirect_uri):
+                return {k: v[0] for k, v in parse_qs(urlsplit(location).query).items()}
+            method, target, data = "GET", location, None
+            continue
+        form = re.search(r"<form[^>]*action=\"([^\"]+)\"[^>]*>(.*?)</form>", r.text, re.S | re.I)
+        if r.status_code == 200 and form:
+            fields = {}
+            for tag in re.findall(r"<input[^>]*>", form.group(2), re.I):
+                name = re.search(r'name="([^"]*)"', tag)
+                value = re.search(r'value="([^"]*)"', tag)
+                if name:
+                    fields[name.group(1)] = html.unescape(value.group(1)) if value else ""
+            method, target, data = "POST", urljoin(target, html.unescape(form.group(1))), fields
+            continue
+        raise FlowError(f"headless sign-in stopped at {r.status_code} {target}: {r.text[:200]}")
+    raise FlowError("headless sign-in: too many steps")
 
 
 def oauth_login(gw: Gateway, server_id: str, info: dict[str, Any], *, headless: bool = False,
@@ -204,6 +232,7 @@ def oauth_login(gw: Gateway, server_id: str, info: dict[str, Any], *, headless: 
     o = auth["oauth"]
     http = gw.http
     client_id = o.get("client_id")
+    client_secret: str | None = None
     if method == "oauth_dcr":
         redirect_uri = redirect_uri or "http://127.0.0.1:8765/callback"
         # application_type is required since 2026-07-28 (SEP-837): a CLI on a
@@ -214,7 +243,9 @@ def oauth_login(gw: Gateway, server_id: str, info: dict[str, Any], *, headless: 
             "token_endpoint_auth_method": "none"})
         if r.status_code not in (200, 201):
             raise FlowError(f"registration failed: {r.status_code} {r.text}")
-        client_id = r.json()["client_id"]
+        reg = r.json()
+        client_id = reg["client_id"]
+        client_secret = reg.get("client_secret")
     elif method == "oauth_cimd":
         redirect_uri = redirect_uri or o["redirect_uris"][0]
     else:
@@ -228,7 +259,7 @@ def oauth_login(gw: Gateway, server_id: str, info: dict[str, Any], *, headless: 
     if login_hint:
         params["login_hint"] = login_hint
     url = o["authorization_endpoint"] + ("&" if "?" in o["authorization_endpoint"] else "?") + urlencode(params)
-    got = _headless_code(http, url) if headless else _wait_for_code(redirect_uri, url)
+    got = _headless_code(http, url, redirect_uri) if headless else _wait_for_code(redirect_uri, url)
     if got.get("error"):
         raise FlowError(f"sign-in failed: {got['error']} {got.get('error_description', '')}")
     if got.get("state") != state:
@@ -241,7 +272,8 @@ def oauth_login(gw: Gateway, server_id: str, info: dict[str, Any], *, headless: 
     if relay:
         r = http.post(relay["exchange_url"], json=exchange, headers=gw.headers())
     else:
-        r = http.post(o["token_endpoint"], data={**exchange, "client_id": client_id, "resource": o["resource"]},
+        secret = {"client_secret": client_secret} if client_secret else {}
+        r = http.post(o["token_endpoint"], data={**exchange, "client_id": client_id, "resource": o["resource"], **secret},
                       headers={"accept": "application/json"})
     tok = _token_response(r)
     return Credential(
@@ -249,7 +281,7 @@ def oauth_login(gw: Gateway, server_id: str, info: dict[str, Any], *, headless: 
         expires_at=time.time() + tok["expires_in"] if tok.get("expires_in") else None, client_id=client_id,
         token_endpoint=None if relay else o["token_endpoint"],
         relay_refresh_url=relay["refresh_url"] if relay else None, resource=o["resource"], scope=o.get("scope"),
-        issuer=o["issuer"])
+        issuer=o["issuer"], client_secret=client_secret)
 
 
 def _token_response(r: httpx.Response) -> dict[str, Any]:
@@ -273,7 +305,8 @@ def refresh(gw: Gateway, cred: Credential) -> Credential:
         r = gw.http.post(cred.relay_refresh_url, json={"refresh_token": cred.refresh_token}, headers=gw.headers())
     else:
         r = gw.http.post(cred.token_endpoint, data={"grant_type": "refresh_token", "refresh_token": cred.refresh_token,
-                                                    "client_id": cred.client_id, "resource": cred.resource},
+                                                    "client_id": cred.client_id, "resource": cred.resource,
+                                                    **({"client_secret": cred.client_secret} if cred.client_secret else {})},
                          headers={"accept": "application/json"})
     tok = _token_response(r)
     cred.access_token = tok["access_token"]

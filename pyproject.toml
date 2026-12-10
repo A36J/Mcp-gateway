@@ -38,5 +38,8 @@ mcpgw = ["migrations/*.sql"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["smoke: contacts a public MCP server; run with -m smoke"]
-addopts = "-m 'not smoke'"
+markers = [
+  "smoke: contacts a public MCP server; run with -m smoke",
+  "real: runs real open-source MCP servers (scripts/real-upstreams.sh); run with -m real",
+]
+addopts = "-m 'not smoke and not real'"

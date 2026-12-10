@@ -547,6 +547,35 @@ schema in `modelcontextprotocol/registry` at the spike.
   horizons, servers not yet up), because the connect-time check is
   authoritative.
 
+## 10a. Tested against real servers
+
+Beyond the mocks, `pytest -m real` runs the gateway in front of two
+open-source MCP servers, built from pinned commits
+(`scripts/real-upstreams.sh`): the reference "everything" server from
+`modelcontextprotocol/servers` (TypeScript SDK v2, dual-era) and the
+`simple-auth` example from `modelcontextprotocol/python-sdk` (OAuth
+authorization server plus protected MCP server). What they showed:
+
+- Detect against the dual-era server picks 2026-07-28, while 2025 clients
+  still get a stateful session through the gateway at 2025-03-26, 2025-06-18
+  and 2025-11-25. The sealed session id works across replicas with a real
+  upstream session.
+- The tool filter keeps the required `ttlMs` / `cacheScope` on 2026-07-28 list
+  results.
+- The real authorization server's issuer has a trailing slash
+  (`http://localhost:9310/`). Discovery tolerates it.
+- Its `token_endpoint_auth_methods_supported` lacks `none`, so Detect offers
+  org apps as confidential only, and does not offer CIMD (unsupported). Both
+  are correct.
+- It signs users in with an HTML form. The reference CLI's `--headless` mode
+  (dev and test only) submits simple pre-filled forms, and otherwise the CLI
+  opens a browser.
+- It issues no refresh tokens. The CLI says "sign in again", and the
+  refresh relay returns the provider's `invalid_grant` unchanged.
+- With `--oauth-strict`, the server checks the RFC 8707 audience: sign-in
+  through the gateway works because connection-info hands out the `resource`
+  from the server's protected-resource metadata.
+
 ## 11. Known limits
 
 - **Era caching per origin.** The spec says clients SHOULD cache a server's

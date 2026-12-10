@@ -62,6 +62,7 @@ refreshes through the gateway's token relay.
 python -m venv .venv && .venv/bin/pip install -e '.[dev]'
 .venv/bin/pytest                 # 152 tests; needs PostgreSQL 16 binaries or MCPGW_TEST_DATABASE_URL
 .venv/bin/pytest -m smoke        # one public no-auth MCP server (MCPGW_SMOKE_URL), needs internet
+scripts/real-upstreams.sh && .venv/bin/pytest -m real   # real open-source MCP servers behind the gateway
 cd ui && npm ci && npm run dev   # console on :5173, proxied to a gateway on :8080 (MCPGW_URL)
 ```
 
@@ -74,6 +75,21 @@ tool allow-list filtering; feed signature, key, hash and rollback failures
 keeping the last good catalog; update-available, diff and apply; detach;
 version negotiation against each mock revision; and sessions across two
 gateway replicas.
+
+`pytest -m real` puts the gateway in front of real open-source MCP servers,
+built from pinned commits by `scripts/real-upstreams.sh` (needs git, Node 20+
+and Python 3.11+):
+
+- the reference **"everything" server** (`modelcontextprotocol/servers`,
+  TypeScript SDK v2, dual-era): 2025 sessions and 2026-07-28 requests, older
+  handshake revisions, progress, a real elicitation through the SDK client,
+  and one session across two replicas;
+- the Python SDK's **`simple-auth`** example (a separate OAuth authorization
+  server and an RFC 9728 protected MCP server with strict RFC 8707 resource
+  checks): Detect, DCR sign-in and tool calls, a confidential org app through
+  the token relay, and a rejected token surfacing as `upstream_auth_required`.
+
+These stand in for the live smoke test when the public host is unreachable.
 
 ## Configure
 
