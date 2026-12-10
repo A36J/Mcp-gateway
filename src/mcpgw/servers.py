@@ -604,7 +604,7 @@ async def _check_url(policy, url: str) -> None:
     from .netsafe import UnsafeURLError
 
     try:
-        await policy.check_url(url)
+        await policy.check_url(url, require_resolution=False)
     except UnsafeURLError as e:
         raise ServerError(422, "unsafe_url", f"refused by network policy: {e}") from None
 

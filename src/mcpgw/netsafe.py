@@ -131,10 +131,19 @@ class NetPolicy:
             raise UnsafeURLError(f"{host}: cannot resolve ({e})") from e
         return [ipaddress.ip_address(info[4][0].split("%")[0]) for info in infos]
 
-    async def check_url(self, url: str) -> None:
-        """Full check: syntax, name, and every address the name resolves to."""
+    async def check_url(self, url: str, *, require_resolution: bool = True) -> None:
+        """Full check: syntax, name, and every address the name resolves to.
+
+        `require_resolution=False` (save time) accepts a name that does not
+        resolve yet; the connect-time check stays authoritative.
+        """
         scheme, host, port = self.check_url_syntax(url)
-        addrs = await self.resolve(host, port)
+        try:
+            addrs = await self.resolve(host, port)
+        except UnsafeURLError:
+            if require_resolution:
+                raise
+            return
         if not addrs:
             raise UnsafeURLError(f"{host}: no addresses")
         for ip in addrs:
