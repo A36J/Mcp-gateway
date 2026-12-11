@@ -48,7 +48,7 @@ export interface CatalogStatus {
 }
 
 export interface Server {
-  id: string; etag: string; slug: string; title: string; description: string;
+  id: string; etag: string; slug: string; trusted_annotations: boolean; title: string; description: string;
   source: "catalog" | "manual" | "detached";
   catalog_entry_id: string | null; catalog_version: string | null; url: string; inputs: Record<string, string>;
   auth_method: AuthMethod; auth_config: Record<string, unknown> & { scopes?: string[] };

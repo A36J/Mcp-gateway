@@ -121,6 +121,39 @@ def upstream_auth_required(server: Any, method: str, reason: str, *, header: str
     return JSONResponse(body, status_code=401, headers={"WWW-Authenticate": www, "Cache-Control": "no-store"})
 
 
+def mark_forwarded(resp: Response, forwarded: bool) -> Response:
+    """Mark a response the gateway made itself with whether the request reached
+    the upstream (review D). False means it never left the gateway, so a client
+    may retry safely; true means the upstream may have acted on it. The flag is
+    "forwarded" in {"error": {...}} bodies and in a JSON-RPC error's data. An
+    existing flag is kept, so the most specific site decides. Responses relayed
+    from the upstream are plain Responses and never touched."""
+    if not isinstance(resp, JSONResponse):
+        return resp
+    try:
+        body = json.loads(resp.body)
+    except ValueError:
+        return resp
+    changed = False
+    for obj in body if isinstance(body, list) else [body]:
+        err = obj.get("error") if isinstance(obj, dict) else None
+        if not isinstance(err, dict):
+            continue
+        if "jsonrpc" in obj:
+            if err.get("data") is None:
+                err["data"] = {}
+            if isinstance(err["data"], dict) and "forwarded" not in err["data"]:
+                err["data"]["forwarded"] = forwarded
+                changed = True
+        elif "forwarded" not in err:
+            err["forwarded"] = forwarded
+            changed = True
+    if not changed:
+        return resp
+    headers = {k: v for k, v in resp.headers.items() if k.lower() not in ("content-length", "content-type")}
+    return JSONResponse(body, status_code=resp.status_code, headers=headers)
+
+
 def _jsonrpc_reply(payload: Any, *, modern: bool, status: int | None = None) -> JSONResponse:
     if status is None:
         status = 200
@@ -185,9 +218,10 @@ class Relay:
                 finally:
                     release()
             resp.body_iterator = held()
-        else:
-            release()
-        return resp
+            return resp
+        release()
+        # Anything the gateway answered itself without a flag never reached the upstream.
+        return mark_forwarded(resp, False)
 
     async def _handle(self, request: Request, principal: Principal, server: Any) -> Response:
         # One value per protocol or credential header: a validator reading the
@@ -404,10 +438,16 @@ class Relay:
             reason = "refused by network policy" if is_policy_refusal(e) else type(e).__name__
             log.warning("upstream unreachable", extra={"server": server["slug"], "error": str(e)})
             await self._audit_all(ctx, "upstream_unreachable", reason)
+            # A connection that never opened sent nothing; a failure after that
+            # (read timeout, dropped connection) may have reached the upstream.
+            never_sent = is_policy_refusal(e) or isinstance(
+                e, (httpx.ConnectError, httpx.ConnectTimeout, httpx.UnsupportedProtocol))
             if ctx.modern and _only_discover(ctx):
-                return self._discover_fallback(ctx)
-            return JSONResponse({"error": {"code": "upstream_unreachable", "message": f"cannot reach upstream: {reason}",
-                                           "server": {"id": str(server["id"]), "slug": server["slug"]}}}, status_code=502)
+                return mark_forwarded(self._discover_fallback(ctx), not never_sent)
+            return mark_forwarded(JSONResponse(
+                {"error": {"code": "upstream_unreachable", "message": f"cannot reach upstream: {reason}",
+                           "server": {"id": str(server["id"]), "slug": server["slug"]}}}, status_code=502),
+                not never_sent)
 
         status = resp.status_code
         if status in (401, 403):
@@ -416,12 +456,13 @@ class Relay:
             reason = "insufficient_scope" if challenge.get("error") == "insufficient_scope" else (
                 "rejected" if status == 401 else "forbidden")
             await self._audit_all(ctx, "upstream_auth_required", f"upstream HTTP {status}")
-            return upstream_auth_required(server, method, reason, header=header_name, public_url=self.public_url,
-                                          upstream_status=status, challenge=challenge)
+            return mark_forwarded(upstream_auth_required(server, method, reason, header=header_name,
+                                                         public_url=self.public_url, upstream_status=status,
+                                                         challenge=challenge), True)
         if 300 <= status < 400:
             await resp.aclose()
             await self._audit_all(ctx, "error", "upstream redirected")
-            return JSONResponse({"error": {"code": "upstream_redirect",
+            return JSONResponse({"error": {"code": "upstream_redirect", "forwarded": True,
                                            "message": "the upstream answered with a redirect, which is not followed"}},
                                 status_code=502)
 
@@ -445,14 +486,15 @@ class Relay:
             return Response(status_code=499)
         except (ResponseTooLarge, UnsupportedEncoding, httpx.HTTPError) as e:
             await self._audit_all(ctx, "error", str(e)[:200])
-            return JSONResponse({"error": {"code": "upstream_bad_response", "message": str(e)[:200]}}, status_code=502)
+            return JSONResponse({"error": {"code": "upstream_bad_response", "forwarded": True, "message": str(e)[:200]}},
+                                status_code=502)
         finally:
             with anyio.CancelScope(shield=True):
                 await resp.aclose()
         if ctx.modern and _only_discover(ctx) and not _positive_discover(data) and not _modern_error(data):
             # The upstream does not speak 2026-07-28 (or failed the probe):
             # tell the client to fall back to the initialize handshake.
-            return self._discover_fallback(ctx, data)
+            return mark_forwarded(self._discover_fallback(ctx, data), True)
         if "application/json" in ctype and data:
             try:
                 msg = json.loads(data)

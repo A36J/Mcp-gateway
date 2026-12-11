@@ -56,7 +56,7 @@ export const api = {
     call<Server>("POST", "/api/admin/servers/manual", body),
   detect: (url: string) => call<DetectResult>("POST", "/api/admin/servers/detect", { url }),
   updateServer: (s: Ref, body: Partial<{ title: string; description: string; auth: AuthChoice;
-    sign_in_host: string; detect: boolean }>) =>
+    sign_in_host: string; detect: boolean; trusted_annotations: boolean }>) =>
     call<Server>("PATCH", `/api/admin/servers/${s.id}`, body, ifMatch(s)),
   deleteServer: (s: Ref) => call<void>("DELETE", `/api/admin/servers/${s.id}`, undefined, ifMatch(s)),
   setGrants: (s: Ref, grants: string[]) => call<Server>("PUT", `/api/admin/servers/${s.id}/grants`, { grants }, ifMatch(s)),

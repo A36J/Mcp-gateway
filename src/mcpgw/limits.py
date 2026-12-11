@@ -112,7 +112,7 @@ class BodyLimitMiddleware:
 
     @staticmethod
     async def _refuse(send, limit: int) -> None:
-        body = ('{"error":{"code":"request_too_large","message":"request body larger than %d bytes"}}' % limit).encode()
+        body = ('{"error":{"code":"request_too_large","forwarded":false,"message":"request body larger than %d bytes"}}' % limit).encode()
         await send({"type": "http.response.start", "status": 413,
                     "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
         await send({"type": "http.response.body", "body": body})

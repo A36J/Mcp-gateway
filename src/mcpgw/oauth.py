@@ -101,6 +101,8 @@ class OAuthService:
             "upstream_credential_header": "X-Upstream-Authorization",
             # Send back in X-Upstream-Credential-Binding with every request.
             "credential_binding": credential_binding(row),
+            # Tool annotations are untrusted hints unless the admin vouches for this server.
+            "trusted_annotations": bool(row["trusted_annotations"]),
             "upstream_header": upstream_header(cfg),
             "auth": {"method": cfg.method},
         }

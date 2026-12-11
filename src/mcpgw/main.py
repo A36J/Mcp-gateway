@@ -39,7 +39,7 @@ from .servers import (
     upstream_header,
 )
 from .upstream.discovery import DiscoveryError, detect, list_tools
-from .upstream.relay import Relay
+from .upstream.relay import Relay, mark_forwarded
 
 log = logging.getLogger("mcpgw")
 _MAINT_LOCK = 0x6D63706D  # "mcpm"
@@ -154,9 +154,13 @@ def _err(status: int, code: str, message: str, **extra: Any) -> JSONResponse:
 
 
 def _install_handlers(app: FastAPI) -> None:
+    def _on_mcp(request: Request, resp: JSONResponse) -> Response:
+        # On the MCP endpoint, an error raised here never reached the upstream.
+        return mark_forwarded(resp, False) if request.url.path.startswith("/mcp/") else resp
+
     @app.exception_handler(ServerError)
-    async def _server_error(_: Request, e: ServerError):
-        return _err(e.status, e.code, e.message, **e.extra)
+    async def _server_error(request: Request, e: ServerError):
+        return _on_mcp(request, _err(e.status, e.code, e.message, **e.extra))
 
     @app.exception_handler(DiscoveryError)
     async def _discovery_error(_: Request, e: DiscoveryError):
@@ -175,13 +179,13 @@ def _install_handlers(app: FastAPI) -> None:
         public = "invalid or expired token" if e.error == "invalid_token" else (
             "missing bearer token" if e.error == "invalid_request" else "authentication unavailable")
         www = f'Bearer error="{e.error}", error_description="{public}", resource_metadata="{rm}"'
-        return JSONResponse({"error": {"code": "unauthorized", "message": public}}, status_code=401,
-                            headers={"WWW-Authenticate": www})
+        return _on_mcp(request, JSONResponse({"error": {"code": "unauthorized", "message": public}}, status_code=401,
+                                             headers={"WWW-Authenticate": www}))
 
     @app.exception_handler(RequestValidationError)
-    async def _validation(_: Request, e: RequestValidationError):
+    async def _validation(request: Request, e: RequestValidationError):
         errs = [{"loc": ".".join(str(x) for x in err["loc"]), "msg": err["msg"]} for err in e.errors()[:10]]
-        return _err(422, "invalid_request", "request validation failed", details=errs)
+        return _on_mcp(request, _err(422, "invalid_request", "request validation failed", details=errs))
 
 
 async def principal(request: Request) -> Principal:
@@ -197,7 +201,7 @@ async def admin(request: Request) -> Principal:
 
 _audit_log = logging.getLogger("mcpgw.admin")
 _LOGGED_FIELDS = ("slug", "title", "description", "url", "inputs", "auth_method", "auth_config", "grants",
-                  "allowed_tools", "catalog_version", "sign_in")
+                  "allowed_tools", "catalog_version", "sign_in", "trusted_annotations")
 
 
 def _presence(before: Any, after: Any) -> str | None:
@@ -549,6 +553,7 @@ def _routes(app: FastAPI, settings: Settings) -> None:
                 "server_id": sid,
                 "auth_method": cfg.method,
                 "upstream_header": upstream_header(cfg),
+                "trusted_annotations": bool(row["trusted_annotations"]),
                 "connection_info_url": f"{gw.settings.public_url}/api/client/servers/{sid}/connection-info",
                 "source": "manual" if not row["catalog_entry_id"] else ("detached" if row["detached_at"] else "catalog"),
                 "catalog_entry_id": row["catalog_entry_id"],
@@ -621,8 +626,8 @@ def _routes(app: FastAPI, settings: Settings) -> None:
         try:
             row = await _granted_row(request, p, server_id)
         except ServerError as e:
-            return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32001, "message": e.message}},
-                                status_code=e.status)
+            return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {
+                "code": -32001, "message": e.message, "data": {"forwarded": False}}}, status_code=e.status)
         return await gw.relay.handle(request, p, row)
 
 

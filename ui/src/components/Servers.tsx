@@ -75,10 +75,30 @@ export function ServerDetail({ id, onDeleted }: { id: string; onDeleted: () => v
       {s.update_available && <UpdatePanel server={s} onDone={done} />}
       <GrantsPanel server={s} onDone={done} />
       <ToolsPanel server={s} onDone={done} />
+      <TrustPanel server={s} onDone={done} />
       <div className="card">
         <h3 className="mb-2 font-semibold">Recent tool calls</h3>
         <AuditTable serverId={s.id} />
       </div>
+    </div>
+  );
+}
+
+function TrustPanel({ server, onDone }: { server: Server; onDone: (s: Server) => void }) {
+  const m = useMutation({
+    mutationFn: (v: boolean) => api.updateServer(server, { trusted_annotations: v }), onSuccess: onDone });
+  return (
+    <div className="card space-y-1 text-sm">
+      <label className="flex items-center gap-2 font-semibold">
+        <input type="checkbox" checked={server.trusted_annotations} disabled={m.isPending}
+          onChange={(e) => m.mutate(e.target.checked)} />
+        Trust this server's tool annotations
+      </label>
+      <p className="text-xs text-slate-500">
+        Clients then rely on hints such as read-only or destructive. Leave off unless you trust the server's operator:
+        otherwise clients treat the hints as untrusted.
+      </p>
+      {m.error && <ErrorBox error={m.error} />}
     </div>
   );
 }

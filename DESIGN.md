@@ -395,6 +395,24 @@ creating it again.
   OAuth endpoints or pin, an old session is unknown (404) and the client
   starts a new one, as with a stale credential.
 
+### 4.9 What the gateway tells clients (review 2026-12-11, D)
+
+- **`"forwarded": false`** marks every answer on `/mcp/{id}` that the gateway
+  made without sending anything upstream: a refused tool, a missing or stale
+  credential, an unknown session or server, a bad request, a body over the
+  cap, the concurrency cap, a full upstream pool, an upstream connection that
+  never opened. It is `error.forwarded` in gateway error bodies and
+  `error.data.forwarded` in JSON-RPC errors. Gateway-made answers after the
+  request went out (upstream 401/403, redirect, unreadable or oversized
+  response, a read timeout) carry `"forwarded": true`; the client must treat
+  those as uncertain. Answers relayed from the upstream carry no flag. The
+  reference client (`client-ts/`) classifies outcomes with it.
+- **`trusted_annotations`** (server setting, default false; migration 005) is
+  in connection-info, the registry `server.json` `_meta` and the server view.
+  It means the admin vouches for the server's tool annotations
+  (`readOnlyHint`, `destructiveHint`, …). Without it, clients treat them as
+  untrusted hints, as the MCP spec says annotations from untrusted servers are.
+
 "Update available" means the entry's semver is newer than the server's
 `catalog_version`, **or** the versions are equal and the content hash differs
 (a curator forgot to bump). Nothing changes until apply.

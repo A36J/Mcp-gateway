@@ -529,6 +529,12 @@ components:
           properties:
             code: { type: string }
             message: { type: string }
+            forwarded:
+              type: boolean
+              description: |
+                On `/mcp/{serverId}` responses the gateway made itself: false when the request never reached the
+                upstream (safe to retry), true when it may have (the outcome is uncertain). In JSON-RPC errors the
+                same flag is `error.data.forwarded`. Absent on responses relayed from the upstream.
           additionalProperties: true
     UpstreamAuthRequired:
       type: object
@@ -610,6 +616,7 @@ components:
         auth: { $ref: "#/components/schemas/AuthChoice" }
         grants: { type: array, items: { type: string } }
         allowed_tools: { type: array, items: { type: string } }
+        trusted_annotations: { type: boolean, default: false }
     CreateManual:
       type: object
       required: [url, slug, title, auth]
@@ -619,9 +626,10 @@ components:
         title: { type: string }
         description: { type: string }
         auth: { $ref: "#/components/schemas/AuthChoice" }
-        sign_in_host: { type: [string, "null"], description: From Detect; recorded as the pin. Null records it on first discovery. }
+        sign_in_host: { type: [string, "null"], description: "From Detect; recorded as the pin. Null leaves the pin pending: discovery records the host it sees, and only an admin confirm pins it." }
         grants: { type: array, items: { type: string } }
         allowed_tools: { type: array, items: { type: string } }
+        trusted_annotations: { type: boolean, default: false }
     UpdateServer:
       type: object
       properties:
@@ -632,6 +640,7 @@ components:
         allowed_tools: { type: array, items: { type: string } }
         sign_in_host: { type: string, description: "Only with a switch to an OAuth method: the sign-in host to pin (from Detect)." }
         detect: { type: boolean, default: false, description: "Only with a switch to an OAuth method: run Detect now and pin the sign-in host it finds." }
+        trusted_annotations: { type: boolean }
     ApplyUpdate:
       type: object
       properties:
@@ -657,6 +666,7 @@ components:
         auth_method: { $ref: "#/components/schemas/AuthMethod" }
         auth_config: { $ref: "#/components/schemas/AuthConfig" }
         client_secret_set: { type: boolean }
+        trusted_annotations: { type: boolean, description: "The admin vouches for this server's tool annotations (readOnlyHint, destructiveHint, ...). Clients treat them as untrusted hints otherwise." }
         oauth_endpoints: { type: [object, "null"] }
         sign_in:
           type: object
@@ -772,6 +782,7 @@ components:
         mcp_url: { type: string, format: uri }
         upstream_credential_header: { const: X-Upstream-Authorization }
         credential_binding: { type: string, description: "Send back in X-Upstream-Credential-Binding with the credential obtained now." }
+        trusted_annotations: { type: boolean, description: "Whether the admin trusts this server's tool annotations; if false, treat them as untrusted hints." }
         upstream_header: { type: [string, "null"], description: Header the gateway uses upstream }
         auth:
           type: object

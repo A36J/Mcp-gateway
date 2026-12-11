@@ -191,6 +191,7 @@ class CreateFromCatalog(BaseModel):
     auth: AuthChoice
     grants: list[str] = []
     allowed_tools: list[str] = []
+    trusted_annotations: bool = False
 
 
 class CreateManual(BaseModel):
@@ -200,11 +201,12 @@ class CreateManual(BaseModel):
     title: str
     description: str = ""
     auth: AuthChoice
-    # From Detect; recorded as the pin. Null leaves the pin pending until
-    # the first connection-info discovery records it.
+    # From Detect; recorded as the pin. Null leaves the pin pending until an
+    # admin confirms the host discovery saw (no trust on first use).
     sign_in_host: str | None = None
     grants: list[str] = []
     allowed_tools: list[str] = []
+    trusted_annotations: bool = False
 
 
 class UpdateServer(BaseModel):
@@ -216,6 +218,8 @@ class UpdateServer(BaseModel):
     # given (from an earlier Detect) or found by running Detect now.
     sign_in_host: str | None = None
     detect: bool = False
+    # The admin vouches for the server's tool annotations (review D).
+    trusted_annotations: bool | None = None
     grants: list[str] | None = None
     allowed_tools: list[str] | None = None
 
@@ -406,6 +410,7 @@ def public_view(row: asyncpg.Record | dict, entry_row: asyncpg.Record | None = N
     out = {
         "id": str(r["id"]),
         "etag": etag_of(r),
+        "trusted_annotations": bool(r.get("trusted_annotations", False)),
         "slug": r["slug"],
         "title": r["title"],
         "description": r["description"],
@@ -543,12 +548,12 @@ class ServerService:
             await self.pool.execute(
                 """INSERT INTO servers (id, slug, title, description, catalog_entry_id, catalog_version, catalog_sha256,
                      catalog_document, url, inputs, auth_method, auth_config, client_secret_enc, oauth_endpoints,
-                     sign_in_host, sign_in_status, grants, allowed_tools, created_by)
-                   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'pending',$16,$17,$18)""",
+                     sign_in_host, sign_in_status, grants, allowed_tools, created_by, trusted_annotations)
+                   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,'pending',$16,$17,$18,$19)""",
                 sid, slug, body.title or entry.title or entry.name, entry.description, entry.id, entry.version,
                 erow["sha256"], erow["document"], url, inputs, cfg.method, cfg.model_dump(), secret,
                 entry.recipe.oauth.model_dump() if entry.recipe.oauth else None, sign_in_host,
-                sorted(set(body.grants)), sorted(set(body.allowed_tools)), user)
+                sorted(set(body.grants)), sorted(set(body.allowed_tools)), user, body.trusted_annotations)
         except asyncpg.UniqueViolationError:
             raise ServerError(409, "slug_taken", f"slug {slug!r} is already used") from None
         return await self.get_view(str(sid))
@@ -563,12 +568,12 @@ class ServerService:
         try:
             await self.pool.execute(
                 """INSERT INTO servers (id, slug, title, description, url, auth_method, auth_config, client_secret_enc,
-                     sign_in_host, sign_in_status, grants, allowed_tools, created_by)
-                   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)""",
+                     sign_in_host, sign_in_status, grants, allowed_tools, created_by, trusted_annotations)
+                   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)""",
                 sid, body.slug, body.title, body.description, body.url, cfg.method, cfg.model_dump(), secret,
                 body.sign_in_host.lower() if body.sign_in_host else None,
                 "ok" if body.sign_in_host else "pending",
-                sorted(set(body.grants)), sorted(set(body.allowed_tools)), user)
+                sorted(set(body.grants)), sorted(set(body.allowed_tools)), user, body.trusted_annotations)
         except asyncpg.UniqueViolationError:
             raise ServerError(409, "slug_taken", f"slug {body.slug!r} is already used") from None
         return await self.get_view(str(sid))
@@ -591,6 +596,8 @@ class ServerService:
         if body.allowed_tools is not None:
             self._check_lists([], body.allowed_tools)
             sets["allowed_tools"] = sorted(set(body.allowed_tools))
+        if body.trusted_annotations is not None:
+            sets["trusted_annotations"] = body.trusted_annotations
         if body.auth is not None:
             entry = None
             if row["catalog_entry_id"] and row["catalog_document"]:
