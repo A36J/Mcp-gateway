@@ -16,6 +16,7 @@ import base64
 import hashlib
 import http.server
 import json
+import os
 import secrets
 import threading
 import time
@@ -89,11 +90,21 @@ class Store:
         return {k: Credential(**v) for k, v in data.items()}
 
     def save(self, creds: dict[str, Credential]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        """Written to a file created 0600 from the start (no window where it is
+        readable by others), in a 0700 directory, then renamed into place."""
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(self.path.parent, 0o700)
         tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({k: asdict(v) for k, v in creds.items()}, indent=2))
-        tmp.chmod(0o600)
-        tmp.replace(self.path)
+        try:
+            tmp.unlink()  # O_CREAT keeps an existing file's mode, so never reuse one
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps({k: asdict(v) for k, v in creds.items()}, indent=2))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.path)
 
 
 @dataclass

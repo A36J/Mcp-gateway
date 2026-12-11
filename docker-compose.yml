@@ -1,7 +1,7 @@
 # Local stack: `docker compose up --build`, then open http://localhost:8080
 # Everything here is for development: keys and secrets below are dev values.
 x-dev-image: &dev-image
-  build: .
+  build: { context: ., target: dev }
   image: mcpgw:dev
 
 services:
@@ -18,7 +18,7 @@ services:
 
   mock-oauth:
     <<: *dev-image
-    command: ["mcpgw-mock-oauth"]
+    command: ["python", "-m", "mcpgw_mocks.oauth"]
     environment:
       MOCK_OAUTH_PUBLIC_URL: http://mock-oauth:9000
       PORT: "9000"
@@ -26,7 +26,7 @@ services:
 
   mock-upstreams:
     <<: *dev-image
-    command: ["mcpgw-mock-upstreams"]
+    command: ["python", "-m", "mcpgw_mocks.upstreams"]
     environment:
       MOCK_AS_URL: http://mock-oauth:9000
       MOCK_UPSTREAM_PUBLIC_URL: http://mock-upstreams:9100
@@ -34,7 +34,7 @@ services:
 
   mock-sdk:
     <<: *dev-image
-    command: ["mcpgw-mock-upstreams"]
+    command: ["python", "-m", "mcpgw_mocks.upstreams"]
     environment:
       MOCK_KIND: sdk
       PORT: "9200"
@@ -66,7 +66,7 @@ services:
       MCPGW_CIMD_REDIRECT_URIS: http://127.0.0.1:8765/callback
 
   console:
-    build: ./ui
+    build: { context: ./ui, target: console-dev }
     image: mcpgw-console:dev
     depends_on: [gateway, mock-oauth]
     ports: ["8080:8080"]

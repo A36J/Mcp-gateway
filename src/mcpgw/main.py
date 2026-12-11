@@ -16,7 +16,7 @@ from fastapi import Body, Depends, FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 
-from .audit import AuditSink, setup_logging
+from .audit import AuditSink, prune_audit, setup_logging
 from .auth.inbound import Authenticator, AuthError, JWTAuthenticator, Principal
 from .catalog.feed import FeedClient, catalog_status
 from .catalog.models import RECIPE_KEY, SERVER_SCHEMA_URL, parse_entry
@@ -24,7 +24,7 @@ from .config import Settings, get_settings
 from .crypto import Sealer
 from .db import create_pool
 from .limits import MAX_INBOUND_BYTES, MAX_INBOUND_MCP_BYTES, BodyLimitMiddleware
-from .netsafe import NetPolicy, make_client
+from .netsafe import NetPolicy, endpoint_of, make_client
 from .oauth import OAuthService
 from .servers import (
     ApplyUpdate,
@@ -40,6 +40,7 @@ from .upstream.discovery import DiscoveryError, detect, list_tools
 from .upstream.relay import Relay
 
 log = logging.getLogger("mcpgw")
+_MAINT_LOCK = 0x6D63706D  # "mcpm"
 
 
 class Gateway:
@@ -49,7 +50,13 @@ class Gateway:
                  upstream_http: httpx.AsyncClient | None = None, feed_http: httpx.AsyncClient | None = None):
         self.settings = settings
         self.pool = pool
+        # The gateway's own public endpoint and its feed are never upstreams (W15).
+        own = [e for e in (endpoint_of(settings.public_url), endpoint_of(settings.feed_url or "")) if e]
         self.policy = NetPolicy(own_hosts=settings.own_hosts, allow_loopback=settings.unsafe_allow_loopback,
+                                proxied=bool(settings.outbound_proxy), own_endpoints=own)
+        # The feed has its own client: the network policy without the
+        # own-endpoint rule (it must reach the feed), size caps, no redirects (W16).
+        feed_policy = NetPolicy(own_hosts=settings.own_hosts, allow_loopback=settings.unsafe_allow_loopback,
                                 proxied=bool(settings.outbound_proxy))
         proxy = settings.outbound_proxy or None
         self.http = upstream_http or make_client(self.policy, timeout=settings.upstream_timeout_seconds,
@@ -63,7 +70,8 @@ class Gateway:
             admin_group=settings.jwt_admin_group)
         self.secrets = Sealer(settings.secret_key, "MCPGW_SECRET_KEY") if settings.secret_key else None
         self.servers = ServerService(pool, self.secrets)
-        self.audit = AuditSink(pool, log_arguments=settings.audit_log_arguments)
+        self.audit = AuditSink(pool, log_arguments=settings.audit_log_arguments,
+                               queue_size=settings.audit_queue_size)
         self.relay = Relay(http=self.http, sessions=Sealer(settings.session_key, "MCPGW_SESSION_KEY"),
                            audit=self.audit, servers=self.servers, public_url=settings.public_url,
                            max_concurrent=settings.max_concurrent_per_user_server,
@@ -73,7 +81,24 @@ class Gateway:
                                   cimd_client_name=settings.cimd_client_name,
                                   cache_seconds=settings.discovery_cache_seconds)
         self.feed = FeedClient(pool, base_url=settings.feed_url, public_keys=settings.feed_public_keys,
-                               http=feed_http)
+                               http=feed_http or make_client(feed_policy, timeout=30, read_timeout=30, proxy=proxy),
+                               min_sequence=settings.feed_min_sequence)
+
+    async def maintain_forever(self) -> None:
+        """Hourly housekeeping; one replica at a time (advisory lock)."""
+        while True:
+            try:
+                async with self.pool.acquire() as conn:
+                    if await conn.fetchval("SELECT pg_try_advisory_lock($1)", _MAINT_LOCK):
+                        try:
+                            n = await prune_audit(self.pool, self.settings.audit_retention_days)
+                            if n:
+                                log.info("audit rows pruned", extra={"deleted": n})
+                        finally:
+                            await conn.execute("SELECT pg_advisory_unlock($1)", _MAINT_LOCK)
+            except Exception:
+                log.exception("housekeeping failed")
+            await anyio.sleep(3600 * random.uniform(0.9, 1.1))
 
     async def poll_forever(self) -> None:
         interval = max(30, self.settings.feed_poll_seconds)
@@ -97,11 +122,15 @@ def create_app(settings: Settings | None = None, *, gateway_factory=None, poll: 
         gw = gateway_factory(settings, pool) if gateway_factory else Gateway(settings, pool)
         app.state.gw = gw
         async with anyio.create_task_group() as tg:
+            tg.start_soon(gw.audit.run_writer)
+            tg.start_soon(gw.maintain_forever)
             if poll and settings.feed_url:
                 tg.start_soon(gw.poll_forever)
             try:
                 yield
             finally:
+                with anyio.CancelScope(shield=True):
+                    await gw.audit.flush()
                 tg.cancel_scope.cancel()
                 await pool.close()
 
@@ -138,8 +167,13 @@ def _install_handlers(app: FastAPI) -> None:
         path = request.url.path
         if path.startswith("/mcp/"):
             rm += path
-        www = f'Bearer error="{e.error}", error_description="{e.message}", resource_metadata="{rm}"'
-        return JSONResponse({"error": {"code": "unauthorized", "message": e.message}}, status_code=401,
+        # Clients get a fixed text; the detail (which may name the JWKS host or
+        # a library message) goes to the logs only (W12).
+        log.info("authentication failed", extra={"auth_error": e.error, "detail": e.message, "path": path})
+        public = "invalid or expired token" if e.error == "invalid_token" else (
+            "missing bearer token" if e.error == "invalid_request" else "authentication unavailable")
+        www = f'Bearer error="{e.error}", error_description="{public}", resource_metadata="{rm}"'
+        return JSONResponse({"error": {"code": "unauthorized", "message": public}}, status_code=401,
                             headers={"WWW-Authenticate": www})
 
     @app.exception_handler(RequestValidationError)

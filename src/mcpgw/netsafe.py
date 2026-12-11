@@ -41,12 +41,33 @@ _METADATA = [
     ipaddress.ip_network(n)
     for n in ("fd00:ec2::254/128",      # AWS IMDS over IPv6
               "fd20:ce::254/128",       # GCP metadata over IPv6
-              "100.100.100.200/32")     # Alibaba Cloud metadata (inside 100.64/10)
+              "100.100.100.200/32",     # Alibaba Cloud metadata (inside 100.64/10)
+              "168.63.129.16/32")       # Azure WireServer (a public address, but platform-internal)
 ]
+# Metadata host names (from ContextForge's ssrf_blocked_hosts).
+_BLOCKED_NAMES = frozenset({"metadata.google.internal", "metadata.internal", "metadata.goog", "instance-data",
+                            "metadata.azure.com"})
 _EXTRA_FORBIDDEN = [
     ipaddress.ip_network(n)
-    for n in ("0.0.0.0/8", "255.255.255.255/32", "192.0.0.0/24", "198.18.0.0/15", "64:ff9b::/96", "2001:db8::/32")
+    for n in ("0.0.0.0/8", "255.255.255.255/32", "192.0.0.0/24", "198.18.0.0/15", "64:ff9b::/96", "2001:db8::/32",
+              "fec0::/10")  # deprecated IPv6 site-local
 ]
+
+
+def _endpoint(host: str, port: int) -> tuple[str, int]:
+    h = host.lower().rstrip(".").strip("[]")
+    try:
+        h = str(ipaddress.ip_address(h))
+    except ValueError:
+        pass
+    return h, port
+
+
+def endpoint_of(url: str) -> tuple[str, int] | None:
+    p = urlsplit(url)
+    if not p.hostname:
+        return None
+    return p.hostname, p.port or (443 if p.scheme == "https" else 80)
 
 
 class UnsafeURLError(ValueError):
@@ -60,6 +81,9 @@ class NetPolicy:
     # Behind an outbound proxy the proxy resolves names; a name that does not
     # resolve here is passed on, and the proxy must enforce egress.
     proxied: bool = False
+    # (host, port) pairs of this gateway's own endpoints (public URL, feed),
+    # refused by host and port so other services on the same address still work.
+    own_endpoints: list[tuple[str, int]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self._own_names = set()
@@ -113,6 +137,8 @@ class NetPolicy:
         if h == "localhost" or h.endswith(".localhost"):
             if not self.allow_loopback:
                 raise UnsafeURLError(f"{host}: localhost is refused")
+        if h in _BLOCKED_NAMES or any(h.endswith("." + n) for n in _BLOCKED_NAMES):
+            raise UnsafeURLError(f"{host}: cloud metadata service")
         if h in self._own_names:
             raise UnsafeURLError(f"{host}: the gateway's own service")
 
@@ -131,6 +157,8 @@ class NetPolicy:
         except ValueError as e:
             raise UnsafeURLError(f"{url}: bad port") from e
         self.check_name(host)
+        if self.own_endpoints and _endpoint(host, port) in {_endpoint(h, p) for h, p in self.own_endpoints}:
+            raise UnsafeURLError(f"{host}:{port}: the gateway's own endpoint")
         return scheme, host, port
 
     async def resolve(self, host: str, port: int) -> list[IPAddress]:

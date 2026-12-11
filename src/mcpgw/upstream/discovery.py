@@ -326,7 +326,7 @@ async def fetch_as_metadata(client: httpx.AsyncClient, issuer: str, policy: NetP
             continue
         # RFC 8414 §3.3: the metadata must name the issuer it was fetched for.
         # A missing issuer is refused too, so metadata cannot be borrowed.
-        if not isinstance(doc.get("issuer"), str) or doc["issuer"].rstrip("/") != issuer.rstrip("/"):
+        if not isinstance(doc.get("issuer"), str) or not issuer_matches(doc["issuer"], issuer):
             continue
         asm = ASMetadata(
             url=url,
@@ -364,6 +364,12 @@ class OAuthDiscovery:
         if self.resource_metadata and self.resource_metadata.scopes_supported:
             return self.resource_metadata.scopes_supported
         return self.as_metadata.scopes_supported
+
+
+def issuer_matches(advertised: str, expected: str) -> bool:
+    """RFC 8414 §3.3: the issuer must be identical, character for character
+    (no trailing-slash or case folding) (W13)."""
+    return advertised == expected
 
 
 def resource_matches(mcp_url: str, resource: str) -> bool:

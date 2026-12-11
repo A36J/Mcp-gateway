@@ -7,6 +7,7 @@ results never are).
 
 from __future__ import annotations
 
+import collections
 import json
 import logging
 import sys
@@ -43,6 +44,7 @@ class AuditRecord:
     protocol_version: str | None
     error: str | None = None
     arguments: Any = None
+    method: str = "tools/call"
 
 
 class JsonFormatter(logging.Formatter):
@@ -71,27 +73,69 @@ def setup_logging(level: str = "INFO") -> None:
     root.setLevel(level)
 
 
+_INSERT = """INSERT INTO audit_log (user_id, server_id, server_slug, tool, outcome, latency_ms, protocol_version,
+                 error, arguments, method) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)"""
+
+
 class AuditSink:
-    def __init__(self, pool: asyncpg.Pool, *, log_arguments: bool = False):
+    """Audit records go to stdout at once, and to Postgres through a bounded
+    queue drained by one background writer (review W17). The relay never waits
+    on the database. When the queue is full a record is dropped from Postgres
+    (it is still in stdout) and counted in `dropped`; failed batch writes are
+    counted in `failed`.
+    """
+
+    def __init__(self, pool: asyncpg.Pool, *, log_arguments: bool = False, queue_size: int = 10_000,
+                 batch_size: int = 500):
         self.pool = pool
         self.log_arguments = log_arguments
+        self.queue_size = queue_size
+        self.batch_size = batch_size
+        self._queue: collections.deque[AuditRecord] = collections.deque()
+        self._wake = anyio.Event()
+        self._lock = anyio.Lock()
+        self.dropped = 0
+        self.failed = 0
 
-    async def record(self, rec: AuditRecord) -> None:
+    def record_nowait(self, rec: AuditRecord) -> None:
         if not self.log_arguments:
             rec.arguments = None
         fields = asdict(rec)
         fields["server_id"] = str(rec.server_id)
         fields.pop("arguments", None)
         log.info("tool_call", extra={"audit": fields})
-        try:
-            with anyio.CancelScope(shield=True):
-                await self.pool.execute(
-                    """INSERT INTO audit_log (user_id, server_id, server_slug, tool, outcome, latency_ms,
-                         protocol_version, error, arguments) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)""",
-                    rec.user_id, rec.server_id, rec.server_slug, rec.tool[:256], rec.outcome, rec.latency_ms,
-                    rec.protocol_version, (rec.error or None) and rec.error[:500], rec.arguments)
-        except Exception:  # the audit write must never break the relay
-            log.exception("audit write failed")
+        if len(self._queue) >= self.queue_size:
+            self.dropped += 1
+            if self.dropped == 1 or self.dropped % 1000 == 0:
+                log.warning("audit queue full; records dropped from Postgres", extra={"dropped": self.dropped})
+            return
+        self._queue.append(rec)
+        self._wake.set()
+
+    async def record(self, rec: AuditRecord) -> None:
+        self.record_nowait(rec)
+
+    async def flush(self) -> None:
+        """Write everything queued now (used before reads and at shutdown)."""
+        async with self._lock:
+            while self._queue:
+                batch = [self._queue.popleft() for _ in range(min(self.batch_size, len(self._queue)))]
+                try:
+                    with anyio.CancelScope(shield=True):
+                        await self.pool.executemany(_INSERT, [
+                            (r.user_id, r.server_id, r.server_slug, r.tool[:256], r.outcome, r.latency_ms,
+                             r.protocol_version, (r.error or None) and r.error[:500], r.arguments, r.method)
+                            for r in batch])
+                except Exception:  # the audit write must never break the relay
+                    self.failed += len(batch)
+                    log.exception("audit write failed", extra={"failed": self.failed})
+
+    async def run_writer(self) -> None:
+        while True:
+            await self._wake.wait()
+            self._wake = anyio.Event()
+            await self.flush()
+            await anyio.sleep(0.05)  # batch what arrives meanwhile
 
     async def query(self, *, server_id: str | None = None, user_id: str | None = None, tool: str | None = None,
                     outcome: str | None = None, since: datetime | None = None, until: datetime | None = None,
@@ -117,8 +161,19 @@ class AuditSink:
         if before_id:
             add("id < ${n}", before_id)
         args.append(max(1, min(limit, 1000)))
-        sql = ("SELECT id, at, user_id, server_id, server_slug, tool, outcome, latency_ms, protocol_version, error,"
-               " arguments FROM audit_log" + (" WHERE " + " AND ".join(where) if where else "")
+        sql = ("SELECT id, at, user_id, server_id, server_slug, method, tool, outcome, latency_ms, protocol_version,"
+               " error, arguments FROM audit_log" + (" WHERE " + " AND ".join(where) if where else "")
                + f" ORDER BY id DESC LIMIT ${len(args)}")
+        await self.flush()  # this replica's queued records are visible to its reads
         rows = await self.pool.fetch(sql, *args)
         return [{**dict(r), "server_id": str(r["server_id"])} for r in rows]
+
+
+async def prune_audit(pool: asyncpg.Pool, retention_days: int) -> int:
+    """Delete audit rows older than the retention period. 0 keeps everything."""
+    if retention_days <= 0:
+        return 0
+    n = await pool.fetchval(
+        "WITH d AS (DELETE FROM audit_log WHERE at < now() - make_interval(days => $1) RETURNING 1) "
+        "SELECT count(*) FROM d", retention_days)
+    return int(n or 0)

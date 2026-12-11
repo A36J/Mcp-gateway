@@ -48,7 +48,7 @@ def write_version(out: Path, version: str, entries: list[dict[str, Any]]) -> str
 
 
 def write_index(out: Path, key: Ed25519PrivateKey, *, sequence: int, latest: str,
-                versions: dict[str, str]) -> bytes:
+                versions: dict[str, str], expires_at: str | None = None) -> bytes:
     """Write index.json (+ detached index.json.sig). `versions` maps version -> sha256."""
     now = datetime.now(timezone.utc).isoformat()
     index = {
@@ -56,6 +56,7 @@ def write_index(out: Path, key: Ed25519PrivateKey, *, sequence: int, latest: str
         "sequence": sequence,
         "generated_at": now,
         "latest": latest,
+        **({"expires_at": expires_at} if expires_at else {}),
         "versions": [{"version": v, "sha256": h, "path": f"versions/{v}/catalog.json"} for v, h in versions.items()],
     }
     body = json.dumps(index, indent=2).encode()

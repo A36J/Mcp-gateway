@@ -461,3 +461,7 @@ def run() -> None:
         return
     app = create_app(as_url=os.environ.get("MOCK_AS_URL"), public_url=os.environ.get("MOCK_UPSTREAM_PUBLIC_URL"))
     uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "9100")))
+
+
+if __name__ == "__main__":
+    run()

@@ -53,6 +53,9 @@ class Settings(BaseSettings):
     # Ed25519 public keys (base64 raw 32 bytes), comma-separated, for rotation.
     feed_public_keys: Annotated[list[str], NoDecode] = Field(default_factory=list)
     feed_poll_seconds: int = 900
+    # Refuse an index whose sequence is lower (stops a replayed old index on a
+    # fresh database). Raise it when rotating keys or after an incident.
+    feed_min_sequence: int = 0
 
     # --- OAuth for upstreams ------------------------------------------------
     # redirect_uris published in the CIMD document.
@@ -81,6 +84,8 @@ class Settings(BaseSettings):
 
     # --- audit --------------------------------------------------------------
     audit_log_arguments: bool = False
+    audit_retention_days: int = 90  # 0 keeps audit rows forever
+    audit_queue_size: int = 10_000
 
     _split = field_validator("own_hosts", "feed_public_keys", "cimd_redirect_uris", mode="before")(
         classmethod(lambda cls, v: _csv(v)))

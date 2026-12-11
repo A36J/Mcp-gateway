@@ -49,6 +49,11 @@ MODERN_ERRORS = {HEADER_MISMATCH, -32021}  # MissingRequiredClientCapability
 def bad_method(method: Any) -> bool:
     if not isinstance(method, str) or not method:
         return True
+    # Core method names are ASCII. Non-ASCII names are refused outright, so
+    # look-alikes (U+2215 "∕", U+017F "ſ", dotless "ı", zero-width spaces)
+    # cannot pass for a core method at an upstream that normalises them.
+    if not method.isascii():
+        return True
     if method in CORE_METHODS or method.startswith("notifications/"):
         return False
     # Custom methods are allowed, unless they mimic a core method or carry
@@ -72,6 +77,30 @@ def error(id_: Any, code: int, message: str, data: Any = None) -> dict[str, Any]
 def unsupported_version(id_: Any, requested: str | None, supported: Iterable[str]) -> dict[str, Any]:
     return error(id_, UNSUPPORTED_PROTOCOL_VERSION, "Unsupported protocol version",
                  {"supported": list(supported), "requested": requested})
+
+
+_NAME_FIELDS = {"tools/call": "name", "prompts/get": "name", "resources/read": "uri"}
+
+
+def validate_message(m: dict[str, Any]) -> str | None:
+    """JSON-RPC shape checks before any field is used (review W10)."""
+    if "id" in m:
+        rid = m["id"]
+        if isinstance(rid, bool) or not (rid is None or isinstance(rid, (str, int))):
+            return "id must be a string, an integer or null"
+        if isinstance(rid, str) and len(rid) > 256:
+            return "id is too long"
+    if "method" in m:
+        if not isinstance(m["method"], str):
+            return "method must be a string"
+        if "params" in m and not isinstance(m["params"], (dict, list)):
+            return "params must be an object"
+        field = _NAME_FIELDS.get(m["method"])
+        if field is not None:
+            params = m.get("params")
+            if not isinstance(params, dict) or not isinstance(params.get(field), str):
+                return f"params.{field} must be a string"
+    return None
 
 
 def is_request(msg: Any) -> bool:

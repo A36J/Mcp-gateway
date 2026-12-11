@@ -37,6 +37,7 @@ Example base URL: `https://catalog.example.com/mcp/v1`. The gateway setting is
 | `schema` | `1`. Any other value is an error: the index is not used. |
 | `sequence` | Integer that increases with every publish. A gateway refuses an index whose `sequence` is lower than the one it has loaded (rollback protection; see below). |
 | `generated_at` | RFC 3339 time. Informational. |
+| `expires_at` | Optional RFC 3339 time with a zone. Once it has passed, gateways refuse the index ("index.json expired"), so a host that keeps serving an old index is caught. Publishers should set it and re-sign before it passes. |
 | `latest` | The version gateways load. It must appear exactly once in `versions`. Matches `^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$`. |
 | `versions[]` | Every published version: `version`, `sha256` (lower-case hex SHA-256 of the exact bytes of that version's `catalog.json`), `path` (informational; gateways always build `versions/<version>/catalog.json`). |
 
@@ -92,8 +93,11 @@ Each poll, in this order:
    from the last good load. `304 Not Modified` ends the poll as a success.
 2. GET `index.json.sig` and **verify** the signature over the index bytes with
    the configured keys.
-3. Parse the index. **Refuse a lower `sequence`** than the loaded one. If
-   `latest` and its `sha256` equal what is loaded, only the ETag is stored.
+3. Parse the index. **Refuse a lower `sequence`** than the loaded one, and
+   one below `MCPGW_FEED_MIN_SEQUENCE` (which protects a fresh database, where
+   nothing is loaded yet to compare with, from a replayed old index). **Refuse
+   an expired index** (`expires_at` in the past). If `latest` and its `sha256`
+   equal what is loaded, only the ETag is stored.
 4. GET `versions/<latest>/catalog.json` and check its **SHA-256** against the
    index.
 5. Parse the catalog. Validate **each entry on its own**: an invalid entry is
@@ -101,6 +105,10 @@ Each poll, in this order:
    an unknown `_meta["ai.greenlight/recipe"].schema` number is skipped with a
    reported error. It never fails the whole catalog.
 6. Store the version in one transaction (see "Removed entries").
+
+All feed requests go through the gateway's network policy, follow **no
+redirects**, and are size-capped: index 1 MiB, signature 64 KiB, catalog
+32 MiB.
 
 **Any failure in steps 1 to 5** (unreachable feed, HTTP error, bad signature,
 unknown key, rollback, hash mismatch, malformed index or catalog) leaves the
@@ -136,9 +144,9 @@ of the loaded version) and `entry_count`.
 | Threat | Covered by |
 |---|---|
 | Tampered index or catalog in transit or at the host | signature over the index; SHA-256 of the catalog in the signed index |
-| Replay of an older, validly signed index (freeze or rollback) | `sequence` must not go down |
+| Replay of an older, validly signed index (freeze or rollback) | `sequence` must not go down; `MCPGW_FEED_MIN_SEQUENCE` covers a fresh database; `expires_at` |
 | A poisoned entry breaking the gateway | per-entry validation; `extra="forbid"` on the recipe; skipped entries are listed |
-| Indefinite freeze (the host keeps serving the same old index) | **Not covered.** The index has no expiry; status shows `last_success_at` and the loaded version, so a monitor can alert. See DESIGN.md §Open questions. |
+| Indefinite freeze (the host keeps serving the same old index) | Covered when the publisher sets `expires_at`. Without it, status shows `last_success_at` and the loaded version, so a monitor can alert. |
 | Compromised signing key | Out of band: rotate keys in `MCPGW_FEED_PUBLIC_KEYS`. |
 
 ## Example: building a test feed

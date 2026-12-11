@@ -393,6 +393,44 @@ Limits: the gateway cannot end a session itself (a client's DELETE is
 forwarded). An upstream that keeps sessions in memory behind its own load
 balancer needs its own affinity, which is outside the gateway.
 
+### 5a. Input and output hygiene (review 2026-12-11, B-low)
+
+- **JSON-RPC shape** is checked before any field is used: `id` must be a
+  string, an integer or null (not a bool, object or array); `method` must be a
+  string; `params` must be an object or array; the `name`/`uri` of
+  `tools/call`, `prompts/get` and `resources/read` must be a string. Absurdly
+  deep nesting is a parse error (400), not a 500. A batch with duplicate ids is
+  refused (W10, W11).
+- **Method names** must be ASCII: look-alikes such as U+2215 `∕`, `ſ`, `ı` or
+  zero-width spaces are refused (400, `-32600`).
+- **Auth errors** tell clients only "invalid or expired token" (or "missing
+  bearer token"); the detail, which can name the JWKS host, goes to the logs
+  (W12).
+- **The issuer** in authorization-server metadata must equal the expected
+  issuer exactly, without trailing-slash or case folding (W13, RFC 8414 §3.3).
+- **`known_tools`** holds at most 500 names of up to 128 characters (W14).
+- **Own endpoints:** the host and port of `MCPGW_PUBLIC_URL` and of the feed
+  are refused as upstreams automatically, on top of `MCPGW_OWN_HOSTS` (W15).
+  Matching by port as well keeps other services on the same address usable.
+- **Cloud metadata:** `168.63.129.16` (Azure WireServer), `fec0::/10`, and
+  the host names `metadata.google.internal`, `metadata.internal`,
+  `metadata.goog`, `metadata.azure.com`, `instance-data` are refused (the host
+  names come from ContextForge's `ssrf_blocked_hosts`).
+- **Audit** writes go through a bounded queue (`MCPGW_AUDIT_QUEUE_SIZE`,
+  10,000) drained by one background writer, so the relay never waits on
+  Postgres. Overflow is dropped from Postgres, still logged to stdout, and
+  counted. Rows older than `MCPGW_AUDIT_RETENTION_DAYS` (90; 0 keeps
+  everything) are pruned hourly by one replica. `resources/read` and
+  `prompts/get` are audited too (`method` column; `tool` holds the name or
+  URI) (W17).
+- **Images:** `docker build .` produces the production gateway with no mocks,
+  no dev IdP and no dev feed key; `--target dev` adds them for compose. The
+  console's production image has no `/dev-idp` route (W18), and nginx sets
+  CSP (`default-src 'self'`, `frame-ancestors 'none'`), `X-Frame-Options:
+  DENY`, `nosniff` and `Referrer-Policy: no-referrer` (W19).
+- **The CLI's credential file** is created 0600 (in a 0700 directory) before
+  anything is written to it (W21).
+
 ### 5b. Limits per replica
 
 - **Concurrency per (user, server):** at most

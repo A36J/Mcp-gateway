@@ -20,6 +20,7 @@ import httpx2 as httpx
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from ..limits import NO_COMPRESSION, ResponseTooLarge, UnsupportedEncoding, read_bounded
 from .models import CatalogEntry, EntryError, parse_entry
 
 log = logging.getLogger("mcpgw.catalog")
@@ -88,6 +89,11 @@ def parse_index(index_bytes: bytes) -> ParsedIndex:
         sha = match[0]["sha256"]
         if not isinstance(sha, str) or len(sha) != 64:
             raise FeedError("index.json: bad sha256")
+        expires = doc.get("expires_at")
+        if expires is not None:
+            when = datetime.fromisoformat(str(expires).replace("Z", "+00:00"))
+            if when.tzinfo is None or when <= datetime.now(timezone.utc):
+                raise FeedError(f"index.json expired at {expires}")
         return ParsedIndex(sequence=seq, latest=latest, sha256=sha.lower())
     except FeedError:
         raise
@@ -122,13 +128,40 @@ def parse_catalog(body: bytes, version: str) -> tuple[list[CatalogEntry], list[d
     return entries, skipped, raws
 
 
+MAX_INDEX_BYTES = 1024 * 1024
+MAX_SIG_BYTES = 64 * 1024
+MAX_CATALOG_BYTES = 32 * 1024 * 1024
+
+
 class FeedClient:
     def __init__(self, pool: asyncpg.Pool, *, base_url: str, public_keys: list[str],
-                 http: httpx.AsyncClient | None = None):
+                 http: httpx.AsyncClient | None = None, min_sequence: int = 0):
         self.pool = pool
         self.base_url = base_url.rstrip("/")
         self.keys = load_public_keys(public_keys) if public_keys else []
-        self.http = http or httpx.AsyncClient(timeout=30, follow_redirects=True)
+        # Callers pass a SafeTransport client (network policy, no redirects);
+        # the fallback is for tools and tests only.
+        self.http = http or httpx.AsyncClient(timeout=30, follow_redirects=False)
+        # A fresh database has no sequence to compare with; this floor stops a
+        # replayed old (validly signed) index from being loaded then (W16).
+        self.min_sequence = min_sequence
+
+    async def _get(self, path: str, cap: int, headers: dict[str, str] | None = None) -> tuple[httpx.Response, bytes]:
+        """GET with no redirects and a size cap (W16)."""
+        req = self.http.build_request("GET", f"{self.base_url}/{path}", headers={**(headers or {}), **NO_COMPRESSION})
+        r = await self.http.send(req, stream=True, follow_redirects=False)
+        try:
+            if r.status_code == 304:
+                return r, b""
+            if r.status_code != 200:
+                raise FeedError(f"feed {path}: HTTP {r.status_code}" + (" (redirects are not followed)"
+                                                                       if 300 <= r.status_code < 400 else ""))
+            try:
+                return r, await read_bounded(r, cap)
+            except (ResponseTooLarge, UnsupportedEncoding) as e:
+                raise FeedError(f"feed {path}: {e}") from e
+        finally:
+            await r.aclose()
 
     async def poll(self, *, force: bool = False, wait: bool = False, min_age: float | None = None) -> dict[str, Any]:
         """Poll once if this replica wins the lock. Returns the catalog status.
@@ -184,16 +217,15 @@ class FeedClient:
                 headers["If-None-Match"] = state["index_etag"]
             if state["index_last_modified"]:
                 headers["If-Modified-Since"] = state["index_last_modified"]
-        r = await self.http.get(f"{self.base_url}/index.json", headers=headers)
+        r, index_bytes = await self._get("index.json", MAX_INDEX_BYTES, headers)
         if r.status_code == 304:
             return None
-        r.raise_for_status()
-        index_bytes = r.content
-        sig = await self.http.get(f"{self.base_url}/index.json.sig")
-        sig.raise_for_status()
-        verify_index(index_bytes, sig.content, self.keys)
+        _, sig = await self._get("index.json.sig", MAX_SIG_BYTES)
+        verify_index(index_bytes, sig, self.keys)
         index = parse_index(index_bytes)
 
+        if index.sequence < self.min_sequence:
+            raise FeedError(f"index sequence {index.sequence} is below the configured minimum {self.min_sequence}")
         if same_feed and state["sequence"] is not None and index.sequence < state["sequence"]:
             raise FeedError(f"index sequence {index.sequence} is older than loaded {state['sequence']} (rollback refused)")
 
@@ -203,12 +235,11 @@ class FeedClient:
                                etag, lm, index.sequence)
             return None
 
-        cr = await self.http.get(f"{self.base_url}/versions/{index.latest}/catalog.json")
-        cr.raise_for_status()
-        digest = hashlib.sha256(cr.content).hexdigest()
+        _, catalog_bytes = await self._get(f"versions/{index.latest}/catalog.json", MAX_CATALOG_BYTES)
+        digest = hashlib.sha256(catalog_bytes).hexdigest()
         if digest != index.sha256:
             raise FeedError(f"catalog {index.latest} sha256 mismatch: index says {index.sha256}, got {digest}")
-        entries, skipped, raws = parse_catalog(cr.content, index.latest)
+        entries, skipped, raws = parse_catalog(catalog_bytes, index.latest)
         await self._store(conn, index, entries, skipped, raws, digest, etag, lm)
         return index.latest
 

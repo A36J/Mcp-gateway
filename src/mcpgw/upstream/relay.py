@@ -276,12 +276,21 @@ class Relay:
             return JSONResponse(P.error(None, -32600, "request too large"), status_code=413)
         try:
             payload = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):  # RecursionError: absurdly deep nesting (W10)
             return JSONResponse(P.error(None, -32700, "Parse error"), status_code=400)
         batch = isinstance(payload, list)
         msgs = payload if batch else [payload]
         if not msgs or not all(isinstance(m, dict) for m in msgs):
             return JSONResponse(P.error(None, -32600, "Invalid Request"), status_code=400)
+        for m in msgs:
+            problem = P.validate_message(m)
+            if problem:
+                return JSONResponse(P.error(None, -32600, f"Invalid Request: {problem}"), status_code=400)
+        ids = [m["id"] for m in msgs if "id" in m and "method" in m]
+        if len(ids) != len(set(map(repr, ids))):
+            # Ids key the pending map: a duplicate would let one answer stand in
+            # for another, e.g. skip the tools/list filter (W11).
+            return JSONResponse(P.error(None, -32600, "Invalid Request: duplicate ids in batch"), status_code=400)
 
         hdr_version = request.headers.get(P.H_VERSION)
         meta_version = _meta_version(msgs)
@@ -336,6 +345,9 @@ class Relay:
             if not P.is_request(m):
                 continue
             ctx.pending[m["id"]] = _Pending(m["method"], time.monotonic())
+            if m["method"] in ("resources/read", "prompts/get"):
+                field_name = "uri" if m["method"] == "resources/read" else "name"
+                ctx.pending[m["id"]].tool = str((m.get("params") or {}).get(field_name))[:256]
             if m["method"] == "tools/call":
                 params = m.get("params") if isinstance(m.get("params"), dict) else {}
                 name = params.get("name")
@@ -517,6 +529,9 @@ class Relay:
         elif pending.method == "server/discover" and isinstance(result, dict):
             versions = [v for v in result.get("supportedVersions") or [] if v in P.SUPPORTED_VERSIONS]
             msg = {**msg, "result": {**result, "supportedVersions": versions}}
+        elif pending.method in ("resources/read", "prompts/get"):
+            await self._audit(ctx, msg["id"], "error" if "error" in msg else "ok",
+                              error=str(msg["error"].get("message", ""))[:300] if "error" in msg else None)
         elif pending.method == "tools/call":
             if "error" in msg:
                 await self._audit(ctx, msg["id"], "error", error=str(msg["error"].get("message", ""))[:300])
@@ -541,7 +556,7 @@ class Relay:
 
     async def _audit(self, ctx: CallContext, rid: Any, outcome: str, error: str | None = None) -> None:
         p = ctx.pending.pop(rid, None)
-        if p is None or p.method != "tools/call":
+        if p is None or p.method not in _AUDITED:
             return
         await self.audit.record(AuditRecord(
             user_id=ctx.principal.user_id,
@@ -553,16 +568,18 @@ class Relay:
             protocol_version=ctx.version or ("2025-03-26" if not ctx.modern else None),
             error=error,
             arguments=p.arguments,
+            method=p.method,
         ))
 
     async def _audit_all(self, ctx: CallContext, outcome: str, error: str | None = None) -> None:
         await self._audit_remaining(ctx, outcome, error)
 
     async def _audit_remaining(self, ctx: CallContext, outcome: str, error: str | None = None) -> None:
-        for rid in [k for k, p in ctx.pending.items() if p.method == "tools/call"]:
+        for rid in [k for k, p in ctx.pending.items() if p.method in _AUDITED]:
             await self._audit(ctx, rid, outcome, error)
 
 
+_AUDITED = frozenset({"tools/call", "resources/read", "prompts/get"})
 _SINGLE_HEADERS = ("mcp-name", "mcp-method", "mcp-protocol-version", "mcp-session-id", "last-event-id",
                    "x-upstream-authorization", "x-upstream-credential-binding", "content-type")
 

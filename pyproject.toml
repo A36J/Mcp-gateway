@@ -23,8 +23,8 @@ dev = ["pytest>=8", "anyio>=4", "pyyaml>=6", "openapi-spec-validator>=0.7"]
 [project.scripts]
 mcpgw = "mcpgw.main:run"
 mcpgw-cli = "mcpgw_cli.main:main"
-mcpgw-mock-oauth = "mcpgw_mocks.oauth:run"
-mcpgw-mock-upstreams = "mcpgw_mocks.upstreams:run"
+# The mocks are dev and test tools, run with `python -m mcpgw_mocks.oauth` and
+# `python -m mcpgw_mocks.upstreams`; they are not in the production image.
 
 [build-system]
 requires = ["setuptools>=69"]

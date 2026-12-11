@@ -38,6 +38,9 @@ _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 _SCOPE = re.compile(r"^[\x21\x23-\x5B\x5D-\x7E]+$")  # RFC 6749 scope-token
 
 
+MAX_KNOWN_TOOLS = 500
+
+
 class ServerError(Exception):
     def __init__(self, status: int, code: str, message: str, **extra: Any):
         super().__init__(message)
@@ -574,12 +577,22 @@ class ServerService:
         return await self.get_view(server_id)
 
     async def record_tools(self, server_id: uuid.UUID, tools: list[dict[str, Any]], known: list[dict]) -> None:
-        """Remember tool names seen upstream, so admins can allow new ones."""
+        """Remember tool names seen upstream, so admins can allow new ones.
+        Bounded: at most MAX_KNOWN_TOOLS entries, names up to 128 characters (W14)."""
         names = {t["name"] for t in known}
-        new = [
-            {"name": t["name"], "description": (t.get("description") or "")[:500], "first_seen": _now().isoformat()}
-            for t in tools if isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"] not in names
-        ]
+        room = MAX_KNOWN_TOOLS - len(known)
+        new = []
+        for t in tools:
+            if room <= 0:
+                break
+            if not (isinstance(t, dict) and isinstance(t.get("name"), str)) or t["name"] in names:
+                continue
+            if not 0 < len(t["name"]) <= 128:
+                continue
+            desc = t.get("description") if isinstance(t.get("description"), str) else ""
+            new.append({"name": t["name"], "description": desc[:500], "first_seen": _now().isoformat()})
+            names.add(t["name"])
+            room -= 1
         if new:
             await self.pool.execute(
                 "UPDATE servers SET known_tools = known_tools || $2::jsonb WHERE id=$1", server_id, new)
