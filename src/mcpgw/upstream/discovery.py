@@ -239,6 +239,9 @@ class ASMetadata:
     token_endpoint_auth_methods: list[str] = field(default_factory=list)
     code_challenge_methods: list[str] = field(default_factory=list)
     scopes_supported: list[str] = field(default_factory=list)
+    # RFC 9207: the AS puts iss in its authorization responses. None when not
+    # known (explicit endpoints from a recipe).
+    iss_parameter_supported: bool | None = None
 
     @property
     def s256(self) -> bool:
@@ -338,6 +341,7 @@ async def fetch_as_metadata(client: httpx.AsyncClient, issuer: str, policy: NetP
             token_endpoint_auth_methods=list(doc.get("token_endpoint_auth_methods_supported") or ["client_secret_basic"]),
             code_challenge_methods=list(doc.get("code_challenge_methods_supported") or []),
             scopes_supported=list(doc.get("scopes_supported") or []),
+            iss_parameter_supported=doc.get("authorization_response_iss_parameter_supported") is True,
         )
         for endpoint in (asm.authorization_endpoint, asm.token_endpoint, asm.registration_endpoint):
             if endpoint:

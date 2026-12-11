@@ -119,3 +119,11 @@ def test_forwarded_flag_does_not_touch_upstream_answers(gw):
     c.initialize()
     _, msg, _ = c.request("tools/call", {"name": "echo", "arguments": {"message": "hi"}})
     assert "result" in msg and "forwarded" not in str(msg)
+
+
+def test_connection_info_carries_the_rfc9207_flag(gw):
+    """So clients need not fetch the AS metadata themselves to know iss is required."""
+    s = gw.add_manual(f"{gw.upstreams}/oauth/v2025-11-25/mcp", "iss-flag", {"method": "oauth_dcr"},
+                      sign_in_host="127.0.0.1")
+    info = gw.http.get(f"/api/client/servers/{s['id']}/connection-info", headers=gw.user_headers()).json()
+    assert info["auth"]["oauth"]["authorization_response_iss_parameter_supported"] is False

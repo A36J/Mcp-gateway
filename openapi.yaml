@@ -809,6 +809,7 @@ components:
                 scope: { type: string, description: "Space-joined scopes, ready for the authorize request." }
                 resource: { type: string, description: RFC 8707 resource parameter. }
                 code_challenge_method: { const: S256 }
+                authorization_response_iss_parameter_supported: { type: boolean, description: "From the authorization server metadata (RFC 9207). When true, refuse a sign-in redirect that has no iss. Absent when unknown." }
                 response_type: { const: code }
                 token_endpoint_auth_method: { enum: [none, gateway_relay] }
                 token_relay:

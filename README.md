@@ -116,6 +116,7 @@ after creating the Secret from `secret.example.yaml`).
 ```
 src/mcpgw/          the gateway (see DESIGN.md §2 for the module map)
 src/mcpgw_cli/      reference CLI for the client-held flow
+client-ts/          TypeScript reference client library + harness (official MCP SDK); see client-ts/README.md
 src/mcpgw_mocks/    mock OAuth server, mock upstreams, test-feed writer (dev and tests only)
 ui/                 the MCP Servers console page
 fixtures/catalog/   the five catalog fixtures

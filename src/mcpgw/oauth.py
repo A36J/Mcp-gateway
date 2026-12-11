@@ -130,6 +130,9 @@ class OAuthService:
             "code_challenge_method": "S256",
             "response_type": "code",
         }
+        if asm.iss_parameter_supported is not None:
+            # Clients must refuse a redirect without iss when this is true (RFC 9207).
+            oauth["authorization_response_iss_parameter_supported"] = asm.iss_parameter_supported
         if isinstance(cfg, CimdConfig):
             oauth.update({"client_id": self.cimd_url, "redirect_uris": self.cimd_redirect_uris,
                           "token_endpoint_auth_method": "none"})
