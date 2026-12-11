@@ -29,7 +29,7 @@ from .servers import (
     ServerService,
     credential_binding,
     parse_auth_config,
-    registrable_domain,
+    same_host,
     upstream_header,
 )
 from .upstream.discovery import DiscoveryError, OAuthDiscovery, discover_oauth
@@ -177,13 +177,16 @@ class OAuthService:
             raise ServerError(403, "sign_in_host_unpinned",
                               "this server has no confirmed sign-in host; an admin must confirm one before the "
                               "gateway will send the org app's client secret", sign_in=pin)
-        pinned = registrable_domain(pin["expected_host"] or pin["current_host"])
+        # Exactly the pinned host, or a host an admin confirmed for the token
+        # endpoint. Not "the same registrable domain": tenants of a shared IdP
+        # domain (acme.okta.com, evil.okta.com) share one. (Review W4.)
+        allowed = {pin["expected_host"], *(row["sign_in_token_hosts"] or [])}
         for label, url in (("token_endpoint", asm.token_endpoint), ("issuer", asm.issuer)):
-            host = (urlsplit(url).hostname or "").lower()
-            if registrable_domain(host) != pinned:
+            host = urlsplit(url).hostname or ""
+            if not any(same_host(host, a) for a in allowed if a):
                 raise ServerError(403, "token_endpoint_mismatch",
-                                  f"the {label} host {host!r} is not on the pinned sign-in domain {pinned!r}; "
-                                  "the client secret is not sent")
+                                  f"the {label} host {host!r} is neither the pinned sign-in host nor a token host an "
+                                  "admin confirmed; the client secret is not sent")
 
         form: dict[str, str] = {"client_id": cfg.client_id, "resource": d.resource}
         if grant == "authorization_code":

@@ -9,6 +9,7 @@ and is never returned by any API.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import re
 import uuid
@@ -283,8 +284,39 @@ def build_auth_config(choice: AuthChoice, entry: CatalogEntry | None, previous: 
 # ---------------------------------------------------------------------------
 
 
-def registrable_domain(host: str) -> str:
+# Identity providers that give every customer a subdomain of one domain: two
+# tenants share a registrable domain but not an owner, so "same domain" must
+# not mean "same provider" there. (Review W4.)
+MULTI_TENANT_DOMAINS = frozenset({
+    "okta.com", "oktapreview.com", "okta-emea.com", "auth0.com", "onelogin.com", "salesforce.com", "force.com",
+    "microsoftonline.com", "b2clogin.com", "ciamlogin.com", "amazoncognito.com", "pingone.com", "pingidentity.com",
+    "fusionauth.io", "clerk.accounts.dev", "kinde.com", "workos.com", "stytch.com", "descope.com",
+})
+
+
+def _ip(host: str):
+    try:
+        return ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return None
+
+
+def normalize_host(host: str) -> str:
+    """Lower-case, no trailing dot; an IP literal in its canonical form."""
     host = host.lower().rstrip(".")
+    ip = _ip(host)
+    return str(ip) if ip is not None else host
+
+
+def same_host(a: str, b: str) -> bool:
+    return normalize_host(a) == normalize_host(b)
+
+
+def registrable_domain(host: str) -> str:
+    """The PSL registrable domain; an IP literal is its own (normalised) domain."""
+    host = normalize_host(host)
+    if _ip(host) is not None:
+        return host
     return _psl.privatesuffix(host) or host
 
 
@@ -302,8 +334,12 @@ def compare_pin(expected: str | None, seen: str) -> str:
     """'pending' | 'same_host' | 'same_domain' | 'mismatch'."""
     if not expected:
         return "pending"
-    if expected.lower() == seen.lower():
+    if same_host(expected, seen):
         return "same_host"
+    if _ip(normalize_host(expected)) is not None or _ip(normalize_host(seen)) is not None:
+        return "mismatch"  # an IP is only ever equal to itself
+    if registrable_domain(expected) in MULTI_TENANT_DOMAINS:
+        return "mismatch"
     if registrable_domain(expected) == registrable_domain(seen):
         return "same_domain"
     return "mismatch"
@@ -342,6 +378,7 @@ def public_view(row: asyncpg.Record | dict, entry_row: asyncpg.Record | None = N
             "status": r["sign_in_status"],
             "last_seen_host": r["sign_in_last_seen"],
             "checked_at": r["sign_in_checked_at"],
+            "token_hosts": list(r.get("sign_in_token_hosts") or []),
             "differs_from_mcp_host": sign_in_differs(r["url"], r["sign_in_host"] or r["sign_in_last_seen"]),
         },
         "grants": list(r["grants"]),
@@ -528,11 +565,12 @@ class ServerService:
         row = await self.get_row(server_id)
         await self.pool.execute("DELETE FROM servers WHERE id=$1", row["id"])
 
-    async def confirm_pin(self, server_id: str, host: str) -> dict[str, Any]:
+    async def confirm_pin(self, server_id: str, host: str, token_hosts: list[str] | None = None) -> dict[str, Any]:
         row = await self.get_row(server_id)
         await self.pool.execute(
             "UPDATE servers SET sign_in_host=$2, sign_in_status='ok', sign_in_last_seen=$2,"
-            " sign_in_checked_at=$3, updated_at=$3 WHERE id=$1", row["id"], host.lower(), _now())
+            " sign_in_token_hosts=$4, sign_in_checked_at=$3, updated_at=$3 WHERE id=$1",
+            row["id"], normalize_host(host), _now(), sorted({normalize_host(h) for h in token_hosts or []}))
         return await self.get_view(server_id)
 
     async def record_tools(self, server_id: uuid.UUID, tools: list[dict[str, Any]], known: list[dict]) -> None:

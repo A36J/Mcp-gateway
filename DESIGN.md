@@ -289,7 +289,15 @@ discovery result:
 | no pin | connection-info proceeds; the token relay refuses (403 `sign_in_host_unpinned`) | `pending`, never a pass |
 
 "Registrable domain" uses the Public Suffix List (`publicsuffixlist`,
-including private suffixes, so `a.github.io` and `b.github.io` differ). A
+including private suffixes, so `a.github.io` and `b.github.io` differ). Two
+exceptions (review W4): an IP literal is compared as an IP and is only ever
+equal to itself; and on multi-tenant identity-provider domains (`okta.com`,
+`auth0.com`, `microsoftonline.com`, `salesforce.com`, … in
+`servers.MULTI_TENANT_DOMAINS`), tenants never count as "the same domain".
+**The token relay is stricter still:** the token endpoint and issuer must be
+exactly the pinned host, or a token host an admin confirmed
+(`token_hosts` on confirm, e.g. `oauth2.googleapis.com` next to
+`accounts.google.com`). A
 mismatch stays a mismatch even if the host later changes back, until an admin
 clears it with `POST /api/admin/servers/{id}/sign-in/confirm`.
 
@@ -651,7 +659,7 @@ gateway.
 | M15 issuer match | AS metadata without `issuer` was accepted | `issuer` must be present and equal the issuer it was fetched for |
 | M6 secret to any token endpoint | the relay posted the org secret to the discovered `token_endpoint` | token endpoint and issuer must share the pinned registrable domain; no pin means no secret (§10) |
 | M21 config change keeps tokens flowing | a client-held token was forwarded to whatever `url` the server had now | `credential_binding`: a fingerprint of URL, auth method and config, scopes, client id, OAuth endpoints and pin. Clients echo it in `X-Upstream-Credential-Binding`. A mismatch is 401 `upstream_auth_required` with reason `stale`, and nothing is forwarded |
-| M24 gzip bomb, unbounded streams | relay and discovery let httpx inflate whole chunks | `limits.py` reads raw bytes and inflates at most 64 KiB per step: 16 MiB per JSON body or SSE event, 1 MiB per metadata document or token response. Upstreams are asked for `identity` encoding, and unknown encodings are refused |
+| M24 gzip bomb, unbounded streams | relay and discovery let httpx inflate whole chunks | `limits.py` reads raw bytes and inflates at most 64 KiB per step: 16 MiB per JSON body or SSE event (comment lines included), 64 MiB in total per SSE response (except `subscriptions/listen` and the 2025 GET stream, bounded per event only), 1 MiB per metadata document or token response. Upstreams are asked for `identity` encoding, and unknown encodings are refused. DELETE takes the same path. Inbound bodies: one middleware stops reading at 1 MiB (8 MiB on `/mcp/`) and answers 413. *Corrected 2026-12-11: until then DELETE was read unbounded (W5), SSE comment lines inside an event were not counted and no stream had a total cap (W8), and inbound bodies were read whole before the size check, with no cap on the token relay (W9)* |
 | M26 queued call runs after the client left | the relay kept waiting for a pooled connection | the relay watches for client disconnect while waiting; a queued request is never sent (audit `cancelled`, 499) |
 | M27 cancel not propagated | same, while waiting for upstream headers or a JSON body | the upstream request is closed, which is cancellation in 2026-07-28 |
 | R7-F8 broken stream ends cleanly | the relay ended the client's SSE response normally | it aborts the client's stream so the client sees the break and re-issues |
@@ -687,7 +695,15 @@ gateway.
   admin; server-supplied hints are never trusted.
 - **Body/header confusion.** The relay forwards its own re-serialisation of
   the JSON it judged, so duplicate JSON keys cannot make the upstream see
-  something else.
+  something else. Repeated protocol or credential headers (`Mcp-Name`,
+  `Mcp-Method`, `MCP-Protocol-Version`, `Mcp-Session-Id`, `Last-Event-ID`,
+  `X-Upstream-Authorization`, `X-Upstream-Credential-Binding`,
+  `Content-Type`) are refused with 400 / `-32020`. A `tools/call` sent as a
+  notification is refused with `-32600`, because the allow-list and audit key
+  on request ids. *Corrected 2026-12-11: until then the header check read the
+  first `Mcp-Name` while the forwarder sent the last, so an upstream could
+  receive a tool the gateway never checked (W6); and a notification-form
+  `tools/call` skipped the allow-list (W7).*
 - **M29/M30 deleting logins on a 400.** The CLI never deletes a credential;
   it asks the user to sign in again.
 

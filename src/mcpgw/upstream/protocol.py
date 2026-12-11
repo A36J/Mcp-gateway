@@ -162,6 +162,10 @@ async def parse_sse(chunks: AsyncIterator[bytes], max_event: int | None = None) 
                     # without waiting for a blank line that may never come.
                     yield SSEEvent(comments=[line[1:]])
                 else:
+                    # Comment lines inside an event count toward its size (W8).
+                    data_size += len(line)
+                    if max_event is not None and data_size > max_event:
+                        raise ResponseTooLarge(f"SSE event larger than {max_event} bytes")
                     ev.comments.append(line[1:])
                 continue
             seen = True

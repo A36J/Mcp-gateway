@@ -23,6 +23,7 @@ from .catalog.models import RECIPE_KEY, SERVER_SCHEMA_URL, parse_entry
 from .config import Settings, get_settings
 from .crypto import Sealer
 from .db import create_pool
+from .limits import MAX_INBOUND_BYTES, MAX_INBOUND_MCP_BYTES, BodyLimitMiddleware
 from .netsafe import NetPolicy, make_client
 from .oauth import OAuthService
 from .servers import (
@@ -65,7 +66,8 @@ class Gateway:
         self.audit = AuditSink(pool, log_arguments=settings.audit_log_arguments)
         self.relay = Relay(http=self.http, sessions=Sealer(settings.session_key, "MCPGW_SESSION_KEY"),
                            audit=self.audit, servers=self.servers, public_url=settings.public_url,
-                           max_concurrent=settings.max_concurrent_per_user_server)
+                           max_concurrent=settings.max_concurrent_per_user_server,
+                           max_stream_bytes=settings.max_stream_bytes)
         self.oauth = OAuthService(servers=self.servers, http=self.probe_http, policy=self.policy,
                                   public_url=settings.public_url, cimd_redirect_uris=settings.cimd_redirect_uris,
                                   cimd_client_name=settings.cimd_client_name,
@@ -107,6 +109,8 @@ def create_app(settings: Settings | None = None, *, gateway_factory=None, poll: 
                   openapi_url="/api/openapi.json")
     _install_handlers(app)
     _routes(app, settings)
+    app.add_middleware(BodyLimitMiddleware, default_limit=MAX_INBOUND_BYTES,
+                       prefix_limits={"/mcp/": MAX_INBOUND_MCP_BYTES})
     return app
 
 
@@ -385,9 +389,12 @@ def _routes(app: FastAPI, settings: Settings) -> None:
         host = body.get("host")
         if not isinstance(host, str) or not host or "/" in host:
             raise ServerError(422, "invalid_request", "host is required")
+        token_hosts = body.get("token_hosts") or []
+        if not isinstance(token_hosts, list) or not all(isinstance(h, str) and h and "/" not in h for h in token_hosts):
+            raise ServerError(422, "invalid_request", "token_hosts must be a list of host names")
         svc = gw_of(request).servers
         before = await svc.get_view(server_id)
-        out = await svc.confirm_pin(server_id, host)
+        out = await svc.confirm_pin(server_id, host, token_hosts)
         _admin_log(p, "server.confirm_sign_in_host", before, out)
         return out
 

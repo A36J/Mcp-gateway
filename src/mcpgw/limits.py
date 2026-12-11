@@ -76,3 +76,78 @@ async def read_bounded(resp: httpx.Response, cap: int) -> bytes:
     async for chunk in iter_bounded(resp, cap):
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+# ---------------------------------------------------------------------------
+# Inbound bodies (review W9): one ASGI middleware for every route
+# ---------------------------------------------------------------------------
+
+MAX_INBOUND_BYTES = 1024 * 1024  # admin and client API bodies
+MAX_INBOUND_MCP_BYTES = 8 * 1024 * 1024  # one JSON-RPC message to /mcp/{id}
+
+
+class BodyTooLarge(Exception):
+    pass
+
+
+class BodyLimitMiddleware:
+    """Counts request body bytes as they arrive and stops at the cap.
+
+    A declared Content-Length over the cap is refused before anything is read.
+    A chunked body is refused on the chunk that crosses the cap; later chunks
+    are never awaited. (The same chunked-receive approach as ContextForge's
+    `_drain_request_body`, but answering 413.)
+    """
+
+    def __init__(self, app, *, default_limit: int = MAX_INBOUND_BYTES, prefix_limits: dict[str, int] | None = None):
+        self.app = app
+        self.default_limit = default_limit
+        self.prefix_limits = prefix_limits or {}
+
+    def _limit(self, path: str) -> int:
+        for prefix, limit in self.prefix_limits.items():
+            if path.startswith(prefix):
+                return limit
+        return self.default_limit
+
+    @staticmethod
+    async def _refuse(send, limit: int) -> None:
+        body = ('{"error":{"code":"request_too_large","message":"request body larger than %d bytes"}}' % limit).encode()
+        await send({"type": "http.response.start", "status": 413,
+                    "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())]})
+        await send({"type": "http.response.body", "body": body})
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        limit = self._limit(scope.get("path", ""))
+        for k, v in scope.get("headers", []):
+            if k == b"content-length":
+                try:
+                    if int(v) > limit:
+                        return await self._refuse(send, limit)
+                except ValueError:
+                    return await self._refuse(send, limit)
+        total = 0
+        started = False
+
+        async def counted_receive():
+            nonlocal total
+            message = await receive()
+            if message["type"] == "http.request":
+                total += len(message.get("body", b""))
+                if total > limit:
+                    raise BodyTooLarge()
+            return message
+
+        async def tracked_send(message):
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, counted_receive, tracked_send)
+        except BodyTooLarge:
+            if not started:
+                await self._refuse(send, limit)

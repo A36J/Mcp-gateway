@@ -75,6 +75,9 @@ class Settings(BaseSettings):
     upstream_pool_timeout_seconds: float = 5.0
     # Calls in flight per (user, server) on one replica; past it, 429 at once.
     max_concurrent_per_user_server: int = 16
+    # Total bytes relayed on one SSE response, except subscriptions/listen
+    # and the 2025 GET stream, which are long-lived by design.
+    max_stream_bytes: int = 64 * 1024 * 1024
 
     # --- audit --------------------------------------------------------------
     audit_log_arguments: bool = False

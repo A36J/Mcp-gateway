@@ -213,7 +213,7 @@ paths:
       summary: Re-confirm the sign-in host after a mismatch
       requestBody:
         required: true
-        content: { application/json: { schema: { type: object, required: [host], properties: { host: { type: string } } } } }
+        content: { application/json: { schema: { type: object, required: [host], properties: { host: { type: string }, token_hosts: { type: array, items: { type: string }, description: "Hosts the token endpoint and issuer may be on besides the sign-in host. The token relay requires an exact match." } } } } }
       responses:
         "200": { description: Server, content: { application/json: { schema: { $ref: "#/components/schemas/Server" } } } }
 
@@ -597,6 +597,7 @@ components:
             status: { enum: [pending, ok, mismatch] }
             last_seen_host: { type: [string, "null"] }
             checked_at: { type: [string, "null"], format: date-time }
+            token_hosts: { type: array, items: { type: string }, description: Admin-confirmed hosts for the token endpoint and issuer. }
             differs_from_mcp_host: { type: boolean, description: "The sign-in host's registrable domain differs from the MCP server's." }
         grants: { type: array, items: { type: string } }
         allowed_tools: { type: array, items: { type: string } }

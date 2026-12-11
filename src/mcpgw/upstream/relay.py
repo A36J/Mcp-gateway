@@ -82,6 +82,7 @@ class CallContext:
     modern: bool
     pending: dict[Any, _Pending] = field(default_factory=dict)
     tools_seen: list[dict] = field(default_factory=list)
+    methods: list[str] = field(default_factory=list)
 
 
 def upstream_auth_required(server: Any, method: str, reason: str, *, header: str | None,
@@ -131,9 +132,11 @@ def _jsonrpc_reply(payload: Any, *, modern: bool, status: int | None = None) -> 
 
 class Relay:
     def __init__(self, *, http: httpx.AsyncClient, sessions: Sealer, audit: AuditSink, servers, public_url: str,
-                 credentials: CredentialSource | None = None, max_concurrent: int = 16):
+                 credentials: CredentialSource | None = None, max_concurrent: int = 16,
+                 max_stream_bytes: int = 64 * 1024 * 1024):
         self.credentials = credentials or ClientHeldCredentials()
         self.max_concurrent = max_concurrent
+        self.max_stream_bytes = max_stream_bytes
         self._inflight: dict[tuple[str, str], int] = {}
         self.http = http
         self.sessions = sessions
@@ -187,6 +190,11 @@ class Relay:
         return resp
 
     async def _handle(self, request: Request, principal: Principal, server: Any) -> Response:
+        # One value per protocol or credential header: a validator reading the
+        # first and a forwarder sending the last would disagree (review W6).
+        for name in _SINGLE_HEADERS:
+            if len(request.headers.getlist(name)) > 1:
+                return JSONResponse(P.error(None, P.HEADER_MISMATCH, f"duplicate {name} header"), status_code=400)
         cfg = parse_auth_config(server["auth_config"])
         header_name = upstream_header(cfg)
         try:
@@ -211,16 +219,14 @@ class Relay:
         if request.method == "GET":
             if upstream_sid is None:
                 return JSONResponse(P.error(None, -32600, "GET needs an Mcp-Session-Id"), status_code=400)
-            ctx = CallContext(principal, server, request.headers.get(P.H_VERSION), modern=False)
+            ctx = CallContext(principal, server, request.headers.get(P.H_VERSION), modern=False, methods=["GET"])
             return await self._forward(request, "GET", headers, None, ctx, cfg.method, header_name)
         if request.method == "DELETE":
             if upstream_sid is None:
                 return Response(status_code=400)
-            try:
-                r = await self.http.delete(server["url"], headers=headers)
-                return Response(status_code=r.status_code)
-            except httpx.HTTPError:
-                return Response(status_code=502)
+            # The same bounded, cancellable path as every other request (W5).
+            ctx = CallContext(principal, server, request.headers.get(P.H_VERSION), modern=False, methods=["DELETE"])
+            return await self._forward(request, "DELETE", headers, None, ctx, cfg.method, header_name)
         return Response(status_code=405, headers={"Allow": "GET, POST, DELETE"})
 
     # ------------------------------------------------------------------
@@ -310,6 +316,12 @@ class Relay:
             if "method" in m and P.bad_method(m["method"]):
                 return _jsonrpc_reply(P.error(m.get("id"), -32600, "Invalid Request: method names are case-sensitive"),
                                       modern=modern, status=400)
+            if m.get("method") == "tools/call" and "id" not in m:
+                # A call sent as a notification would skip the allow-list and
+                # the audit, which key on request ids (review W7).
+                return _jsonrpc_reply(P.error(None, -32600, "Invalid Request: tools/call must be a request with an id"),
+                                      modern=modern, status=400)
+        ctx.methods = [m["method"] for m in msgs if isinstance(m.get("method"), str)]
 
         allowed = set(server["allowed_tools"])
         refusals: list[dict] = []
@@ -404,7 +416,8 @@ class Relay:
 
         if "text/event-stream" in ctype and status == 200:
             # X-Accel-Buffering: reverse proxies must not buffer SSE (spec SHOULD).
-            return StreamingResponse(self._stream(resp, ctx), status_code=200,
+            return StreamingResponse(self._stream(resp, ctx, stream_cap(ctx.methods, self.max_stream_bytes)),
+                                     status_code=200,
                                      headers={**out_headers, "X-Accel-Buffering": "no"},
                                      media_type="text/event-stream")
 
@@ -450,9 +463,9 @@ class Relay:
             pass
         return _jsonrpc_reply(P.unsupported_version(rid, ctx.version, supported), modern=True)
 
-    async def _stream(self, resp: httpx.Response, ctx: CallContext) -> AsyncIterator[bytes]:
+    async def _stream(self, resp: httpx.Response, ctx: CallContext, total_cap: int | None) -> AsyncIterator[bytes]:
         try:
-            async for ev in P.parse_sse(iter_bounded(resp, None), max_event=MAX_EVENT_BYTES):
+            async for ev in P.parse_sse(iter_bounded(resp, total_cap), max_event=MAX_EVENT_BYTES):
                 msg = ev.json()
                 if msg is not None:
                     new = await self._transform_all(msg, ctx)
@@ -548,6 +561,19 @@ class Relay:
     async def _audit_remaining(self, ctx: CallContext, outcome: str, error: str | None = None) -> None:
         for rid in [k for k, p in ctx.pending.items() if p.method == "tools/call"]:
             await self._audit(ctx, rid, outcome, error)
+
+
+_SINGLE_HEADERS = ("mcp-name", "mcp-method", "mcp-protocol-version", "mcp-session-id", "last-event-id",
+                   "x-upstream-authorization", "x-upstream-credential-binding", "content-type")
+
+
+def stream_cap(methods: list[str], cap: int) -> int | None:
+    """Total-bytes cap for one relayed SSE response. Change-notification
+    streams (2026-07-28 subscriptions/listen, the 2025 GET stream) are long-lived
+    by design and are bounded per event only."""
+    if "subscriptions/listen" in methods or methods == ["GET"]:
+        return None
+    return cap
 
 
 class _ClientGone(Exception):

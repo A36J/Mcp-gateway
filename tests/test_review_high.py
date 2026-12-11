@@ -6,7 +6,6 @@ from __future__ import annotations
 import threading
 import time
 
-import anyio
 import httpx2 as httpx
 import pytest
 
