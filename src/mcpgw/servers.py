@@ -13,7 +13,7 @@ import ipaddress
 import json
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
@@ -212,6 +212,10 @@ class UpdateServer(BaseModel):
     title: str | None = None
     description: str | None = None
     auth: AuthChoice | None = None
+    # Only with a switch to an OAuth method: the sign-in host to pin, either
+    # given (from an earlier Detect) or found by running Detect now.
+    sign_in_host: str | None = None
+    detect: bool = False
     grants: list[str] | None = None
     allowed_tools: list[str] | None = None
 
@@ -353,6 +357,44 @@ def compare_pin(expected: str | None, seen: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+OAUTH_METHODS = frozenset({"oauth_cimd", "oauth_dcr", "oauth_org_app"})
+
+
+def etag_of(row: Any) -> str:
+    """Strong ETag of a server's configuration: its updated_at in microseconds.
+    Every admin write bumps updated_at; discovery and tool listing do not."""
+    return f'"{(row["updated_at"] - _EPOCH) // timedelta(microseconds=1)}"'
+
+
+def precondition(row: Any, if_match: str | None) -> datetime:
+    """RFC 9110 If-Match for admin edits (review C). Missing: 428, so a client
+    cannot skip the check by accident. No match: 412. Returns the updated_at the
+    write must still find, so the check and the write are one statement."""
+    if not if_match or not if_match.strip():
+        raise ServerError(428, "precondition_required",
+                          "send If-Match with the server's ETag (GET the server first)")
+    tags = [t.strip() for t in if_match.split(",")]
+    if "*" in tags or etag_of(row) in tags:
+        return row["updated_at"]
+    raise ServerError(412, "precondition_failed",
+                      "the server changed since you read it; reload and try again", etag=etag_of(row))
+
+
+def _stale() -> ServerError:
+    return ServerError(412, "precondition_failed", "the server changed since you read it; reload and try again")
+
+
+def _kept_secret(row: Any, prev: AuthConfig, cfg: AuthConfig) -> str | None:
+    """The stored client secret survives an edit only when it is still for the
+    same client: same method and same client_id (review C)."""
+    if prev.method != cfg.method:
+        return None
+    if getattr(prev, "client_id", None) != getattr(cfg, "client_id", None):
+        return None
+    return row["client_secret_enc"]
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -363,6 +405,7 @@ def public_view(row: asyncpg.Record | dict, entry_row: asyncpg.Record | None = N
     source = "manual" if r["catalog_entry_id"] is None else ("detached" if r["detached_at"] else "catalog")
     out = {
         "id": str(r["id"]),
+        "etag": etag_of(r),
         "slug": r["slug"],
         "title": r["title"],
         "description": r["description"],
@@ -535,7 +578,7 @@ class ServerService:
         if not _SLUG.match(slug):
             raise ServerError(422, "invalid_slug", "slug must match ^[a-z0-9][a-z0-9-]{0,62}$")
 
-    async def update(self, server_id: str, body: UpdateServer) -> dict[str, Any]:
+    async def update(self, server_id: str, body: UpdateServer, expected: datetime) -> dict[str, Any]:
         row = await self.get_row(server_id)
         sets: dict[str, Any] = {}
         if body.title is not None:
@@ -554,26 +597,49 @@ class ServerService:
                 entry = parse_entry(row["catalog_document"])  # the version this server is on
             prev = parse_auth_config(row["auth_config"])
             cfg = build_auth_config(body.auth, entry, prev)
-            existing = row["client_secret_enc"] if prev.method == cfg.method else None
-            sets["client_secret_enc"] = self._secret_for(cfg, body.auth, existing)
+            sets["client_secret_enc"] = self._secret_for(cfg, body.auth, _kept_secret(row, prev, cfg))
             sets["auth_method"] = cfg.method
             sets["auth_config"] = cfg.model_dump()
+            # Switching to OAuth: the sign-in host must be pinned in the same
+            # request, so there is never an OAuth server whose users are sent
+            # to a host nobody checked (review C, W2).
+            if cfg.method in OAUTH_METHODS and prev.method not in OAUTH_METHODS:
+                if body.sign_in_host:
+                    sets.update(sign_in_host=normalize_host(body.sign_in_host), sign_in_status="ok",
+                                sign_in_last_seen=normalize_host(body.sign_in_host), sign_in_token_hosts=[])
+                elif not (row["catalog_entry_id"] and row["sign_in_host"]):  # a catalog pin comes from the feed
+                    raise ServerError(422, "sign_in_host_required",
+                                      "switching to an OAuth method needs the sign-in host to pin: run Detect "
+                                      "(\"detect\": true) or give \"sign_in_host\"")
+        if body.sign_in_host and "sign_in_host" not in sets:
+            raise ServerError(422, "sign_in_host_not_allowed",
+                              "sign_in_host is only taken with a switch to an OAuth method; "
+                              "use POST /sign-in/confirm to change a pin")
         if sets:
             sets["updated_at"] = _now()
-            cols = ", ".join(f"{k}=${i + 2}" for i, k in enumerate(sets))
-            await self.pool.execute(f"UPDATE servers SET {cols} WHERE id=$1", row["id"], *sets.values())
+            cols = ", ".join(f"{k}=${i + 3}" for i, k in enumerate(sets))
+            done = await self.pool.execute(f"UPDATE servers SET {cols} WHERE id=$1 AND updated_at=$2",
+                                           row["id"], expected, *sets.values())
+            if done == "UPDATE 0":
+                raise _stale()
+        elif row["updated_at"] != expected:
+            raise _stale()
         return await self.get_view(server_id)
 
-    async def delete(self, server_id: str) -> None:
+    async def delete(self, server_id: str, expected: datetime) -> None:
         row = await self.get_row(server_id)
-        await self.pool.execute("DELETE FROM servers WHERE id=$1", row["id"])
+        if await self.pool.execute("DELETE FROM servers WHERE id=$1 AND updated_at=$2", row["id"], expected) == "DELETE 0":
+            raise _stale()
 
-    async def confirm_pin(self, server_id: str, host: str, token_hosts: list[str] | None = None) -> dict[str, Any]:
+    async def confirm_pin(self, server_id: str, host: str, token_hosts: list[str] | None,
+                          expected: datetime) -> dict[str, Any]:
         row = await self.get_row(server_id)
-        await self.pool.execute(
+        done = await self.pool.execute(
             "UPDATE servers SET sign_in_host=$2, sign_in_status='ok', sign_in_last_seen=$2,"
-            " sign_in_token_hosts=$4, sign_in_checked_at=$3, updated_at=$3 WHERE id=$1",
-            row["id"], normalize_host(host), _now(), sorted({normalize_host(h) for h in token_hosts or []}))
+            " sign_in_token_hosts=$4, sign_in_checked_at=$3, updated_at=$3 WHERE id=$1 AND updated_at=$5",
+            row["id"], normalize_host(host), _now(), sorted({normalize_host(h) for h in token_hosts or []}), expected)
+        if done == "UPDATE 0":
+            raise _stale()
         return await self.get_view(server_id)
 
     async def record_tools(self, server_id: uuid.UUID, tools: list[dict[str, Any]], known: list[dict]) -> None:
@@ -635,7 +701,7 @@ class ServerService:
         old = parse_entry(row["catalog_document"])
         return compute_diff(dict(row), old, new, erow)
 
-    async def apply_update(self, server_id: str, body: ApplyUpdate, policy) -> dict[str, Any]:
+    async def apply_update(self, server_id: str, body: ApplyUpdate, policy, expected: datetime) -> dict[str, Any]:
         row = await self.get_row(server_id)
         d = await self.diff(server_id)
         if d["removed"]:
@@ -669,21 +735,22 @@ class ServerService:
                               f"the new version no longer offers {prev.method!r}; choose one of "
                               f"{[a.method for a in new.recipe.auth]}")
         cfg = build_auth_config(choice, new, prev)  # keeps client_id, redirect_uri, overridden scopes
-        existing = row["client_secret_enc"] if prev.method == cfg.method else None
-        secret = self._secret_for(cfg, choice, existing)
+        secret = self._secret_for(cfg, choice, _kept_secret(row, prev, cfg))
         host_changed = (sign_in_host or None) != (row["sign_in_host"] or None)
         old_entry = parse_entry(row["catalog_document"])
         # Keep a title the admin chose; follow the entry's otherwise.
         renamed = row["title"] != (old_entry.title or old_entry.name)
         title = row["title"] if renamed else (new.title or new.name)
-        await self.pool.execute(
+        done = await self.pool.execute(
             """UPDATE servers SET catalog_version=$2, catalog_sha256=$3, catalog_document=$4, url=$5, inputs=$6,
                  auth_method=$7, auth_config=$8, client_secret_enc=$9, oauth_endpoints=$10, sign_in_host=$11,
                  sign_in_status = CASE WHEN $12 THEN 'pending' ELSE sign_in_status END,
-                 title=$13, description=$14, updated_at=$15 WHERE id=$1""",
+                 title=$13, description=$14, updated_at=$15 WHERE id=$1 AND updated_at=$16""",
             row["id"], new.version, erow["sha256"], erow["document"], url, inputs, cfg.method, cfg.model_dump(), secret,
             new.recipe.oauth.model_dump() if new.recipe.oauth else None, sign_in_host, host_changed,
-            title, new.description, _now())
+            title, new.description, _now(), expected)
+        if done == "UPDATE 0":
+            raise _stale()
         return await self.get_view(server_id)
 
 

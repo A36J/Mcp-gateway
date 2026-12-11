@@ -246,6 +246,13 @@ class GW:
     def admin(self, method: str, path: str, **kw) -> httpx.Response:
         return self.http.request(method, path, headers={**self.admin_headers(), **kw.pop("headers", {})}, **kw)
 
+    def edit(self, method: str, path: str, **kw) -> httpx.Response:
+        """An admin edit of /api/admin/servers/<id>/...: reads the ETag first and
+        sends it as If-Match, as the console does."""
+        sid = path.split("/")[4]
+        etag = self.admin("GET", f"/api/admin/servers/{sid}").headers.get("etag", "*")
+        return self.admin(method, path, headers={"If-Match": etag, **kw.pop("headers", {})}, **kw)
+
     def refresh(self) -> dict[str, Any]:
         r = self.admin("POST", "/api/admin/catalog/refresh")
         assert r.status_code == 200, r.text

@@ -206,7 +206,7 @@ def test_token_relay_checks(gw):
     # No confirmed sign-in host yet: the org secret is not sent anywhere.
     r = gw.http.post(url, json={"code": "x", "code_verifier": "v" * 50}, headers=gw.user_headers())
     assert r.status_code == 403 and r.json()["error"]["code"] == "sign_in_host_unpinned"
-    gw.admin("POST", f"/api/admin/servers/{s['id']}/sign-in/confirm", json={"host": "127.0.0.1"})  # admin pins
+    gw.edit("POST", f"/api/admin/servers/{s['id']}/sign-in/confirm", json={"host": "127.0.0.1"})  # admin pins
     r = gw.http.post(url, json={"code": "x", "code_verifier": "short"}, headers=gw.user_headers())
     assert r.status_code == 400 and "code_verifier" in r.json()["error"]["message"]
     r = gw.http.post(url, json={"code": "x", "code_verifier": "v" * 50, "redirect_uri": "https://evil.example/cb"},
@@ -326,7 +326,7 @@ def test_pin_mismatch_refuses_until_confirmed(gw):
     view = gw.admin("GET", f"/api/admin/servers/{s['id']}").json()
     assert view["sign_in"]["status"] == "mismatch" and view["sign_in"]["last_seen_host"] == "127.0.0.1"
     # The token relay is refused too.
-    r = gw.admin("POST", f"/api/admin/servers/{s['id']}/sign-in/confirm", json={"host": "127.0.0.1"})
+    r = gw.edit("POST", f"/api/admin/servers/{s['id']}/sign-in/confirm", json={"host": "127.0.0.1"})
     assert r.json()["sign_in"]["status"] == "ok"
     r = gw.http.get(url, headers=gw.user_headers())
     assert r.status_code == 200 and r.json()["auth"]["sign_in"]["status"] == "ok"
@@ -546,7 +546,7 @@ def test_stale_credential_is_not_forwarded(gw, upstream_log):
     c = RawClient(gw.http, f"/mcp/{s['id']}", {**gw.user_headers(), **old})
     c.initialize()
     # The admin changes how the credential is sent (the same applies to URL, scopes or sign-in host).
-    r = gw.admin("PATCH", f"/api/admin/servers/{s['id']}",
+    r = gw.edit("PATCH", f"/api/admin/servers/{s['id']}",
                  json={"auth": {"method": "api_key", "header": "X-Other-Key", "scheme": "Key"}})
     assert r.status_code == 200
     httpx.post(gw.upstreams + "/_inspect/clear")

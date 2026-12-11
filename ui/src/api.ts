@@ -30,6 +30,11 @@ async function call<T>(method: string, path: string, body?: unknown, extraHeader
   return data as T;
 }
 
+// Admin edits send the ETag of the server they were made against; the gateway
+// answers 412 if someone changed the server since (and 428 without If-Match).
+type Ref = Pick<Server, "id" | "etag">;
+const ifMatch = (s: Ref) => ({ "If-Match": s.etag });
+
 export const api = {
   me: () => call<{ user_id: string; groups: string[]; is_admin: boolean }>("GET", "/api/me"),
   devLogin: async (sub: string, groups: string) => {
@@ -50,20 +55,23 @@ export const api = {
     sign_in_host: string | null; grants: string[]; allowed_tools: string[] }) =>
     call<Server>("POST", "/api/admin/servers/manual", body),
   detect: (url: string) => call<DetectResult>("POST", "/api/admin/servers/detect", { url }),
-  updateServer: (id: string, body: Partial<{ title: string; description: string; auth: AuthChoice }>) =>
-    call<Server>("PATCH", `/api/admin/servers/${id}`, body),
-  deleteServer: (id: string) => call<void>("DELETE", `/api/admin/servers/${id}`),
-  setGrants: (id: string, grants: string[]) => call<Server>("PUT", `/api/admin/servers/${id}/grants`, { grants }),
+  updateServer: (s: Ref, body: Partial<{ title: string; description: string; auth: AuthChoice;
+    sign_in_host: string; detect: boolean }>) =>
+    call<Server>("PATCH", `/api/admin/servers/${s.id}`, body, ifMatch(s)),
+  deleteServer: (s: Ref) => call<void>("DELETE", `/api/admin/servers/${s.id}`, undefined, ifMatch(s)),
+  setGrants: (s: Ref, grants: string[]) => call<Server>("PUT", `/api/admin/servers/${s.id}/grants`, { grants }, ifMatch(s)),
   tools: (id: string, live: boolean, credential?: string) =>
     call<{ allowed_tools: string[]; known_tools: Server["known_tools"]; live: { name: string; description?: string }[] | null;
            live_error: { code: string; message: string } | null }>(
       "GET", `/api/admin/servers/${id}/tools?live=${live}`, undefined,
       credential ? { "X-Upstream-Authorization": credential } : undefined),
-  setTools: (id: string, allowed_tools: string[]) => call<Server>("PUT", `/api/admin/servers/${id}/tools`, { allowed_tools }),
+  setTools: (s: Ref, allowed_tools: string[]) =>
+    call<Server>("PUT", `/api/admin/servers/${s.id}/tools`, { allowed_tools }, ifMatch(s)),
   diff: (id: string) => call<UpdateDiff>("GET", `/api/admin/servers/${id}/update`),
-  apply: (id: string, body: { inputs?: Record<string, string>; auth?: AuthChoice }) =>
-    call<Server>("POST", `/api/admin/servers/${id}/update/apply`, body),
-  confirmPin: (id: string, host: string) => call<Server>("POST", `/api/admin/servers/${id}/sign-in/confirm`, { host }),
+  apply: (s: Ref, body: { inputs?: Record<string, string>; auth?: AuthChoice }) =>
+    call<Server>("POST", `/api/admin/servers/${s.id}/update/apply`, body, ifMatch(s)),
+  confirmPin: (s: Ref, host: string) =>
+    call<Server>("POST", `/api/admin/servers/${s.id}/sign-in/confirm`, { host }, ifMatch(s)),
   audit: (params: Record<string, string>) =>
     call<{ items: AuditItem[] }>("GET", `/api/admin/audit?${new URLSearchParams(params)}`),
 };

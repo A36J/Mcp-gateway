@@ -35,7 +35,7 @@ export function ServerDetail({ id, onDeleted }: { id: string; onDeleted: () => v
   const qc = useQueryClient();
   const server = useQuery({ queryKey: ["server", id], queryFn: () => api.server(id) });
   const done = (s: Server) => { qc.setQueryData(["server", id], s); qc.invalidateQueries({ queryKey: ["servers"] }); };
-  const del = useMutation({ mutationFn: () => api.deleteServer(id), onSuccess: () => { qc.invalidateQueries({ queryKey: ["servers"] }); onDeleted(); } });
+  const del = useMutation({ mutationFn: () => api.deleteServer(server.data!), onSuccess: () => { qc.invalidateQueries({ queryKey: ["servers"] }); onDeleted(); } });
   if (server.error) return <ErrorBox error={server.error} />;
   const s = server.data;
   if (!s) return null;
@@ -84,7 +84,7 @@ export function ServerDetail({ id, onDeleted }: { id: string; onDeleted: () => v
 }
 
 function PinConfirm({ server, onDone, pending }: { server: Server; onDone: (s: Server) => void; pending?: boolean }) {
-  const m = useMutation({ mutationFn: () => api.confirmPin(server.id, server.sign_in.last_seen_host!), onSuccess: onDone });
+  const m = useMutation({ mutationFn: () => api.confirmPin(server, server.sign_in.last_seen_host!), onSuccess: onDone });
   return (
     <div className="rounded border border-red-200 bg-red-50 p-3 text-sm text-red-800">
       {pending
@@ -103,7 +103,7 @@ function UpdatePanel({ server, onDone }: { server: Server; onDone: (s: Server) =
   const [inputs, setInputs] = useState<Record<string, string>>({});
   const [method, setMethod] = useState<AuthMethod | "">("");
   const apply = useMutation({
-    mutationFn: () => api.apply(server.id, {
+    mutationFn: () => api.apply(server, {
       ...(Object.keys(inputs).length ? { inputs } : {}),
       ...(method ? { auth: { method } } : {}),
     }),
@@ -154,7 +154,7 @@ function UpdatePanel({ server, onDone }: { server: Server; onDone: (s: Server) =
 function GrantsPanel({ server, onDone }: { server: Server; onDone: (s: Server) => void }) {
   const [text, setText] = useState(server.grants.join(", "));
   useEffect(() => setText(server.grants.join(", ")), [server.grants]);
-  const m = useMutation({ mutationFn: () => api.setGrants(server.id, text.split(/[\s,]+/).filter(Boolean)), onSuccess: onDone });
+  const m = useMutation({ mutationFn: () => api.setGrants(server, text.split(/[\s,]+/).filter(Boolean)), onSuccess: onDone });
   return (
     <div className="card space-y-2">
       <h3 className="font-semibold">Grants</h3>
@@ -172,7 +172,7 @@ function ToolsPanel({ server, onDone }: { server: Server; onDone: (s: Server) =>
   const [allowed, setAllowed] = useState<string[]>(server.allowed_tools);
   useEffect(() => setAllowed(server.allowed_tools), [server.allowed_tools]);
   const live = useMutation({ mutationFn: () => api.tools(server.id, true, credential || undefined) });
-  const save = useMutation({ mutationFn: () => api.setTools(server.id, allowed), onSuccess: onDone });
+  const save = useMutation({ mutationFn: () => api.setTools(server, allowed), onSuccess: onDone });
   const names = new Map<string, string>();
   for (const t of server.known_tools) names.set(t.name, t.description);
   for (const t of live.data?.live ?? []) names.set(t.name, t.description ?? "");

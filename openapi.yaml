@@ -126,33 +126,46 @@ paths:
       tags: [admin-servers]
       summary: Read a server
       responses:
-        "200": { description: Server, content: { application/json: { schema: { $ref: "#/components/schemas/Server" } } } }
+        "200": { $ref: "#/components/responses/ServerWithEtag" }
         "404": { $ref: "#/components/responses/NotFound" }
     patch:
       tags: [admin-servers]
       summary: Update title, description, auth, grants or allow-list
+      description: |
+        Needs `If-Match` with the server's ETag (from GET). A switch to an OAuth method needs the sign-in host
+        to pin in the same request: `sign_in_host` (from an earlier Detect) or `"detect": true`. A new
+        `client_id` needs a new `client_secret`. A catalog server's URL and inputs cannot change here.
+      parameters: [{ $ref: "#/components/parameters/IfMatch" }]
       requestBody:
         required: true
         content: { application/json: { schema: { $ref: "#/components/schemas/UpdateServer" } } }
       responses:
-        "200": { description: Server, content: { application/json: { schema: { $ref: "#/components/schemas/Server" } } } }
-        "422": { description: Validation error, content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "200": { $ref: "#/components/responses/ServerWithEtag" }
+        "412": { $ref: "#/components/responses/PreconditionFailed" }
+        "428": { $ref: "#/components/responses/PreconditionRequired" }
+        "422": { description: "Validation error; `sign_in_host_required`, `sign_in_host_not_allowed`, `client_secret_required`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
     delete:
       tags: [admin-servers]
       summary: Delete a server
+      parameters: [{ $ref: "#/components/parameters/IfMatch" }]
       responses:
         "204": { description: Deleted }
         "404": { $ref: "#/components/responses/NotFound" }
+        "412": { $ref: "#/components/responses/PreconditionFailed" }
+        "428": { $ref: "#/components/responses/PreconditionRequired" }
   /api/admin/servers/{serverId}/grants:
     parameters: [{ $ref: "#/components/parameters/ServerId" }]
     put:
       tags: [admin-servers]
       summary: Replace the group grants
+      parameters: [{ $ref: "#/components/parameters/IfMatch" }]
       requestBody:
         required: true
         content: { application/json: { schema: { type: object, required: [grants], properties: { grants: { type: array, items: { type: string } } } } } }
       responses:
-        "200": { description: Server, content: { application/json: { schema: { $ref: "#/components/schemas/Server" } } } }
+        "200": { $ref: "#/components/responses/ServerWithEtag" }
+        "412": { $ref: "#/components/responses/PreconditionFailed" }
+        "428": { $ref: "#/components/responses/PreconditionRequired" }
   /api/admin/servers/{serverId}/tools:
     parameters: [{ $ref: "#/components/parameters/ServerId" }]
     get:
@@ -181,11 +194,14 @@ paths:
     put:
       tags: [admin-servers]
       summary: Replace the tool allow-list
+      parameters: [{ $ref: "#/components/parameters/IfMatch" }]
       requestBody:
         required: true
         content: { application/json: { schema: { type: object, required: [allowed_tools], properties: { allowed_tools: { type: array, items: { type: string } } } } } }
       responses:
-        "200": { description: Server, content: { application/json: { schema: { $ref: "#/components/schemas/Server" } } } }
+        "200": { $ref: "#/components/responses/ServerWithEtag" }
+        "412": { $ref: "#/components/responses/PreconditionFailed" }
+        "428": { $ref: "#/components/responses/PreconditionRequired" }
   /api/admin/servers/{serverId}/update:
     parameters: [{ $ref: "#/components/parameters/ServerId" }]
     get:
@@ -200,22 +216,28 @@ paths:
       tags: [admin-servers]
       summary: Apply the available update
       description: Keeps grants, the allow-list, org-app credentials and admin-overridden scopes. Resets the pin status to `pending` when the sign-in host changes.
+      parameters: [{ $ref: "#/components/parameters/IfMatch" }]
       requestBody:
         content: { application/json: { schema: { $ref: "#/components/schemas/ApplyUpdate" } } }
       responses:
-        "200": { description: Server, content: { application/json: { schema: { $ref: "#/components/schemas/Server" } } } }
+        "200": { $ref: "#/components/responses/ServerWithEtag" }
+        "412": { $ref: "#/components/responses/PreconditionFailed" }
+        "428": { $ref: "#/components/responses/PreconditionRequired" }
         "409": { description: "`no_update`, `entry_removed`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
         "422": { description: "`auth_method_removed` (send `auth`), `invalid_inputs` (send `inputs`), `input_locked` (an input that is not new)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/admin/servers/{serverId}/sign-in/confirm:
     parameters: [{ $ref: "#/components/parameters/ServerId" }]
     post:
       tags: [admin-servers]
-      summary: Re-confirm the sign-in host after a mismatch
+      summary: Set or re-confirm the sign-in host
+      parameters: [{ $ref: "#/components/parameters/IfMatch" }]
       requestBody:
         required: true
         content: { application/json: { schema: { type: object, required: [host], properties: { host: { type: string }, token_hosts: { type: array, items: { type: string }, description: "Hosts the token endpoint and issuer may be on besides the sign-in host. The token relay requires an exact match." } } } } }
       responses:
-        "200": { description: Server, content: { application/json: { schema: { $ref: "#/components/schemas/Server" } } } }
+        "200": { $ref: "#/components/responses/ServerWithEtag" }
+        "412": { $ref: "#/components/responses/PreconditionFailed" }
+        "428": { $ref: "#/components/responses/PreconditionRequired" }
 
   # ------------------------------------------------------------------ admin: audit
   /api/admin/audit:
@@ -241,6 +263,37 @@ paths:
                 properties:
                   items: { type: array, items: { $ref: "#/components/schemas/AuditRecord" } }
                   next_before_id: { type: [integer, "null"] }
+
+  /api/admin/admin-actions:
+    get:
+      tags: [admin-audit]
+      summary: Admin changes to servers (newest first)
+      description: |
+        Who changed what, kept in Postgres next to the audit log and not pruned. Non-secret fields appear as
+        `{before, after}`; the client secret and the OAuth endpoints only as `"set"`, `"changed"` or `"removed"`.
+      parameters:
+        - { name: server_id, in: query, schema: { type: string, format: uuid } }
+        - { name: actor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 1000, default: 100 } }
+      responses:
+        "200":
+          description: Admin actions
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  actions:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: integer }
+                        at: { type: string, format: date-time }
+                        actor: { type: string }
+                        action: { type: string, examples: [server.update, server.grants, server.delete] }
+                        server_id: { type: [string, "null"], format: uuid }
+                        changes: { type: object }
 
   # ------------------------------------------------------------------ client
   /api/me:
@@ -435,6 +488,12 @@ components:
     gatewayJwt: { type: http, scheme: bearer, bearerFormat: JWT }
   parameters:
     ServerId: { name: serverId, in: path, required: true, schema: { type: string, format: uuid } }
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      schema: { type: string }
+      description: The server's ETag from GET (or `*`). Missing is 428; a server changed since is 412.
     UpstreamCredential:
       name: X-Upstream-Authorization
       in: header
@@ -452,6 +511,12 @@ components:
       content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
     Forbidden: { description: "`admin_required`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
     NotFound: { description: Not found (or not granted), content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+    ServerWithEtag:
+      description: Server
+      headers: { ETag: { schema: { type: string }, description: Send as If-Match on the next edit. } }
+      content: { application/json: { schema: { $ref: "#/components/schemas/Server" } } }
+    PreconditionFailed: { description: "`precondition_failed`: the server changed since the ETag was read", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+    PreconditionRequired: { description: "`precondition_required`: If-Match is missing", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
 
   schemas:
     Error:
@@ -565,6 +630,8 @@ components:
         auth: { $ref: "#/components/schemas/AuthChoice" }
         grants: { type: array, items: { type: string } }
         allowed_tools: { type: array, items: { type: string } }
+        sign_in_host: { type: string, description: "Only with a switch to an OAuth method: the sign-in host to pin (from Detect)." }
+        detect: { type: boolean, default: false, description: "Only with a switch to an OAuth method: run Detect now and pin the sign-in host it finds." }
     ApplyUpdate:
       type: object
       properties:
@@ -577,6 +644,7 @@ components:
       type: object
       properties:
         id: { type: string, format: uuid }
+        etag: { type: string, description: Same as the ETag header. }
         slug: { type: string }
         title: { type: string }
         description: { type: string }

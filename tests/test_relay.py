@@ -177,7 +177,7 @@ def test_list_changed_new_tool_hidden_until_allowed(gw):
     # The gateway noticed the new tool, so the admin can see and allow it.
     known = gw.admin("GET", f"/api/admin/servers/{s['id']}/tools", params={"live": "false"}).json()["known_tools"]
     assert "bonus" in {t["name"] for t in known}
-    r = gw.admin("PUT", f"/api/admin/servers/{s['id']}/tools", json={"allowed_tools": ["echo", "add_tool", "bonus"]})
+    r = gw.edit("PUT", f"/api/admin/servers/{s['id']}/tools", json={"allowed_tools": ["echo", "add_tool", "bonus"]})
     assert r.status_code == 200
     assert "bonus" in c.tool_names()
     _, msg, _ = c.call("bonus")

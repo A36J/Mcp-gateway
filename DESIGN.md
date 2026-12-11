@@ -135,7 +135,7 @@ Redis is not added.
 
 ## 3. Data model
 
-Four tables (`src/mcpgw/migrations/001_init.sql`). There are no user or team
+Five tables (`src/mcpgw/migrations/`: `001_init.sql` plus later additions). There are no user or team
 tables: identity and groups come from the JWT.
 
 **`catalog_state`** (one row): the loaded catalog `version`, index `sequence`
@@ -168,6 +168,17 @@ version it was seen in), `document` (the `server.json` as published), and
 **`audit_log`**: `at`, `user_id`, `server_id`, `server_slug`, `tool`,
 `outcome`, `latency_ms`, `protocol_version`, `error`, and `arguments` (null
 unless `MCPGW_AUDIT_LOG_ARGUMENTS=true`). Results are never stored.
+
+**`admin_actions`** (migration 004): `at`, `actor`, `action`
+(`server.create_manual`, `server.update`, `server.grants`, `server.delete`, …),
+`server_id` (no foreign key, so a deletion's record outlives the server) and
+`changes`: non-secret fields as `{before, after}`; the client secret and the
+OAuth endpoints only as `"set"`, `"changed"` or `"removed"`. Read through
+`GET /api/admin/admin-actions`. Not pruned by the audit retention job. The
+shape is a subset of ContextForge's `audit_trails` (§1b). The row is written
+right after the change, not in the same transaction: if Postgres fails in
+between, the change stands and the request returns 500 (the stdout log line is
+not written either), which an operator sees.
 
 ## 4. Flows
 
@@ -359,6 +370,31 @@ inputs the new version *adds* (`new_inputs`). Any other key is refused with
 422 `input_locked`. A wrong input value means deleting the server and
 creating it again.
 
+### 4.8 Editing a server (review 2026-12-11, C)
+
+- **Concurrent edits.** Every server view carries an `etag` (also the `ETag`
+  header): its `updated_at` in microseconds. All edits (PATCH, PUT grants and
+  tools, apply, sign-in confirm, DELETE) need `If-Match`. Without it: **428**
+  `precondition_required`. With an ETag that no longer matches: **412**
+  `precondition_failed`, and nothing is written; the write itself re-checks
+  `updated_at` in its `WHERE`, so two admins racing cannot both win. The
+  review suggested 409; 412 is what RFC 9110 §13.1.1 requires for a failed
+  If-Match, and 428 (RFC 6585) for a missing one, so clients and proxies
+  handle them as preconditions. The console sends the ETag of the server it
+  showed.
+- **A switch to OAuth pins the sign-in host in the same request.** PATCH from a
+  non-OAuth method to an OAuth one needs `sign_in_host` (from Detect) or
+  `"detect": true`, which runs Detect on the server's URL now. Otherwise 422
+  `sign_in_host_required`. A catalog server keeps the pin the feed gave it.
+  `sign_in_host` is refused in any other PATCH; a pin changes through
+  `/sign-in/confirm`.
+- **A new client_id needs a new secret.** The stored secret is kept only when
+  the method and `client_id` stay the same (PATCH and apply).
+- **Sessions follow the configuration.** The sealed session id (§5) includes
+  the server's credential binding, so after a change of URL, auth, scopes,
+  OAuth endpoints or pin, an old session is unknown (404) and the client
+  starts a new one, as with a stale credential.
+
 "Update available" means the entry's semver is newer than the server's
 `catalog_version`, **or** the versions are equal and the content hash differs
 (a curator forgot to bump). Nothing changes until apply.
@@ -370,11 +406,12 @@ and every later request must carry its id. The gateway is a pass-through for
 that state, so the state can live in the id itself:
 
 - When an upstream answers with `Mcp-Session-Id: U`, the gateway returns
-  `Mcp-Session-Id: seal({srv: server_id, usr: user_id, sid: U})`. The seal is
+  `Mcp-Session-Id: seal({srv: server_id, usr: user_id, bnd: credential_binding, sid: U})`. The seal is
   Fernet (AES-128-CBC + HMAC-SHA256) under `MCPGW_SESSION_KEY`, shared by all
   replicas (several keys are allowed, for rotation).
 - On each request, any replica opens the seal, checks that the server and the
-  user match the request (else 404, so the client re-initializes), and
+  user match the request and that the server's configuration has not changed
+  since (`bnd`; else 404, so the client re-initializes), and
   forwards `U` upstream.
 - The client's answers to server-to-client requests (elicitation, sampling,
   roots) are ordinary POSTs with the same session id. Any replica forwards
@@ -707,7 +744,7 @@ gateway.
 | M9 no egress backstop | no NetworkPolicy shipped | `deploy/k8s/networkpolicy.yaml`; the ConfigMap's `MCPGW_OWN_HOSTS` carries the cluster CIDRs |
 | M18 credentials not per person | the CLI store was keyed by server only | keyed by gateway user, gateway URL and server |
 | R3-C7 upstream text relayed | the challenge's `scope` and `error` were echoed as is | well-formed tokens only, at most 512 characters |
-| audit gaps | admin changes were not logged | structured `admin_action` log with actor, action and before/after of non-secret fields |
+| audit gaps | admin changes were not logged | `admin_actions` table in Postgres (and a log line): actor, action, before/after of non-secret fields, secrets only as "set/changed" (§3, §4.8) |
 | `X-Forwarded-*` | uvicorn trusted them from anyone | only from `FORWARDED_ALLOW_IPS` (default loopback) |
 
 **Already handled by this design:**

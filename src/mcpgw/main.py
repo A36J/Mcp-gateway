@@ -13,6 +13,7 @@ from typing import Any
 import anyio
 import httpx2 as httpx
 from fastapi import Body, Depends, FastAPI, Query, Request
+from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 
@@ -34,6 +35,7 @@ from .servers import (
     ServerService,
     UpdateServer,
     parse_auth_config,
+    precondition,
     upstream_header,
 )
 from .upstream.discovery import DiscoveryError, detect, list_tools
@@ -194,20 +196,48 @@ async def admin(request: Request) -> Principal:
 
 
 _audit_log = logging.getLogger("mcpgw.admin")
-_LOGGED_FIELDS = ("slug", "title", "url", "auth_method", "auth_config", "grants", "allowed_tools", "catalog_version",
-                  "sign_in")
+_LOGGED_FIELDS = ("slug", "title", "description", "url", "inputs", "auth_method", "auth_config", "grants",
+                  "allowed_tools", "catalog_version", "sign_in")
 
 
-def _admin_log(p: Principal, action: str, before: dict | None, after: dict | None) -> None:
-    """Structured log of an admin change: who, what, and the before/after of
-    non-secret fields (the client secret is never in a server view)."""
-    changes = {}
+def _presence(before: Any, after: Any) -> str | None:
+    if before == after:
+        return None
+    return "set" if before is None else ("removed" if after is None else "changed")
+
+
+def _changes(before: dict | None, after: dict | None, before_row: Any, after_row: Any) -> dict[str, Any]:
+    """What an admin action changed. Non-secret fields as before/after; the
+    client secret and the OAuth endpoints only as "set"/"changed"/"removed"
+    (review C), so the log never holds a secret and stays small."""
+    b, a = before or {}, after or {}
+    out: dict[str, Any] = {}
     for f in _LOGGED_FIELDS:
-        b, a = (before or {}).get(f), (after or {}).get(f)
-        if b != a:
-            changes[f] = {"before": b, "after": a}
+        if b.get(f) != a.get(f):
+            out[f] = {"before": b.get(f), "after": a.get(f)}
+    if (mark := _presence(b.get("oauth_endpoints"), a.get("oauth_endpoints"))) is not None:
+        out["oauth_endpoints"] = mark
+    secret_b = before_row["client_secret_enc"] if before_row is not None else None
+    secret_a = after_row["client_secret_enc"] if after_row is not None else None
+    if (mark := _presence(secret_b, secret_a)) is not None:
+        out["client_secret"] = mark
+    return out
+
+
+async def _record(request: Request, p: Principal, action: str, before: dict | None, after: dict | None,
+                  before_row: Any = None, after_row: Any = None) -> None:
+    """Store an admin action in Postgres (admin_actions) and log it."""
+    changes = jsonable_encoder(_changes(before, after, before_row, after_row))
+    server_id = (after or before or {}).get("id")
+    await gw_of(request).pool.execute(
+        "INSERT INTO admin_actions (actor, action, server_id, changes) VALUES ($1, $2, $3, $4)",
+        p.user_id, action, uuid.UUID(server_id) if server_id else None, changes)
     _audit_log.info("admin_action", extra={"admin": {
-        "actor": p.user_id, "action": action, "server_id": (after or before or {}).get("id"), "changes": changes}})
+        "actor": p.user_id, "action": action, "server_id": server_id, "changes": changes}})
+
+
+def _with_etag(view: dict[str, Any], status: int = 200) -> JSONResponse:
+    return JSONResponse(jsonable_encoder(view), status_code=status, headers={"ETag": view["etag"]})
 
 
 def _granted(p: Principal, row) -> bool:
@@ -315,15 +345,15 @@ def _routes(app: FastAPI, settings: Settings) -> None:
     async def servers_create(request: Request, body: CreateFromCatalog, p: Principal = Depends(admin)):
         gw = gw_of(request)
         out = await gw.servers.create_from_catalog(body, p.user_id, gw.policy)
-        _admin_log(p, "server.create_from_catalog", None, out)
-        return out
+        await _record(request, p, "server.create_from_catalog", None, out, None, await gw.servers.get_row(out["id"]))
+        return _with_etag(out, 201)
 
     @app.post("/api/admin/servers/manual", status_code=201, tags=["admin-servers"])
     async def servers_create_manual(request: Request, body: CreateManual, p: Principal = Depends(admin)):
         gw = gw_of(request)
         out = await gw.servers.create_manual(body, p.user_id, gw.policy)
-        _admin_log(p, "server.create_manual", None, out)
-        return out
+        await _record(request, p, "server.create_manual", None, out, None, await gw.servers.get_row(out["id"]))
+        return _with_etag(out, 201)
 
     @app.post("/api/admin/servers/detect", tags=["admin-servers"])
     async def servers_detect(request: Request, body: dict = Body(..., examples=[{"url": "https://mcp.example.com/mcp"}]),
@@ -336,22 +366,35 @@ def _routes(app: FastAPI, settings: Settings) -> None:
 
     @app.get("/api/admin/servers/{server_id}", tags=["admin-servers"])
     async def servers_get(request: Request, server_id: str, _: Principal = Depends(admin)):
-        return await gw_of(request).servers.get_view(server_id)
+        return _with_etag(await gw_of(request).servers.get_view(server_id))
+
+    async def _edit(request: Request, p: Principal, server_id: str, action: str, change) -> JSONResponse | None:
+        """Run an admin edit under If-Match (428 without it, 412 on a stale ETag;
+        the service re-checks updated_at in the same statement) and record it."""
+        svc = gw_of(request).servers
+        row = await svc.get_row(server_id)
+        expected = precondition(row, request.headers.get("if-match"))
+        before = await svc.get_view(server_id)
+        out = await change(svc, expected)
+        after_row = await svc.get_row(server_id) if out is not None else None
+        await _record(request, p, action, before, out, row, after_row)
+        return _with_etag(out) if out is not None else None
 
     @app.patch("/api/admin/servers/{server_id}", tags=["admin-servers"])
     async def servers_update(request: Request, server_id: str, body: UpdateServer, p: Principal = Depends(admin)):
-        svc = gw_of(request).servers
-        before = await svc.get_view(server_id)
-        out = await svc.update(server_id, body)
-        _admin_log(p, "server.update", before, out)
-        return out
+        gw = gw_of(request)
+        if body.detect and not body.sign_in_host and body.auth is not None:
+            row = await gw.servers.get_row(server_id)
+            found = (await detect(gw.probe_http, row["url"], gw.policy)).get("sign_in_host")
+            body = body.model_copy(update={"sign_in_host": found})
+        return await _edit(request, p, server_id, "server.update", lambda svc, exp: svc.update(server_id, body, exp))
 
     @app.delete("/api/admin/servers/{server_id}", status_code=204, tags=["admin-servers"])
     async def servers_delete(request: Request, server_id: str, p: Principal = Depends(admin)):
-        svc = gw_of(request).servers
-        before = await svc.get_view(server_id)
-        await svc.delete(server_id)
-        _admin_log(p, "server.delete", before, None)
+        async def change(svc, exp):
+            await svc.delete(server_id, exp)
+
+        await _edit(request, p, server_id, "server.delete", change)
         return Response(status_code=204)
 
     @app.put("/api/admin/servers/{server_id}/grants", tags=["admin-servers"])
@@ -360,11 +403,8 @@ def _routes(app: FastAPI, settings: Settings) -> None:
         grants = body.get("grants")
         if not isinstance(grants, list) or not all(isinstance(g, str) for g in grants):
             raise ServerError(422, "invalid_request", "grants must be a list of group names")
-        svc = gw_of(request).servers
-        before = await svc.get_view(server_id)
-        out = await svc.update(server_id, UpdateServer(grants=grants))
-        _admin_log(p, "server.grants", before, out)
-        return out
+        return await _edit(request, p, server_id, "server.grants",
+                           lambda svc, exp: svc.update(server_id, UpdateServer(grants=grants), exp))
 
     @app.get("/api/admin/servers/{server_id}/tools", tags=["admin-servers"])
     async def servers_tools(request: Request, server_id: str, live: bool = True, _: Principal = Depends(admin)):
@@ -397,11 +437,8 @@ def _routes(app: FastAPI, settings: Settings) -> None:
         tools = body.get("allowed_tools")
         if not isinstance(tools, list) or not all(isinstance(t, str) for t in tools):
             raise ServerError(422, "invalid_request", "allowed_tools must be a list of tool names")
-        svc = gw_of(request).servers
-        before = await svc.get_view(server_id)
-        out = await svc.update(server_id, UpdateServer(allowed_tools=tools))
-        _admin_log(p, "server.allowed_tools", before, out)
-        return out
+        return await _edit(request, p, server_id, "server.allowed_tools",
+                           lambda svc, exp: svc.update(server_id, UpdateServer(allowed_tools=tools), exp))
 
     @app.get("/api/admin/servers/{server_id}/update", tags=["admin-servers"])
     async def servers_diff(request: Request, server_id: str, _: Principal = Depends(admin)):
@@ -410,11 +447,9 @@ def _routes(app: FastAPI, settings: Settings) -> None:
     @app.post("/api/admin/servers/{server_id}/update/apply", tags=["admin-servers"])
     async def servers_apply(request: Request, server_id: str, body: ApplyUpdate = Body(default_factory=ApplyUpdate),
                             p: Principal = Depends(admin)):
-        gw = gw_of(request)
-        before = await gw.servers.get_view(server_id)
-        out = await gw.servers.apply_update(server_id, body, gw.policy)
-        _admin_log(p, "server.apply_update", before, out)
-        return out
+        policy = gw_of(request).policy
+        return await _edit(request, p, server_id, "server.apply_update",
+                           lambda svc, exp: svc.apply_update(server_id, body, policy, exp))
 
     @app.post("/api/admin/servers/{server_id}/sign-in/confirm", tags=["admin-servers"])
     async def servers_confirm_pin(request: Request, server_id: str,
@@ -426,11 +461,21 @@ def _routes(app: FastAPI, settings: Settings) -> None:
         token_hosts = body.get("token_hosts") or []
         if not isinstance(token_hosts, list) or not all(isinstance(h, str) and h and "/" not in h for h in token_hosts):
             raise ServerError(422, "invalid_request", "token_hosts must be a list of host names")
-        svc = gw_of(request).servers
-        before = await svc.get_view(server_id)
-        out = await svc.confirm_pin(server_id, host, token_hosts)
-        _admin_log(p, "server.confirm_sign_in_host", before, out)
-        return out
+        return await _edit(request, p, server_id, "server.confirm_sign_in_host",
+                           lambda svc, exp: svc.confirm_pin(server_id, host, token_hosts, exp))
+
+    @app.get("/api/admin/admin-actions", tags=["admin-audit"])
+    async def admin_actions(request: Request, server_id: str | None = None, actor: str | None = None,
+                            limit: int = Query(100, ge=1, le=1000), _: Principal = Depends(admin)):
+        try:
+            sid = uuid.UUID(server_id) if server_id else None
+        except ValueError:
+            raise ServerError(422, "invalid_request", "server_id must be a UUID") from None
+        rows = await gw_of(request).pool.fetch(
+            "SELECT id, at, actor, action, server_id, changes FROM admin_actions"
+            " WHERE ($1::uuid IS NULL OR server_id=$1) AND ($2::text IS NULL OR actor=$2)"
+            " ORDER BY id DESC LIMIT $3", sid, actor, limit)
+        return {"actions": [{**dict(r), "server_id": str(r["server_id"]) if r["server_id"] else None} for r in rows]}
 
     # ------------------------------------------------------------------ admin: audit
 

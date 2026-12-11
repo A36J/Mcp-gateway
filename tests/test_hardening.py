@@ -158,7 +158,7 @@ def test_admin_changes_are_logged_with_before_and_after(gateway, mock_upstreams,
 
     s = gateway.add_manual(f"{mock_upstreams.url}/none/v2025-11-25/mcp", "logged", {"method": "none"}, tools=("echo",))
     with caplog.at_level(logging.INFO, logger="mcpgw.admin"):
-        gateway.admin("PUT", f"/api/admin/servers/{s['id']}/grants", json={"grants": ["eng", "ops"]})
+        gateway.edit("PUT", f"/api/admin/servers/{s['id']}/grants", json={"grants": ["eng", "ops"]})
     rec = next(r for r in caplog.records if r.name == "mcpgw.admin")
     assert rec.admin["action"] == "server.grants" and rec.admin["actor"] == "root"
     assert rec.admin["changes"] == {"grants": {"before": ["eng"], "after": ["eng", "ops"]}}

@@ -76,7 +76,7 @@ def test_token_endpoint_must_be_the_pinned_host_or_admin_confirmed(gateway):
         r = gateway.http.post(url, json={"code": "x", "code_verifier": "v" * 50}, headers=gateway.user_headers())
         assert r.status_code == 403 and r.json()["error"]["code"] == "token_endpoint_mismatch"
         # The admin confirms the token host explicitly.
-        r = gateway.admin("POST", f"/api/admin/servers/{s['id']}/sign-in/confirm",
+        r = gateway.edit("POST", f"/api/admin/servers/{s['id']}/sign-in/confirm",
                           json={"host": "127.0.0.1", "token_hosts": ["localhost"]})
         assert r.status_code == 200 and r.json()["sign_in"]["token_hosts"] == ["localhost"]
         r = gateway.http.post(url, json={"code": "x", "code_verifier": "v" * 50}, headers=gateway.user_headers())

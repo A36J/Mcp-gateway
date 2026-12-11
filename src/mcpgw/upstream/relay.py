@@ -48,7 +48,7 @@ from ..limits import (
     read_bounded,
 )
 from ..netsafe import is_policy_refusal
-from ..servers import parse_auth_config, upstream_header
+from ..servers import credential_binding, parse_auth_config, upstream_header
 from . import protocol as P
 from .credentials import ClientHeldCredentials, CredentialSource, InvalidCredential, StaleCredential
 from .discovery import parse_www_authenticate
@@ -234,15 +234,20 @@ class Relay:
     # ------------------------------------------------------------------
 
     def _seal_session(self, upstream_sid: str, server: Any, principal: Principal) -> str:
-        return self.sessions.seal({"v": 1, "srv": str(server["id"]), "usr": principal.user_id, "sid": upstream_sid})
+        # Bound to the server's credential binding too: after an admin changes
+        # the URL, auth, scopes, endpoints or pin, an old session is unknown
+        # (404) and the client starts a new one (review C).
+        return self.sessions.seal({"v": 1, "srv": str(server["id"]), "usr": principal.user_id,
+                                   "bnd": credential_binding(server), "sid": upstream_sid})
 
     def _open_session(self, token: str, server: Any, principal: Principal) -> str | None:
         try:
             data = self.sessions.open(token)
         except (CryptoError, ValueError):
             return None
-        if data.get("srv") != str(server["id"]) or data.get("usr") != principal.user_id:
-            return None  # a session is bound to one server and one user
+        if (data.get("srv") != str(server["id"]) or data.get("usr") != principal.user_id
+                or data.get("bnd") != credential_binding(server)):
+            return None  # a session is bound to one server, one user and one configuration
         sid = data.get("sid")
         return sid if isinstance(sid, str) else None
 

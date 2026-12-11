@@ -279,7 +279,7 @@ def test_update_available_diff_and_apply(gwf):
     gwf.feed.publish("2026.12.1", entries)
     gwf.refresh()
     s = _create(gwf, "mock-dcr", {"method": "oauth_dcr"}, title="My DCR")
-    gwf.admin("PUT", f"/api/admin/servers/{s['id']}/grants", json={"grants": ["eng", "ops"]})
+    gwf.edit("PUT", f"/api/admin/servers/{s['id']}/grants", json={"grants": ["eng", "ops"]})
     assert gwf.admin("GET", f"/api/admin/servers/{s['id']}").json()["update_available"] is False
 
     # v1.1.0: a non-credential change (description, tags).
@@ -312,7 +312,7 @@ def test_update_available_diff_and_apply(gwf):
     before = gwf.admin("GET", f"/api/admin/servers/{s['id']}").json()
     assert before["catalog_version"] == "1.0.0" and before["auth_config"]["scopes"] == []
 
-    r = gwf.admin("POST", f"/api/admin/servers/{s['id']}/update/apply", json={})
+    r = gwf.edit("POST", f"/api/admin/servers/{s['id']}/update/apply", json={})
     assert r.status_code == 200, r.text
     after = r.json()
     assert after["catalog_version"] == "2.0.0" and after["update_available"] is False
@@ -338,7 +338,7 @@ def test_apply_keeps_admin_scopes_and_org_app_credentials(gwf):
     gwf.refresh()
     d = gwf.admin("GET", f"/api/admin/servers/{s['id']}/update").json()
     assert "scopes" not in {c["field"] for c in d["changes"]}  # the admin's override wins
-    after = gwf.admin("POST", f"/api/admin/servers/{s['id']}/update/apply").json()
+    after = gwf.edit("POST", f"/api/admin/servers/{s['id']}/update/apply").json()
     assert after["auth_config"]["scopes"] == ["mcp.read"]
     assert after["auth_config"]["client_id"] == "org-app" and after["client_secret_set"]
 
@@ -356,9 +356,9 @@ def test_apply_when_method_dropped_needs_choice(gwf):
     gwf.refresh()
     d = gwf.admin("GET", f"/api/admin/servers/{s['id']}/update").json()
     assert d["auth_method_dropped"] and d["credential_affecting"]
-    r = gwf.admin("POST", f"/api/admin/servers/{s['id']}/update/apply", json={})
+    r = gwf.edit("POST", f"/api/admin/servers/{s['id']}/update/apply", json={})
     assert r.status_code == 422 and r.json()["error"]["code"] == "auth_method_removed"
-    r = gwf.admin("POST", f"/api/admin/servers/{s['id']}/update/apply", json={"auth": {"method": "oauth_dcr"}})
+    r = gwf.edit("POST", f"/api/admin/servers/{s['id']}/update/apply", json={"auth": {"method": "oauth_dcr"}})
     assert r.status_code == 200 and r.json()["auth_method"] == "oauth_dcr"
 
 
@@ -458,10 +458,10 @@ def test_apply_cannot_change_existing_inputs(gwf):
     gwf.refresh()
     d = gwf.admin("GET", f"/api/admin/servers/{s['id']}/update").json()
     assert d["new_inputs"] == ["tier"]
-    r = gwf.admin("POST", f"/api/admin/servers/{s['id']}/update/apply", json={"inputs": {"region": "us", "tier": "a"}})
+    r = gwf.edit("POST", f"/api/admin/servers/{s['id']}/update/apply", json={"inputs": {"region": "us", "tier": "a"}})
     assert r.status_code == 422 and r.json()["error"]["code"] == "input_locked", r.text
     assert gwf.admin("GET", f"/api/admin/servers/{s['id']}").json()["url"].endswith("r=eu")
-    r = gwf.admin("POST", f"/api/admin/servers/{s['id']}/update/apply", json={"inputs": {"tier": "a"}})
+    r = gwf.edit("POST", f"/api/admin/servers/{s['id']}/update/apply", json={"inputs": {"tier": "a"}})
     assert r.status_code == 200, r.text
     assert r.json()["url"].endswith("r=eu&t=a") and r.json()["inputs"] == {"region": "eu", "tier": "a"}
 
@@ -471,5 +471,5 @@ def test_patch_cannot_change_url_or_inputs(gwf):
     gwf.refresh()
     s = _create(gwf, "regional", {"method": "none"}, inputs={"region": "eu"})
     for body in ({"url": "https://evil.example/mcp"}, {"inputs": {"region": "us"}}):
-        r = gwf.admin("PATCH", f"/api/admin/servers/{s['id']}", json=body)
+        r = gwf.edit("PATCH", f"/api/admin/servers/{s['id']}", json=body)
         assert r.status_code == 422

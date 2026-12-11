@@ -75,7 +75,7 @@ def test_discovery_never_pins_a_manual_server(gw):
 
 def test_admin_pin_enables_the_relay(gw):
     s = _org(gw, "pinned-by-admin")
-    gw.admin("POST", f"/api/admin/servers/{s['id']}/sign-in/confirm", json={"host": "127.0.0.1"})
+    gw.edit("POST", f"/api/admin/servers/{s['id']}/sign-in/confirm", json={"host": "127.0.0.1"})
     r = gw.http.post(f"/api/client/servers/{s['id']}/oauth/token", json={"code": "bogus", "code_verifier": "v" * 50},
                      headers=gw.user_headers())
     assert r.status_code == 400 and r.json()["error"] == "invalid_grant"  # reached the provider
