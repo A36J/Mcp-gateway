@@ -15,7 +15,7 @@ UNDOCUMENTED = {"/api/docs", "/api/openapi.json", "/docs/oauth2-redirect", "/hea
 def test_openapi_matches_app():
     doc = yaml.safe_load((Path(__file__).parent.parent / "openapi.yaml").read_text())
     validate(doc)
-    app = create_app(Settings(session_key="x"), poll=False)
+    app = create_app(Settings(session_key="x", jwt_audience="mcp-gateway"), poll=False)
     norm = lambda p: re.sub(r"\{\w+(:path)?\}", "{}", p)  # noqa: E731
     served = {norm(r.path) for r in app.routes if hasattr(r, "path")} - UNDOCUMENTED
     documented = {norm(p) for p in doc["paths"]}

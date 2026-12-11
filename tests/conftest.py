@@ -268,6 +268,7 @@ def gateway_settings(db_url: str, oauth: ServerThread, **overrides: Any) -> Sett
     base = dict(
         database_url=db_url,
         jwt_issuer=oauth.url + "/idp",
+        jwt_audience="mcp-gateway",
         jwt_admin_group="mcp-admins",
         secret_key=SECRET_KEY,
         session_key=SESSION_KEY,

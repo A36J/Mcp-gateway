@@ -41,7 +41,9 @@ class Settings(BaseSettings):
     # --- inbound auth (client -> gateway) ----------------------------------
     jwt_issuer: str = "http://localhost:9000/idp"
     jwt_jwks_url: str = ""  # default: OIDC discovery on the issuer
-    jwt_audience: str = ""  # empty: audience not checked
+    # Required: the gateway refuses to start without it (a token minted for
+    # another app must not be accepted here).
+    jwt_audience: str = ""
     jwt_user_claim: str = "sub"
     jwt_groups_claim: str = "groups"
     jwt_admin_group: str = "mcp-admins"
@@ -67,6 +69,12 @@ class Settings(BaseSettings):
     # the proxy, so only the pre-request DNS check applies (see DESIGN.md).
     outbound_proxy: str = ""
     upstream_timeout_seconds: float = 30.0
+    # Each upstream origin gets its own connection pool of this size; a full
+    # pool answers 503 upstream_busy after the pool timeout.
+    upstream_host_max_connections: int = 50
+    upstream_pool_timeout_seconds: float = 5.0
+    # Calls in flight per (user, server) on one replica; past it, 429 at once.
+    max_concurrent_per_user_server: int = 16
 
     # --- audit --------------------------------------------------------------
     audit_log_arguments: bool = False

@@ -288,6 +288,16 @@ def registrable_domain(host: str) -> str:
     return _psl.privatesuffix(host) or host
 
 
+def sign_in_differs(mcp_url: str, sign_in_host: str | None) -> bool:
+    """True when users sign in on a different registrable domain than the MCP
+    server's (e.g. GitHub's MCP server on githubcopilot.com, sign-in on
+    github.com). Not wrong in itself, but worth showing to the admin."""
+    if not sign_in_host:
+        return False
+    mcp_host = (urlsplit(mcp_url).hostname or "").lower()
+    return registrable_domain(mcp_host) != registrable_domain(sign_in_host)
+
+
 def compare_pin(expected: str | None, seen: str) -> str:
     """'pending' | 'same_host' | 'same_domain' | 'mismatch'."""
     if not expected:
@@ -332,6 +342,7 @@ def public_view(row: asyncpg.Record | dict, entry_row: asyncpg.Record | None = N
             "status": r["sign_in_status"],
             "last_seen_host": r["sign_in_last_seen"],
             "checked_at": r["sign_in_checked_at"],
+            "differs_from_mcp_host": sign_in_differs(r["url"], r["sign_in_host"] or r["sign_in_last_seen"]),
         },
         "grants": list(r["grants"]),
         "allowed_tools": list(r["allowed_tools"]),
@@ -543,15 +554,11 @@ class ServerService:
         outcome = compare_pin(expected, seen_host)
         now = _now()
         if outcome == "pending":
-            if row["catalog_entry_id"] is None:
-                # A manual server records its pin on first discovery; this
-                # answer still reports pending, never a pass.
-                await self.pool.execute(
-                    "UPDATE servers SET sign_in_host=$2, sign_in_status='ok', sign_in_last_seen=$2,"
-                    " sign_in_checked_at=$3 WHERE id=$1 AND sign_in_host IS NULL", row["id"], seen_host, now)
-            else:
-                await self.pool.execute("UPDATE servers SET sign_in_last_seen=$2, sign_in_checked_at=$3 WHERE id=$1",
-                                        row["id"], seen_host, now)
+            # Discovery never sets a pin: only Detect at create time or an
+            # admin's confirm does (no trust on first use). What was seen is
+            # recorded so the admin can confirm it.
+            await self.pool.execute("UPDATE servers SET sign_in_last_seen=$2, sign_in_checked_at=$3 WHERE id=$1",
+                                    row["id"], seen_host, now)
             return {"status": "pending", "expected_host": None, "current_host": seen_host, "proceed": True}
         if outcome == "mismatch":
             await self.pool.execute(

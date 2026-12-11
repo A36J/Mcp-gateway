@@ -377,7 +377,9 @@ paths:
             `UpstreamAuthRequired`).
           content: { application/json: { schema: { $ref: "#/components/schemas/UpstreamAuthRequired" } } }
         "404": { description: "Server not granted or not found; or the session is unknown, expired, or belongs to another user" }
+        "429": { description: "`too_many_concurrent_calls`: this user already has the maximum calls in flight to this server on this replica (`forwarded: false`, `Retry-After`)." }
         "499": { description: The client disconnected before the upstream answered; the upstream request was closed (never sent if it was still queued). }
+        "503": { description: "`upstream_busy`: this upstream's connection pool is full (`forwarded: false`, `Retry-After`); other upstreams are unaffected." }
         "502": { description: "`upstream_unreachable` (including refusal by the network policy), `upstream_redirect`, `upstream_bad_response` (too large, or an unsupported Content-Encoding)" }
     get:
       tags: [mcp]
@@ -595,6 +597,7 @@ components:
             status: { enum: [pending, ok, mismatch] }
             last_seen_host: { type: [string, "null"] }
             checked_at: { type: [string, "null"], format: date-time }
+            differs_from_mcp_host: { type: boolean, description: "The sign-in host's registrable domain differs from the MCP server's." }
         grants: { type: array, items: { type: string } }
         allowed_tools: { type: array, items: { type: string } }
         known_tools: { type: array, items: { $ref: "#/components/schemas/KnownTool" } }
@@ -680,6 +683,7 @@ components:
         resource: { type: string }
         scopes_supported: { type: array, items: { type: string } }
         sign_in_host: { type: [string, "null"] }
+        sign_in_warning: { type: string, description: "Set when users would sign in on a different domain from the MCP server's." }
         methods:
           type: array
           items:

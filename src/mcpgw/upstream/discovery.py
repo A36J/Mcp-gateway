@@ -26,6 +26,7 @@ from ..limits import (
     read_bounded,
 )
 from ..netsafe import NetPolicy, UnsafeURLError, is_policy_refusal
+from ..servers import sign_in_differs
 from . import protocol as P
 
 ACCEPT = "application/json, text/event-stream"
@@ -471,6 +472,9 @@ async def detect(client: httpx.AsyncClient, url: str, policy: NetPolicy) -> dict
         result["scopes_supported"] = oauth.scopes_supported
         result["sign_in_host"] = oauth.as_metadata.sign_in_host
         result["resource"] = oauth.resource
+        if sign_in_differs(url, result["sign_in_host"]):
+            result["sign_in_warning"] = (f"Users will sign in on {result['sign_in_host']}, a different domain from "
+                                         f"the MCP server's. Confirm that this is the provider you expect.")
     result["methods"] = evaluate_methods(conn, oauth, oauth_error)
     usable = [m["method"] for m in result["methods"] if m["usable"]]
     result["suggested_method"] = next((m for m in ("none", "oauth_cimd", "oauth_dcr", "oauth_org_app", "api_key") if m in usable), "api_key")

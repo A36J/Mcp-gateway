@@ -62,7 +62,15 @@ export function ServerDetail({ id, onDeleted }: { id: string; onDeleted: () => v
           <dd><PinBadge status={s.sign_in.status} /> expected <code>{s.sign_in.expected_host ?? "-"}</code>,
             last seen <code>{s.sign_in.last_seen_host ?? "-"}</code> ({fmtTime(s.sign_in.checked_at)})</dd>
         </dl>
+        {s.sign_in.differs_from_mcp_host && (
+          <p className="rounded bg-amber-50 p-2 text-xs text-amber-900">
+            Users sign in on {s.sign_in.expected_host ?? s.sign_in.last_seen_host}, a different domain from the MCP server's.
+          </p>
+        )}
         {s.sign_in.status === "mismatch" && <PinConfirm server={s} onDone={done} />}
+        {s.sign_in.status === "pending" && s.sign_in.last_seen_host && s.auth_method.startsWith("oauth") && (
+          <PinConfirm server={s} onDone={done} pending />
+        )}
       </div>
       {s.update_available && <UpdatePanel server={s} onDone={done} />}
       <GrantsPanel server={s} onDone={done} />
@@ -75,12 +83,15 @@ export function ServerDetail({ id, onDeleted }: { id: string; onDeleted: () => v
   );
 }
 
-function PinConfirm({ server, onDone }: { server: Server; onDone: (s: Server) => void }) {
+function PinConfirm({ server, onDone, pending }: { server: Server; onDone: (s: Server) => void; pending?: boolean }) {
   const m = useMutation({ mutationFn: () => api.confirmPin(server.id, server.sign_in.last_seen_host!), onSuccess: onDone });
   return (
     <div className="rounded border border-red-200 bg-red-50 p-3 text-sm text-red-800">
-      Sign-in moved to <b>{server.sign_in.last_seen_host}</b>, a different domain from <b>{server.sign_in.expected_host}</b>.
-      Users are refused until you confirm the new host is legitimate.
+      {pending
+        ? <>No sign-in host is pinned. Users sign in on <b>{server.sign_in.last_seen_host}</b>; an org app's secret is not
+            sent until you confirm it.</>
+        : <>Sign-in moved to <b>{server.sign_in.last_seen_host}</b>, a different domain from <b>{server.sign_in.expected_host}</b>.
+            Users are refused until you confirm the new host is legitimate.</>}
       <button className="btn-danger ml-2" onClick={() => m.mutate()} disabled={m.isPending}>Trust {server.sign_in.last_seen_host}</button>
       {m.error && <ErrorBox error={m.error} />}
     </div>

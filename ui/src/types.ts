@@ -53,7 +53,8 @@ export interface Server {
   catalog_entry_id: string | null; catalog_version: string | null; url: string; inputs: Record<string, string>;
   auth_method: AuthMethod; auth_config: Record<string, unknown> & { scopes?: string[] };
   client_secret_set: boolean;
-  sign_in: { expected_host: string | null; status: "pending" | "ok" | "mismatch"; last_seen_host: string | null; checked_at: string | null };
+  sign_in: { expected_host: string | null; status: "pending" | "ok" | "mismatch"; last_seen_host: string | null; checked_at: string | null;
+             differs_from_mcp_host: boolean };
   grants: string[]; allowed_tools: string[];
   known_tools: { name: string; description: string; first_seen: string }[];
   update_available: boolean; available_version: string | null; created_at: string; updated_at: string;
@@ -76,7 +77,8 @@ export interface DetectResult {
              server_info: { name?: string; version?: string } | null; tools: { name: string; description?: string }[] | null;
              error: string | null };
   authorization_server: { issuer: string; authorization_endpoint: string; token_endpoint: string } | null;
-  scopes_supported: string[]; sign_in_host: string | null; methods: DetectMethod[]; suggested_method: AuthMethod;
+  scopes_supported: string[]; sign_in_host: string | null; sign_in_warning?: string; methods: DetectMethod[];
+  suggested_method: AuthMethod;
 }
 
 export interface AuditItem {

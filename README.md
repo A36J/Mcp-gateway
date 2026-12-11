@@ -101,7 +101,7 @@ The essentials:
 | `MCPGW_DATABASE_URL` | Postgres DSN. Migrations run on start. |
 | `MCPGW_PUBLIC_URL` | The URL clients use; https in production. The CIMD URL is derived from it. |
 | `MCPGW_SECRET_KEY`, `MCPGW_SESSION_KEY` | Fernet keys (`python -m mcpgw.crypto`), the same on every replica; comma-separate to rotate. |
-| `MCPGW_JWT_ISSUER`, `MCPGW_JWT_AUDIENCE`, `MCPGW_JWT_USER_CLAIM`, `MCPGW_JWT_GROUPS_CLAIM`, `MCPGW_JWT_ADMIN_GROUP` | Inbound JWT validation and claim mapping. |
+| `MCPGW_JWT_ISSUER`, `MCPGW_JWT_AUDIENCE` (required), `MCPGW_JWT_USER_CLAIM`, `MCPGW_JWT_GROUPS_CLAIM`, `MCPGW_JWT_ADMIN_GROUP` | Inbound JWT validation and claim mapping. The gateway refuses to start without an audience, and refuses ID tokens. |
 | `MCPGW_FEED_URL`, `MCPGW_FEED_PUBLIC_KEYS`, `MCPGW_FEED_POLL_SECONDS` | The signed catalog feed. |
 | `MCPGW_CIMD_REDIRECT_URIS` | `redirect_uris` in the gateway's Client ID Metadata Document. |
 | `MCPGW_OWN_HOSTS` | Names or CIDRs of the gateway's own services, never allowed as upstreams. |

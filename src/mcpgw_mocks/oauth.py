@@ -93,6 +93,8 @@ def create_app(public_url: str | None = None, *, allow_http_cimd: bool = True,
         now = int(time.time())
         claims = {"iss": base(request) + "/idp", "sub": sub, "groups": groups_list, "iat": now,
                   "exp": now + int(q.get("ttl", 3600)), "aud": q.get("aud", "mcp-gateway")}
+        if q.get("nonce"):  # lets tests mint an ID-token-shaped JWT
+            claims["nonce"] = q["nonce"]
         return JSONResponse({"access_token": keys.sign(claims), "token_type": "Bearer", "expires_in": 3600})
 
     # ------------------------------------------------------------- authorization servers

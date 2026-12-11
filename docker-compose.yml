@@ -58,6 +58,7 @@ services:
       MCPGW_SECRET_KEY: qOzZAkj9MVVpFNj-RksnFuKafS57ZyBDv3d9RH12mmw=
       MCPGW_SESSION_KEY: i_wkCPPx8D0kfDr0onXHN32ugaUi3kkeJc9kcOAf-2Y=
       MCPGW_JWT_ISSUER: http://mock-oauth:9000/idp
+      MCPGW_JWT_AUDIENCE: mcp-gateway
       MCPGW_JWT_ADMIN_GROUP: mcp-admins
       MCPGW_FEED_URL: http://feed:8000
       MCPGW_FEED_PUBLIC_KEYS: +6Qo0Ex9FcX7ScQvOvaz+x5hbEc1THI5ZjUNHZK0R4c=

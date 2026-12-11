@@ -154,8 +154,9 @@ def test_oauth_dcr(gw, flavor):
         assert msg["result"]["content"][0]["text"] == "m"
     else:
         assert call_echo(gw, s["id"], cred) == "hi"
-    # The pin was recorded on first discovery and now passes.
-    assert cg.connection_info(s["id"])["auth"]["sign_in"]["status"] == "ok"
+    # Discovery never sets the pin (no trust on first use): it stays pending
+    # until Detect at create time or an admin confirms a host.
+    assert cg.connection_info(s["id"])["auth"]["sign_in"]["status"] == "pending"
     cred = flows.refresh(cg, cred)
     assert cred.access_token
 
@@ -174,8 +175,9 @@ def test_oauth_cimd(gw, mock_oauth):
 
 
 def test_oauth_org_app_confidential_uses_relay(gw, mock_oauth):
-    s = oauth_server(gw, "org", {"method": "oauth_org_app", "client": "confidential", "client_id": "org-app",
-                                 "client_secret": "org-secret", "redirect_uri": REDIRECT})
+    s = gw.add_manual(f"{gw.upstreams}/oauth/v2025-11-25/mcp", "org", {
+        "method": "oauth_org_app", "client": "confidential", "client_id": "org-app", "client_secret": "org-secret",
+        "redirect_uri": REDIRECT}, sign_in_host="127.0.0.1")  # the pin Detect reports
     assert "org-secret" not in str(s) and "client_secret" not in s and s["client_secret_set"] is True
     assert "org-secret" not in gw.admin("GET", f"/api/admin/servers/{s['id']}").text
     assert "org-secret" not in gw.admin("GET", "/api/admin/servers").text
@@ -204,7 +206,7 @@ def test_token_relay_checks(gw):
     # No confirmed sign-in host yet: the org secret is not sent anywhere.
     r = gw.http.post(url, json={"code": "x", "code_verifier": "v" * 50}, headers=gw.user_headers())
     assert r.status_code == 403 and r.json()["error"]["code"] == "sign_in_host_unpinned"
-    gw.http.get(f"/api/client/servers/{s['id']}/connection-info", headers=gw.user_headers())  # records the pin
+    gw.admin("POST", f"/api/admin/servers/{s['id']}/sign-in/confirm", json={"host": "127.0.0.1"})  # admin pins
     r = gw.http.post(url, json={"code": "x", "code_verifier": "short"}, headers=gw.user_headers())
     assert r.status_code == 400 and "code_verifier" in r.json()["error"]["message"]
     r = gw.http.post(url, json={"code": "x", "code_verifier": "v" * 50, "redirect_uri": "https://evil.example/cb"},

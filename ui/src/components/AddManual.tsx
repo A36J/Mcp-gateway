@@ -62,7 +62,9 @@ export function AddManual({ onCreated }: { onCreated: (id: string) => void }) {
               : <>Connecting without credentials failed: {result.connect.error}.</>}
             {result.authorization_server && <> Authorization server: <code>{result.authorization_server.issuer}</code>,
               sign-in host <code>{result.sign_in_host}</code>.</>}
-            <p className="mt-1 text-xs text-slate-400">Discovery only pre-fills this form; what you choose is what is stored.</p>
+            {result.sign_in_warning && <p className="mt-1 rounded bg-amber-50 p-2 text-xs text-amber-900">{result.sign_in_warning}</p>}
+            <p className="mt-1 text-xs text-slate-400">Discovery only pre-fills this form; what you choose is what is stored.
+              Adding the server pins the sign-in host shown here.</p>
           </div>
           <AuthFields options={optionsFrom(result)} state={auth} onChange={setAuth} advertisedScopes={result.scopes_supported} />
           <div className="grid grid-cols-2 gap-3">

@@ -200,15 +200,17 @@ class _SafeBackend(httpcore2.AsyncNetworkBackend):
 class SafeTransport(httpx.AsyncHTTPTransport):
     """An httpx transport that applies the policy to every request and connect."""
 
-    def __init__(self, policy: NetPolicy, proxy: str | None = None, **kw):
-        super().__init__(trust_env=False, proxy=proxy or None, **kw)
+    def __init__(self, policy: NetPolicy, proxy: str | None = None, *, max_connections: int = 100, **kw):
+        super().__init__(trust_env=False, proxy=proxy or None,
+                         limits=httpx.Limits(max_connections=max_connections,
+                                             max_keepalive_connections=min(20, max_connections)), **kw)
         self._policy = policy
         self._proxied = bool(proxy)
         if not proxy:
             self._pool = httpcore2.AsyncConnectionPool(
                 ssl_context=self._pool._ssl_context,
-                max_connections=100,
-                max_keepalive_connections=20,
+                max_connections=max_connections,
+                max_keepalive_connections=min(20, max_connections),
                 keepalive_expiry=5.0,
                 network_backend=_SafeBackend(policy),
             )
@@ -236,12 +238,49 @@ def is_policy_refusal(exc: BaseException) -> bool:
     return False
 
 
+class PerHostTransport(httpx.AsyncBaseTransport):
+    """One SafeTransport (and so one connection pool) per upstream origin.
+
+    With a single shared pool, one busy or slow upstream (or one user holding
+    many streams to it) exhausts connections for every other upstream. Here
+    each origin gets its own pool of `max_per_host` connections.
+    """
+
+    def __init__(self, policy: NetPolicy, *, max_per_host: int, proxy: str | None = None, max_hosts: int = 1000):
+        self._policy = policy
+        self._proxy = proxy
+        self._max = max_per_host
+        self._max_hosts = max_hosts
+        self._pools: dict[tuple[str, str, int | None], SafeTransport] = {}
+
+    def _for(self, url: httpx.URL) -> SafeTransport:
+        key = (url.scheme, url.host, url.port)
+        t = self._pools.get(key)
+        if t is None:
+            if len(self._pools) >= self._max_hosts:
+                raise httpx.ConnectError("too many distinct upstream hosts")
+            t = self._pools[key] = SafeTransport(self._policy, proxy=self._proxy, max_connections=self._max)
+        return t
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._for(request.url).handle_async_request(request)
+
+    async def aclose(self) -> None:
+        for t in self._pools.values():
+            await t.aclose()
+
+
 def make_client(policy: NetPolicy, *, timeout: float = 30.0, read_timeout: float | None = 30.0,
-                proxy: str | None = None, follow_redirects: bool = False) -> httpx.AsyncClient:
-    """`read_timeout=None` for the relay, whose SSE streams may idle for long."""
+                proxy: str | None = None, follow_redirects: bool = False, max_per_host: int | None = None,
+                pool_timeout: float | None = None) -> httpx.AsyncClient:
+    """`read_timeout=None` for the relay, whose SSE streams may idle for long.
+    `max_per_host` gives each upstream origin its own pool of that size."""
+    transport: httpx.AsyncBaseTransport = (
+        PerHostTransport(policy, max_per_host=max_per_host, proxy=proxy) if max_per_host
+        else SafeTransport(policy, proxy=proxy))
     return httpx.AsyncClient(
-        transport=SafeTransport(policy, proxy=proxy),
-        timeout=httpx.Timeout(timeout, read=read_timeout),
+        transport=transport,
+        timeout=httpx.Timeout(timeout, read=read_timeout, pool=pool_timeout if pool_timeout is not None else timeout),
         follow_redirects=follow_redirects,
         max_redirects=5,
         trust_env=False,

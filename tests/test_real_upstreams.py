@@ -258,7 +258,8 @@ def test_simple_auth_confidential_org_app_through_token_relay(gw, simple_auth):
     assert reg.get("client_secret"), reg
     s = gw.add_manual(simple_auth["mcp"], "simple-auth-org", {
         "method": "oauth_org_app", "client": "confidential", "client_id": reg["client_id"],
-        "client_secret": reg["client_secret"], "redirect_uri": REDIRECT}, tools=("get_time",))
+        "client_secret": reg["client_secret"], "redirect_uri": REDIRECT}, tools=("get_time",),
+        sign_in_host="localhost")  # the pin Detect reports
     cg = flows.Gateway(gw.url, gw.token())
     info = cg.connection_info(s["id"])
     assert reg["client_secret"] not in str(info) and "token_relay" in info["auth"]["oauth"]

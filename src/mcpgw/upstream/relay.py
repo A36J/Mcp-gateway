@@ -131,8 +131,10 @@ def _jsonrpc_reply(payload: Any, *, modern: bool, status: int | None = None) -> 
 
 class Relay:
     def __init__(self, *, http: httpx.AsyncClient, sessions: Sealer, audit: AuditSink, servers, public_url: str,
-                 credentials: CredentialSource | None = None):
+                 credentials: CredentialSource | None = None, max_concurrent: int = 16):
         self.credentials = credentials or ClientHeldCredentials()
+        self.max_concurrent = max_concurrent
+        self._inflight: dict[tuple[str, str], int] = {}
         self.http = http
         self.sessions = sessions
         self.audit = audit
@@ -144,6 +146,47 @@ class Relay:
     # ------------------------------------------------------------------
 
     async def handle(self, request: Request, principal: Principal, server: Any) -> Response:
+        """Relay one request, holding a slot of the (user, server) concurrency cap
+        until the response, including a streamed one, is finished."""
+        key = (principal.user_id, str(server["id"]))
+        if self._inflight.get(key, 0) >= self.max_concurrent:
+            return JSONResponse({"error": {
+                "code": "too_many_concurrent_calls", "forwarded": False,
+                "message": f"at most {self.max_concurrent} calls to this server may be in flight per user"}},
+                status_code=429, headers={"Retry-After": "1"})
+        self._inflight[key] = self._inflight.get(key, 0) + 1
+        released = False
+
+        def release() -> None:
+            nonlocal released
+            if not released:
+                released = True
+                n = self._inflight.get(key, 1) - 1
+                if n <= 0:
+                    self._inflight.pop(key, None)
+                else:
+                    self._inflight[key] = n
+
+        try:
+            resp = await self._handle(request, principal, server)
+        except BaseException:
+            release()
+            raise
+        if isinstance(resp, StreamingResponse):
+            inner = resp.body_iterator
+
+            async def held():
+                try:
+                    async for chunk in inner:
+                        yield chunk
+                finally:
+                    release()
+            resp.body_iterator = held()
+        else:
+            release()
+        return resp
+
+    async def _handle(self, request: Request, principal: Principal, server: Any) -> Response:
         cfg = parse_auth_config(server["auth_config"])
         header_name = upstream_header(cfg)
         try:
@@ -322,6 +365,12 @@ class Relay:
         except _ClientGone:
             await self._audit_all(ctx, "cancelled", "client disconnected before the upstream answered")
             return Response(status_code=499)  # nobody is listening
+        except httpx.PoolTimeout:
+            # This upstream's own pool is full; other upstreams are unaffected.
+            await self._audit_all(ctx, "upstream_unreachable", "upstream connection pool full")
+            return JSONResponse({"error": {"code": "upstream_busy", "forwarded": False,
+                                           "message": "too many calls in flight to this upstream; retry shortly"}},
+                                status_code=503, headers={"Retry-After": "1"})
         except httpx.HTTPError as e:
             reason = "refused by network policy" if is_policy_refusal(e) else type(e).__name__
             log.warning("upstream unreachable", extra={"server": server["slug"], "error": str(e)})

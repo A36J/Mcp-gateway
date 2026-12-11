@@ -272,16 +272,21 @@ client cannot hold, which is the secret.
 
 The pin is the host of the authorization endpoint. A catalog server takes it
 from `recipe.sign_in_host` (placeholders filled; `null` keeps it pending
-forever). A manual server takes it from Detect, or records it on its first
-discovery. Every connection-info answer and token relay compares the pin with
-the current discovery result:
+forever). A manual server takes it from Detect when the admin creates it, or
+from an admin's `POST /api/admin/servers/{id}/sign-in/confirm`. **Discovery
+never sets a pin**: there is no trust on first use. It records only
+`sign_in_last_seen`, which the console offers for confirmation. Detect and
+the server view flag a sign-in host whose registrable domain differs from the
+MCP server's (`sign_in_warning`, `sign_in.differs_from_mcp_host`). Every
+connection-info answer and token relay compares the pin with the current
+discovery result:
 
 | Result | Action | Reported status |
 |---|---|---|
 | same host | proceed | `ok` |
 | other host, same registrable domain | proceed, record `sign_in_last_seen` | `ok_same_domain` |
 | other registrable domain | refuse (403 `sign_in_host_mismatch`) until an admin confirms the new host | `mismatch` |
-| no pin | proceed (and, for a manual server, record the pin) | `pending`, never a pass |
+| no pin | connection-info proceeds; the token relay refuses (403 `sign_in_host_unpinned`) | `pending`, never a pass |
 
 "Registrable domain" uses the Public Suffix List (`publicsuffixlist`,
 including private suffixes, so `a.github.io` and `b.github.io` differ). A
@@ -379,6 +384,23 @@ servers use bearer-like session ids.
 Limits: the gateway cannot end a session itself (a client's DELETE is
 forwarded). An upstream that keeps sessions in memory behind its own load
 balancer needs its own affinity, which is outside the gateway.
+
+### 5b. Limits per replica
+
+- **Concurrency per (user, server):** at most
+  `MCPGW_MAX_CONCURRENT_PER_USER_SERVER` (16) calls in flight on one replica,
+  streams included. Past that the answer is 429 at once, with `Retry-After`
+  and `"forwarded": false`. The count is per replica: with N replicas a user
+  can hold up to N × 16, which bounds the damage without shared state.
+- **A pool per upstream host:** each upstream origin has its own connection
+  pool (`MCPGW_UPSTREAM_HOST_MAX_CONNECTIONS`, 50). A call that cannot get a
+  connection within `MCPGW_UPSTREAM_POOL_TIMEOUT_SECONDS` (5 s) answers
+  `503 upstream_busy`, and other upstreams are unaffected. ContextForge uses
+  one shared pool (DESIGN §1b), which is the shape review W3 exhausted:
+  105 held streams from one user starved every other upstream.
+- **Inbound JWT:** `MCPGW_JWT_AUDIENCE` is required, and the gateway refuses
+  to start without it (W1). The audience is always verified, and ID tokens
+  (`nonce`, `at_hash`, `c_hash`, or `token_use: id`) are refused.
 
 ## 6. Protocol versions
 
@@ -550,13 +572,15 @@ schema in `modelcontextprotocol/registry` at the spike.
   dropdown, because three of the five fixtures (Datadog, Linear, Atlassian)
   offer only DCR among OAuth methods. Detect marks it deprecated, and the
   suggestion order already prefers CIMD.
-- **The token relay needs a confirmed sign-in host** (a tightening of the
+- **The token relay needs an admin-set sign-in host** (a tightening of the
   brief, which says "no pin yet: proceed"). Connection-info still follows the
-  brief: it answers with status `pending`, and a manual server records its pin
-  on that first answer. But the relay sends the org's client secret only when
-  a pin exists, and only to a token endpoint and issuer on the pinned
-  registrable domain (403 `sign_in_host_unpinned` /
-  `token_endpoint_mismatch`). Otherwise hostile metadata could keep the real
+  brief and answers with status `pending`. But the relay sends the org's
+  client secret only when a pin exists, and only an admin sets one (Detect at
+  create, or confirm). The secret goes only to a token endpoint and issuer
+  that pass the pin check (403 `sign_in_host_unpinned` /
+  `token_endpoint_mismatch`). *Corrected 2026-12-11:* until then a manual
+  server pinned itself on the first discovery, so the second relay call
+  trusted whatever host it had seen first (review W2). Otherwise hostile metadata could keep the real
   authorization host and point `token_endpoint` at itself to collect the
   secret. Revert in `oauth.py` if the brief's wording must hold literally;
   see open question 5.

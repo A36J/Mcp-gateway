@@ -107,6 +107,8 @@ class JWTAuthenticator:
         return key
 
     async def verify(self, token: str) -> Principal:
+        if not self.audience:
+            raise AuthError("no audience configured", error="temporarily_unavailable")
         key = await self._key_for(token)
         try:
             claims = jwt.decode(
@@ -114,12 +116,16 @@ class JWTAuthenticator:
                 key=key,
                 algorithms=self.ALGORITHMS,
                 issuer=self.issuer,
-                audience=self.audience or None,
-                options={"verify_aud": bool(self.audience), "require": ["exp", "iss"]},
+                audience=self.audience,
+                options={"verify_aud": True, "require": ["exp", "iss", "aud"]},
                 leeway=30,
             )
         except jwt.PyJWTError as e:
             raise AuthError(f"invalid token: {e}") from e
+        # An ID token proves a sign-in to some client; it is not an access token
+        # for this gateway (OIDC Core §2; RFC 9068 access tokens carry none of these).
+        if any(k in claims for k in ("nonce", "at_hash", "c_hash")) or claims.get("token_use") == "id":
+            raise AuthError("ID tokens are not accepted; send an access token")
         user = claims.get(self.user_claim)
         if not isinstance(user, str) or not user:
             raise AuthError(f"token has no {self.user_claim!r} claim")

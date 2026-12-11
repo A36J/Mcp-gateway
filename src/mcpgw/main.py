@@ -52,7 +52,9 @@ class Gateway:
                                 proxied=bool(settings.outbound_proxy))
         proxy = settings.outbound_proxy or None
         self.http = upstream_http or make_client(self.policy, timeout=settings.upstream_timeout_seconds,
-                                                 read_timeout=None, proxy=proxy)
+                                                 read_timeout=None, proxy=proxy,
+                                                 max_per_host=settings.upstream_host_max_connections,
+                                                 pool_timeout=settings.upstream_pool_timeout_seconds)
         self.probe_http = make_client(self.policy, timeout=15, read_timeout=15, proxy=proxy)
         self.authenticator = authenticator or JWTAuthenticator(
             issuer=settings.jwt_issuer, jwks_url=settings.jwt_jwks_url, audience=settings.jwt_audience,
@@ -62,7 +64,8 @@ class Gateway:
         self.servers = ServerService(pool, self.secrets)
         self.audit = AuditSink(pool, log_arguments=settings.audit_log_arguments)
         self.relay = Relay(http=self.http, sessions=Sealer(settings.session_key, "MCPGW_SESSION_KEY"),
-                           audit=self.audit, servers=self.servers, public_url=settings.public_url)
+                           audit=self.audit, servers=self.servers, public_url=settings.public_url,
+                           max_concurrent=settings.max_concurrent_per_user_server)
         self.oauth = OAuthService(servers=self.servers, http=self.probe_http, policy=self.policy,
                                   public_url=settings.public_url, cimd_redirect_uris=settings.cimd_redirect_uris,
                                   cimd_client_name=settings.cimd_client_name,
@@ -83,6 +86,8 @@ class Gateway:
 
 def create_app(settings: Settings | None = None, *, gateway_factory=None, poll: bool = True) -> FastAPI:
     settings = settings or get_settings()
+    if not settings.jwt_audience.strip():
+        raise ValueError("MCPGW_JWT_AUDIENCE is required: the gateway only accepts tokens issued for it")
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
