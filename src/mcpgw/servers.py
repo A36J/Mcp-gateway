@@ -585,8 +585,17 @@ class ServerService:
         if not d["update_available"]:
             raise ServerError(409, "no_update", "the server is already on the current version")
         new, erow = await self.entry(row["catalog_entry_id"])
-        inputs = {**row["inputs"], **(body.inputs or {})}
-        inputs = {k: v for k, v in inputs.items() if k in new.remote.variables}
+        # A catalog server's URL is fixed by the feed: only the inputs the new
+        # version adds may be given here. Existing values cannot change; a wrong
+        # one means deleting and re-creating the server (DESIGN.md §4.7).
+        locked = sorted(set(body.inputs or {}) - set(d["new_inputs"]))
+        if locked:
+            raise ServerError(422, "input_locked",
+                              f"inputs {locked} were set when the server was created and cannot change; "
+                              f"only new inputs {d['new_inputs']} may be given",
+                              new_inputs=d["new_inputs"])
+        inputs = {k: v for k, v in row["inputs"].items() if k in new.remote.variables}
+        inputs.update(body.inputs or {})
         try:
             url, sign_in_host, inputs = resolve_inputs(new, inputs)
         except InputError as e:

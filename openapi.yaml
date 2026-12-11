@@ -205,7 +205,7 @@ paths:
       responses:
         "200": { description: Server, content: { application/json: { schema: { $ref: "#/components/schemas/Server" } } } }
         "409": { description: "`no_update`, `entry_removed`", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
-        "422": { description: "`auth_method_removed` (send `auth`), `invalid_inputs` (send `inputs`)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
+        "422": { description: "`auth_method_removed` (send `auth`), `invalid_inputs` (send `inputs`), `input_locked` (an input that is not new)", content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } } }
   /api/admin/servers/{serverId}/sign-in/confirm:
     parameters: [{ $ref: "#/components/parameters/ServerId" }]
     post:
@@ -566,7 +566,7 @@ components:
     ApplyUpdate:
       type: object
       properties:
-        inputs: { type: object, additionalProperties: { type: string }, description: Values for inputs the new version adds. }
+        inputs: { type: object, additionalProperties: { type: string }, description: "Values for the inputs the new version adds (UpdateDiff.new_inputs) and no others; any other key is 422 input_locked. The URL of a catalog server is fixed by the feed." }
         auth: { $ref: "#/components/schemas/AuthChoice" }
     KnownTool:
       type: object

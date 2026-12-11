@@ -423,3 +423,53 @@ def test_explicit_oauth_block_skips_discovery(gwf, mock_oauth, upstream_log):
     cg = flows.Gateway(gwf.url, gwf.token())
     cred = flows.login(cg, s["id"], headless=True)
     assert cred.access_token
+
+
+# ---------------------------------------------------------------------------
+# Section A (review 2026-12-11): a catalog server's URL is fixed by the feed
+# ---------------------------------------------------------------------------
+
+
+def _with_region(version: str, extra_var: bool = False):
+    remote_vars = {"region": {"description": "Region", "isRequired": True, "choices": ["eu", "us"]}}
+    inputs = {"region": {"label": "Region", "choices": {"eu": {"label": "EU"}, "us": {"label": "US"}}}}
+    url = "{base}/none/v2025-11-25/mcp?r={region}"
+    if extra_var:
+        remote_vars["tier"] = {"description": "Tier", "isRequired": True, "choices": ["a", "b"]}
+        inputs["tier"] = {"label": "Tier", "choices": {"a": {"label": "A"}, "b": {"label": "B"}}}
+        url += "&t={tier}"
+    return remote_vars, inputs, url
+
+
+def _region_entry(base: str, version: str, extra_var: bool = False):
+    remote_vars, inputs, url = _with_region(version, extra_var)
+    e = mock_entry("regional", url.replace("{base}", base), [{"method": "none"}], version=version, inputs=inputs)
+    e["remotes"][0]["variables"] = remote_vars
+    return e
+
+
+def test_apply_cannot_change_existing_inputs(gwf):
+    """Only inputs the new version adds may be given at apply; the URL stays fixed by the feed."""
+    gwf.feed.publish("2026.12.1", entries_for(gwf, [_region_entry(gwf.upstreams, "1.0.0")]))
+    gwf.refresh()
+    s = _create(gwf, "regional", {"method": "none"}, inputs={"region": "eu"})
+    assert s["url"].endswith("r=eu")
+    gwf.feed.publish("2026.12.2", entries_for(gwf, [_region_entry(gwf.upstreams, "1.1.0", extra_var=True)]))
+    gwf.refresh()
+    d = gwf.admin("GET", f"/api/admin/servers/{s['id']}/update").json()
+    assert d["new_inputs"] == ["tier"]
+    r = gwf.admin("POST", f"/api/admin/servers/{s['id']}/update/apply", json={"inputs": {"region": "us", "tier": "a"}})
+    assert r.status_code == 422 and r.json()["error"]["code"] == "input_locked", r.text
+    assert gwf.admin("GET", f"/api/admin/servers/{s['id']}").json()["url"].endswith("r=eu")
+    r = gwf.admin("POST", f"/api/admin/servers/{s['id']}/update/apply", json={"inputs": {"tier": "a"}})
+    assert r.status_code == 200, r.text
+    assert r.json()["url"].endswith("r=eu&t=a") and r.json()["inputs"] == {"region": "eu", "tier": "a"}
+
+
+def test_patch_cannot_change_url_or_inputs(gwf):
+    gwf.feed.publish("2026.12.1", entries_for(gwf, [_region_entry(gwf.upstreams, "1.0.0")]))
+    gwf.refresh()
+    s = _create(gwf, "regional", {"method": "none"}, inputs={"region": "eu"})
+    for body in ({"url": "https://evil.example/mcp"}, {"inputs": {"region": "us"}}):
+        r = gwf.admin("PATCH", f"/api/admin/servers/{s['id']}", json=body)
+        assert r.status_code == 422

@@ -61,6 +61,25 @@ backward compatibility), versioning (era detection, compatibility matrix),
 `server/discover`, MRTR and `subscriptions/listen`. §6 cites the sections
 the gateway relies on.
 
+### 1b. ContextForge as the design reference (review of 2026-12-11)
+
+A review of `70444b9` asked that the fork candidate be studied before its fixes
+were made. The table records what ContextForge (`IBM/mcp-context-forge` at
+`5cfa082`, 2026-12-09) does in each area the review touches, and what this
+gateway takes from it. No code was copied.
+
+| Area | ContextForge | Here |
+|---|---|---|
+| JWT audience (W1) | `jwt_audience_verification=True` by default, with a concrete default audience (`config.py`, `verify_credentials.py`) | Adopted, stricter: the gateway refuses to start without `MCPGW_JWT_AUDIENCE`, and it also rejects ID tokens |
+| Upstream pool (W3) | one shared `httpx` pool (`http_client_service.py`); per-minute rate limits per IP, user and team in Redis (`rate_limit_middleware.py`) | Not adopted: one shared pool is what W3 exhausts, and Redis is out of scope. Instead: one pool per upstream host, and an in-process concurrency cap per (user, server) that answers 429 |
+| Inbound body cap (W9) | `_drain_request_body` reads ASGI `receive` chunk by chunk against a cap (`streamablehttp_transport.py`) | Adopted: the same chunked read, but answering 413 at the cap |
+| Admin audit (C) | `audit_trails` table: action, resource, user, `old_values`/`new_values`/`changes` (`audit_trail_service.py`, `db.py`) | Adopted as a subset: the `admin_actions` table |
+| Edit conflicts (C) | a `version` counter on gateways and servers, incremented on update, not checked as a precondition | Adopted, and enforced: `If-Match` on the version, 412 on mismatch (RFC 9110 §13.1.1), 428 when it is missing |
+| SSRF (item 21) | blocked networks (link-local, CGNAT, `fd00::1`) and blocked host names `metadata.google.internal`, `metadata.internal` (`config.py`) | The blocked host names are adopted. Azure WireServer `168.63.129.16` and `fec0::/10`, which ContextForge does not list, are added |
+| Security headers (W19) | middleware sets CSP, `X-Frame-Options`, `nosniff`, `Referrer-Policy` (`security_headers.py`) | Adopted, in the console's nginx |
+| Catalog (W16) | a local YAML file, cached, not signed (`catalog_service.py`) | Nothing to borrow; the signed feed goes further |
+| Sessions (C) | session affinity through Redis (`session_affinity.py`) | Unchanged: sealed session ids, now also bound to the credential binding |
+
 ## 2. Architecture
 
 ```
@@ -319,6 +338,13 @@ admin ──POST …/update/apply {inputs?, auth?}──▶ recompute url/pin fr
         allow-list, org-app client_id/secret/redirect_uri and overridden scopes; reset the pin status
         to pending when the host changed. 422 if the server's method was removed and no `auth` given.
 ```
+
+**The URL is fixed by the feed.** A catalog server's URL is the entry's
+template filled with the inputs given at create time. No admin path changes it
+afterwards: `PATCH` has no `url` or `inputs`, and apply accepts only the
+inputs the new version *adds* (`new_inputs`). Any other key is refused with
+422 `input_locked`. A wrong input value means deleting the server and
+creating it again.
 
 "Update available" means the entry's semver is newer than the server's
 `catalog_version`, **or** the versions are equal and the content hash differs
