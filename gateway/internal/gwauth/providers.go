@@ -114,13 +114,31 @@ type Classifier struct {
 	r *router.Router
 }
 
+// notInference are upstream routes outside /api that are not inference:
+// health and metrics probes, robots.txt, the OAuth2 authorization server
+// and discovery documents. They keep upstream's own handling.
+var notInferenceExact = map[string]bool{"/health": true, "/metrics": true, "/robots.txt": true, "/favicon.ico": true, "/handler": true}
+var notInferencePrefixes = []string{"/oauth2/", "/.well-known/", "/login", "/assets/"}
+
+func isNotInference(p string) bool {
+	if notInferenceExact[p] {
+		return true
+	}
+	for _, pre := range notInferencePrefixes {
+		if strings.HasPrefix(p, pre) {
+			return true
+		}
+	}
+	return false
+}
+
 // NewClassifier builds a classifier from a router's registered routes.
 func NewClassifier(routes map[string][]string) *Classifier {
 	r := router.New()
 	marker := func(*fasthttp.RequestCtx) {}
 	for method, paths := range routes {
 		for _, p := range paths {
-			if p == "/" || p == "/{filepath:*}" || p == "/ws" || isManagement(p) {
+			if p == "/" || p == "/{filepath:*}" || p == "/ws" || isManagement(p) || isNotInference(p) {
 				continue
 			}
 			func() {

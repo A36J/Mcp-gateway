@@ -335,8 +335,11 @@ func TestInferenceRules(t *testing.T) {
 		return e.issuer.TokenFor("kc-inf", "gw")
 	}
 
-	// Dashboard pages are never inference, even with enforcement on.
+	// Dashboard pages and probes are never inference, even with enforcement on.
 	e.settings.EnforceInferenceAuth = true
+	if e.do("GET", "/health", nil, nil, ""); e.reached == nil {
+		t.Fatal("/health blocked")
+	}
 	if e.do("GET", "/workspace/logs", nil, nil, ""); e.reached == nil {
 		t.Fatal("dashboard page blocked")
 	}

@@ -12,8 +12,10 @@
 #
 # It compares status codes and content types, and for JSON bodies the set of
 # top-level keys (values such as versions and timestamps legitimately
-# differ). Used by CI (plan step P0) and kept as a regression check for later
-# phases. Exits 1 on any difference or if either server stops.
+# differ), on the routes the gateway must serve exactly as upstream does.
+# Then it checks the gateway's own behaviour: management routes need a
+# gateway credential, and the break-glass admin can sign in and use them.
+# Exits 1 on any difference or failed check, or if either server stops.
 set -euo pipefail
 
 upstream_bin="$1"
@@ -75,7 +77,8 @@ EOF
 start() { # name binary port mode
 	mkdir -p "$work/$1"
 	write_config "$work/$1" "$4" "$1"
-	"$2" -port "$3" -host 127.0.0.1 -app-dir "$work/$1" -log-style pretty >"$work/$1.log" 2>&1 &
+	GATEWAY_ADMIN_EMAIL=smoke@local GATEWAY_ADMIN_PASSWORD=smoke-password-123 \
+		"$2" -port "$3" -host 127.0.0.1 -app-dir "$work/$1" -log-style pretty >"$work/$1.log" 2>&1 &
 	pids+=("$!")
 	eval "pid_$1=$!"
 }
@@ -129,7 +132,7 @@ compare() { # mode
 	wait_ready upstream "$up"
 	wait_ready gateway "$gw"
 	echo "== $1 stores"
-	for route in /health /api/version /api/session/is-auth-enabled /api/config /v1/models / /workspace/logs; do
+	for route in /health /api/version /api/session/is-auth-enabled / /workspace/logs; do
 		local a b
 		a="$(shape "$up" "$route")"
 		b="$(shape "$gw" "$route")"
@@ -140,6 +143,22 @@ compare() { # mode
 			fail=1
 		fi
 	done
+	# The gateway's own behaviour.
+	expect() { # description expected-status actual-status
+		if [ "$2" = "$3" ]; then printf 'ok    %-44s %s\n' "$1" "$3"; else printf 'FAIL  %-44s want %s got %s\n' "$1" "$2" "$3"; fail=1; fi
+	}
+	local base="http://127.0.0.1:$gw" jar="$work/jar"
+	expect "management route without credential" 401 "$(curl -s -o /dev/null -w '%{http_code}' "$base/api/config")"
+	expect "upstream setup token is not accepted" 401 "$(curl -s -o /dev/null -w '%{http_code}' -H 'X-Bifrost-Setup-Token: x' "$base/api/config")"
+	expect "break-glass admin login" 200 "$(curl -s -o /dev/null -w '%{http_code}' -c "$jar" -H "Origin: $base" -H 'Content-Type: application/json' \
+		-d '{"username":"smoke@local","password":"smoke-password-123"}' "$base/api/session/login")"
+	expect "signed-in /api/config" 200 "$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" "$base/api/config")"
+	expect "signed-in governance routes exist" 200 "$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" "$base/api/governance/virtual-keys")"
+	expect "cookie write without Origin refused" 403 "$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" -X POST -H 'Content-Type: application/json' -d '{}' "$base/api/governance/teams")"
+	expect "inference without credential (enforced by default)" 401 "$(curl -s -o /dev/null -w '%{http_code}' "$base/v1/models")"
+	expect "logout" 200 "$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" -X POST "$base/api/session/logout")"
+	expect "session gone after logout" 401 "$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" "$base/api/config")"
+
 	for name in upstream gateway; do
 		if ! alive "$name"; then
 			echo "$name stopped during the comparison; log:" >&2

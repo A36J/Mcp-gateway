@@ -5,10 +5,9 @@
 // modified by the gateway project: own flag/env names and banner; the
 // enterprise layer is wired in here.
 //
-// P0 (this version) adds nothing yet. It starts the upstream server exactly
-// as the upstream entry point does, so the two builds serve the same thing.
-// The enterprise layer (identity, RBAC/DAC, access profiles, audit,
-// guardrails) is wired in here phase by phase; see GATEWAY_FORK.md.
+// After upstream's Bootstrap it installs the gateway's enterprise layer
+// (identity and auth so far; RBAC/DAC, access profiles, audit and
+// guardrails follow phase by phase; see GATEWAY_FORK.md).
 package main
 
 import (
@@ -25,6 +24,7 @@ import (
 
 	core "github.com/maximhq/bifrost/core"
 	schemas "github.com/maximhq/bifrost/core/schemas"
+	"github.com/A36J/Mcp-gateway/gateway/internal/gwauth"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/profiling"
@@ -95,6 +95,13 @@ func main() {
 		os.Exit(1)
 	}
 	logger.Info("bootstrap took %d ms", time.Since(started).Milliseconds())
+
+	// The gateway's enterprise layer: identity and the auth layer in front of
+	// the upstream router (notes/research/08-auth-integration.md).
+	if _, err := gwauth.Install(ctx, server, logger); err != nil {
+		logger.Error("failed to install the gateway auth layer: %v", err)
+		os.Exit(1)
+	}
 
 	// Start blocks until SIGINT/SIGTERM triggers a graceful shutdown.
 	if err := server.Start(); err != nil {

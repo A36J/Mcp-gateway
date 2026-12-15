@@ -1,0 +1,118 @@
+package gwauth
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/A36J/Mcp-gateway/gateway/internal/accounts"
+	"github.com/A36J/Mcp-gateway/gateway/internal/store"
+	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
+	upstream "github.com/maximhq/bifrost/transports/v2/bifrost-http/server"
+	"github.com/valyala/fasthttp"
+)
+
+// Environment variables read by Install.
+const (
+	EnvPublicURL     = "GATEWAY_PUBLIC_URL"     // external base URL, e.g. https://gateway.example.com
+	EnvAdminEmail    = "GATEWAY_ADMIN_EMAIL"    // break-glass admin
+	EnvAdminPassword = "GATEWAY_ADMIN_PASSWORD" // at least 12 characters
+)
+
+// Install puts the gateway's auth layer in front of a bootstrapped upstream
+// server. Call it after Bootstrap and before Start.
+func Install(ctx context.Context, s *upstream.BifrostHTTPServer, logger schemas.Logger) (*Handler, error) {
+	if s.Server == nil || s.Router == nil || s.Config == nil {
+		return nil, errors.New("server is not bootstrapped")
+	}
+	if s.Config.ConfigStore == nil {
+		return nil, errors.New("the gateway needs a config store (its tables live there)")
+	}
+	db := s.Config.ConfigStore.DB()
+	if err := store.Migrate(db); err != nil {
+		return nil, fmt.Errorf("gateway migrations: %w", err)
+	}
+	if err := store.SyncPermissions(db); err != nil {
+		return nil, fmt.Errorf("permission catalogue: %w", err)
+	}
+
+	acc := accounts.New(db)
+	if email, pw := os.Getenv(EnvAdminEmail), os.Getenv(EnvAdminPassword); email != "" || pw != "" {
+		if _, err := acc.EnsureLocalAdmin(ctx, email, pw); err != nil {
+			return nil, fmt.Errorf("local admin: %w", err)
+		}
+	}
+
+	publicURL := strings.TrimRight(os.Getenv(EnvPublicURL), "/")
+	settings := func() Settings {
+		cs := s.Config.ClientSettings()
+		out := Settings{PublicURL: publicURL, SecureCookies: strings.HasPrefix(publicURL, "https://")}
+		if cs != nil {
+			out.EnforceInferenceAuth = cs.EnforceAuthOnInference
+			out.DualCredential = string(cs.DualCredentialConflictBehavior)
+			out.AllowedOrigins = cs.AllowedOrigins
+		}
+		return out
+	}
+	registry := &Registry{DB: db}
+	h := NewHandler(acc, registry, settings)
+	h.Tickets = s.WSTicketStore
+	if s.WebSocketHandler != nil {
+		h.CloseWS = s.WebSocketHandler.CloseSessionClients
+	}
+	h.Inference = NewClassifier(s.Router.List())
+
+	// Our layer runs inside upstream's root handler (body limits, base path,
+	// security headers, CORS preflight, recovery), directly before the router.
+	root := handlers.ServerRootHandler(s.CORSMiddleware, s.Config, h.Wrap(s.Router.Handler))
+	s.Server.Handler = root
+
+	go swapMCPExecutor(ctx, s, root, logger)
+	if publicURL == "" {
+		logger.Warn("gateway: %s is not set; SSO callbacks use the request's own host", EnvPublicURL)
+	}
+	logger.Info("gateway: auth layer installed")
+	return h, nil
+}
+
+// swapMCPExecutor points upstream's internal MCP tool execution at the new
+// root handler, so tool calls pass through the auth layer. Until it
+// succeeds, tool calls reach upstream's setup lock without our mark and are
+// refused (fail closed). Upstream's own reloads keep the swapped executor.
+func swapMCPExecutor(ctx context.Context, s *upstream.BifrostHTTPServer, root fasthttp.RequestHandler, logger schemas.Logger) {
+	if s.BifrostMCP == nil {
+		return
+	}
+	exec := handlers.NewBifrostMCPExecutor(root, s.Server.MaxRequestBodySize, s.Server.ReadBufferSize)
+	delay := 5 * time.Second
+	warned := false
+	for {
+		opts := s.BifrostMCP.Options()
+		opts.ExecClient = exec.Client
+		err := s.BifrostMCP.Reload(ctx, opts)
+		if err == nil && s.BifrostMCP.Options().ExecClient == exec.Client {
+			logger.Info("gateway: internal MCP tool calls now pass through the auth layer")
+			return
+		}
+		// Upstream's internal MCP server only runs once bifrost_url is set; until
+		// then there is nothing to protect, so warn once and retry quietly.
+		if !warned {
+			logger.Warn("gateway: internal MCP tool calls not re-pointed yet (they are refused until then): %v", err)
+			warned = true
+		} else {
+			logger.Debug("gateway: internal MCP tool calls still not re-pointed: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		if delay < time.Hour {
+			delay *= 2
+		}
+	}
+}
