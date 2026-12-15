@@ -4,6 +4,46 @@ Newest entry first. Each agent adds an entry before it stops.
 
 ---
 
+## 2026-12-16: agent session 1, update 6 (P0 done; custom guardrails designed)
+
+**P0** is on `claude/gateway-fork` @ `8f72be4d2`. A review subagent is
+running; its fixes come next.
+
+- **Gateway build:** `gateway/` module plus `cmd/gateway` (no behaviour
+  change); 91 UI stubs (`scripts/ui-stubs.mjs`); `build.sh`, `smoke.sh`,
+  `NOTICE`, CI.
+- **Verified:** upstream and the gateway answer 7 routes identically; the
+  enterprise-linked dashboard builds and type-checks; `go vet` is clean; no
+  upstream file changed.
+
+**Findings to carry forward:**
+
+- **Enterprise UI mode.** Linking `ui/app/enterprise` puts the dashboard in
+  enterprise mode (`IS_ENTERPRISE`, used in 26 files). So
+  `GATEWAY_ENTERPRISE_UI=1` stays off until P1 flips the backend flag.
+- **Building upstream itself.** The upstream binary only builds with a
+  local `go.work` at this commit; its published framework module lacks new
+  packages. The gateway uses `replace` and is unaffected.
+- **Offline boot.** At first boot, upstream fetches pricing from its website,
+  which this sandbox blocks. Point `framework.pricing.pricing_url` and
+  `model_parameters_url` at `file://` fixtures in
+  `framework/modelcatalog/datasheet/testdata/` (smoke.sh does).
+- **Branding.** The dashboard still shows the upstream name and logo on the
+  login and setup screens. Rebranding goes in **P1**, through
+  `ShellRewriter` and the `components/branding/*` stubs. Check how far
+  i18n strings carry the name; edits to upstream locale files would break
+  the add-only rule, so prefer an i18n resource override from
+  `gateway/ui/lib/i18n/resources.ts`.
+- **Node.** The UI's `.nvmrc` asks for 26; Node 22 builds fine locally. CI
+  uses `.nvmrc`.
+
+**New requirement (decision 15):** custom code guardrails. Designed by a
+fresh subagent (`research/07-custom-guardrails.md`); added as phase **P4b**.
+
+**Next:** apply the P0 review findings, then **P1**.
+
+---
+
 ## 2026-12-16: agent session 1, update 5 (plan approved)
 
 - The implementation plan is approved: `plan/IMPLEMENTATION_PLAN.md`. The

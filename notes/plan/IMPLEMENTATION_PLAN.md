@@ -5,17 +5,22 @@
 Tick a box when its step is committed and pushed on `claude/gateway-fork`.
 A resumed session continues from the first unchecked box.
 
+Standing rules: run a review subagent after each phase and fix its findings
+before ticking the phase (decision 14). When unsure about the way forward,
+ask a fresh Opus subagent and follow it (decision 13).
+
 - [x] Step 0: wake-up prompt updated; plan saved here
-- [ ] P0.1 `gateway/` module and `cmd/gateway/main.go` (no enterprise flag)
-- [ ] P0.2 `gateway/ui/` re-export stubs + `gateway/scripts/build.sh`
-- [ ] P0.3 `NOTICE`, gateway `.gitignore`
-- [ ] P0.4 `.github/workflows/gateway-ci.yml`
-- [ ] P0 verify: both binaries start, same responses, UI loads
-- [ ] P1 identity (steps 1–5 + verify)
+- [x] P0.1 `gateway/` module and `cmd/gateway/main.go` (no enterprise flag)
+- [x] P0.2 `gateway/ui/` re-export stubs + `gateway/scripts/build.sh`
+- [x] P0.3 `NOTICE`, gateway `.gitignore`
+- [x] P0.4 `.github/workflows/gateway-ci.yml`
+- [x] P0 verify: both binaries start, same responses, UI loads (review subagent pending)
+- [ ] P1 identity (steps 1–5 + verify; also rebrand the dashboard: name/logo via `ShellRewriter` and the branding stubs, see handoff)
 - [ ] P2a org hierarchy, RBAC, DAC (steps 1–6 + verify)
 - [ ] P2b access profiles (steps 1–4 + verify)
 - [ ] P3 audit (steps 1–4 + verify)
-- [ ] P4 regex guardrails (steps 1–4 + verify)
+- [ ] P4 regex guardrails (steps 1–4 + verify; plugin built on the `Evaluator` interface, see 07 §9)
+- [ ] P4b custom code guardrails: `webhook` profiles + `guardrail.v1` (`research/07-custom-guardrails.md` §9)
 
 ---
 
