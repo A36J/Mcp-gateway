@@ -32,6 +32,8 @@ jobs:
           fi
       - name: No upstream product name in gateway user-facing text
         run: gateway/scripts/check-names.sh
+      - name: Shared dependencies pinned to upstream's versions
+        run: gateway/scripts/check-deps.sh
 
   build:
     runs-on: ubuntu-latest
