@@ -86,7 +86,7 @@ All of it is **add-only** on the fork. Upstream files stay unchanged.
 
    So our UI source lives in `gateway/ui/`, and our build script symlinks it
    in each time.
-4. **Setting `BifrostContextKeyIsEnterprise` on the `Bootstrap` ctx does
+4. **[SUPERSEDED by decision 16 / `research/08-auth-integration.md`: never set the flag; wrap the router instead]** **Setting `BifrostContextKeyIsEnterprise` on the `Bootstrap` ctx does
    more than flip a flag** (`server/server.go:4097,4168`;
    `server/plugins.go:330,351`). It **removes**:
    - OSS API auth (setup lock and `APIMiddleware`)

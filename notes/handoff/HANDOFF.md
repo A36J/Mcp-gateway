@@ -42,7 +42,7 @@ fresh subagent (`research/07-custom-guardrails.md`); added as phase **P4b**.
 
 **P0 review:** done; all findings fixed in `fbb8e6749` (smoke false passes, CI path filter, name check, build flags, stubs, NOTICE). Smoke test identical on SQLite and Postgres.
 
-**Next:** **P1** is in progress. The sign-in decision logic is written and tested (`gateway/internal/identity`), the identity models are in progress (`gateway/internal/store`), and the auth-integration approach is with a subagent.
+**Next:** **P1** is in progress. The sign-in decision logic is written and tested (`gateway/internal/identity`), the identity and RBAC tables and migrations are written and tested (SQLite + Postgres), commit `36cf46daa`. The auth integration is decided (decision 16, `research/08-auth-integration.md`). **Next in P1:** the OIDC client (generic + Keycloak), sessions, API keys, local admin, then `internal/gwauth` per 08.
 
 ---
 
