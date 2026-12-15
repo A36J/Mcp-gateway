@@ -1,0 +1,508 @@
+package gwauth
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/A36J/Mcp-gateway/gateway/internal/identity"
+	"github.com/A36J/Mcp-gateway/gateway/internal/identity/oidc"
+	"github.com/A36J/Mcp-gateway/gateway/internal/store"
+	"github.com/google/uuid"
+	"github.com/valyala/fasthttp"
+	"gorm.io/gorm"
+)
+
+// adminRoute is an authenticated gateway endpoint. Until RBAC (P2a) replaces
+// the check, only the Admin role and the break-glass admin may use the
+// identity endpoints; API keys are per user.
+type adminRoute func(ctx *fasthttp.RequestCtx, p *Principal, params []string)
+
+// gwRoutes match "METHOD /api/gw/..." patterns where "{}" is one path
+// segment.
+type gwRoute struct {
+	method  string
+	pattern []string
+	admin   bool
+	fn      adminRoute
+}
+
+func (h *Handler) gwRoutes() []gwRoute {
+	r := func(method, path string, admin bool, fn adminRoute) gwRoute {
+		return gwRoute{method: method, pattern: strings.Split(strings.Trim(path, "/"), "/"), admin: admin, fn: fn}
+	}
+	return []gwRoute{
+		r("GET", "/api/gw/identity-providers", true, h.listProviders),
+		r("POST", "/api/gw/identity-providers", true, h.createProvider),
+		r("PUT", "/api/gw/identity-providers/{}", true, h.updateProvider),
+		r("DELETE", "/api/gw/identity-providers/{}", true, h.deleteProvider),
+		r("POST", "/api/gw/identity-providers/{}/verify", true, h.verifyProvider),
+		r("GET", "/api/gw/identity-providers/{}/rules", true, h.listRules),
+		r("PUT", "/api/gw/identity-providers/{}/rules", true, h.replaceRules),
+		r("GET", "/api/gw/users", true, h.listUsers),
+		r("GET", "/api/gw/api-keys", false, h.listAPIKeys),
+		r("POST", "/api/gw/api-keys", false, h.createAPIKey),
+		r("DELETE", "/api/gw/api-keys/{}", false, h.revokeAPIKey),
+	}
+}
+
+// serveGW dispatches /api/gw/* routes after authentication. It reports
+// whether the path belongs to one of them.
+func (h *Handler) serveGW(ctx *fasthttp.RequestCtx, p *Principal, method, path string) bool {
+	if !strings.HasPrefix(path, "/api/gw/") {
+		return false
+	}
+	segs := strings.Split(strings.Trim(path, "/"), "/")
+	for _, rt := range h.gwRoutes() {
+		params, ok := matchRoute(rt.pattern, segs)
+		if !ok || rt.method != method {
+			continue
+		}
+		if rt.admin && !h.isAdmin(p) {
+			sendError(ctx, fasthttp.StatusForbidden, "this needs the Admin role")
+			return true
+		}
+		rt.fn(ctx, p, params)
+		return true
+	}
+	sendError(ctx, fasthttp.StatusNotFound, "not found")
+	return true
+}
+
+func matchRoute(pattern, segs []string) ([]string, bool) {
+	if len(pattern) != len(segs) {
+		return nil, false
+	}
+	var params []string
+	for i, p := range pattern {
+		if p == "{}" {
+			if segs[i] == "" {
+				return nil, false
+			}
+			v, err := url.PathUnescape(segs[i])
+			if err != nil {
+				return nil, false
+			}
+			params = append(params, v)
+		} else if p != segs[i] {
+			return nil, false
+		}
+	}
+	return params, true
+}
+
+func (h *Handler) isAdmin(p *Principal) bool {
+	if p.IsLocalAdmin() {
+		return true
+	}
+	var role store.Role
+	return p.RoleID != 0 && h.Accounts.DB.First(&role, "id = ? AND name = ? AND is_system = ?", p.RoleID, store.RoleAdmin, true).Error == nil
+}
+
+func (h *Handler) db() *gorm.DB { return h.Accounts.DB }
+
+// providerView is a provider as the API shows it: never the client secret.
+type providerView struct {
+	ID                        string `json:"id"`
+	Name                      string `json:"name"`
+	Type                      string `json:"type"`
+	Enabled                   bool   `json:"enabled"`
+	IssuerURL                 string `json:"issuer_url,omitempty"`
+	ServerURL                 string `json:"server_url,omitempty"`
+	Realm                     string `json:"realm,omitempty"`
+	ClientID                  string `json:"client_id"`
+	ClientSecretSet           bool   `json:"client_secret_set"`
+	Audience                  string `json:"audience,omitempty"`
+	Scopes                    string `json:"scopes,omitempty"`
+	TokenSource               string `json:"token_source"`
+	UserIDClaim               string `json:"user_id_claim"`
+	EmailClaim                string `json:"email_claim"`
+	NameClaim                 string `json:"name_claim"`
+	RoleClaim                 string `json:"role_claim,omitempty"`
+	RoleResolution            string `json:"role_resolution"`
+	MinSessionDurationSeconds int    `json:"min_session_duration_seconds"`
+	CallbackURL               string `json:"callback_url"`
+}
+
+func (h *Handler) view(ctx *fasthttp.RequestCtx, r store.IdentityProvider) providerView {
+	return providerView{
+		ID: r.ID, Name: r.Name, Type: r.Type, Enabled: r.Enabled, IssuerURL: r.IssuerURL, ServerURL: r.ServerURL,
+		Realm: r.Realm, ClientID: r.ClientID, ClientSecretSet: r.ClientSecretEnc != "", Audience: r.Audience,
+		Scopes: r.Scopes, TokenSource: r.TokenSource, UserIDClaim: r.UserIDClaim, EmailClaim: r.EmailClaim,
+		NameClaim: r.NameClaim, RoleClaim: r.RoleClaim, RoleResolution: r.RoleResolution,
+		MinSessionDurationSeconds: r.MinSessionDurationSeconds, CallbackURL: h.callbackURL(ctx),
+	}
+}
+
+func (h *Handler) listProviders(ctx *fasthttp.RequestCtx, _ *Principal, _ []string) {
+	var rows []store.IdentityProvider
+	h.db().Order("name").Find(&rows)
+	out := make([]providerView, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, h.view(ctx, r))
+	}
+	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"providers": out})
+}
+
+// providerInput is the create/update body. ClientSecret is write-only: an
+// update without it keeps the stored secret.
+type providerInput struct {
+	Name                      string  `json:"name"`
+	Type                      string  `json:"type"`
+	Enabled                   *bool   `json:"enabled"`
+	IssuerURL                 string  `json:"issuer_url"`
+	ServerURL                 string  `json:"server_url"`
+	Realm                     string  `json:"realm"`
+	ClientID                  string  `json:"client_id"`
+	ClientSecret              *string `json:"client_secret"`
+	Audience                  string  `json:"audience"`
+	Scopes                    string  `json:"scopes"`
+	TokenSource               string  `json:"token_source"`
+	UserIDClaim               string  `json:"user_id_claim"`
+	EmailClaim                string  `json:"email_claim"`
+	NameClaim                 string  `json:"name_claim"`
+	RoleClaim                 string  `json:"role_claim"`
+	RoleResolution            string  `json:"role_resolution"`
+	MinSessionDurationSeconds int     `json:"min_session_duration_seconds"`
+}
+
+func (in providerInput) apply(r *store.IdentityProvider) error {
+	r.Name, r.Type = strings.TrimSpace(in.Name), in.Type
+	r.IssuerURL, r.ServerURL, r.Realm = strings.TrimRight(in.IssuerURL, "/"), strings.TrimRight(in.ServerURL, "/"), in.Realm
+	r.ClientID, r.Audience, r.Scopes = in.ClientID, in.Audience, in.Scopes
+	r.TokenSource = firstNonEmpty(in.TokenSource, map[bool]string{true: oidc.SourceAccessToken, false: oidc.SourceIDToken}[in.Type == oidc.TypeKeycloak])
+	r.UserIDClaim = firstNonEmpty(in.UserIDClaim, "sub")
+	r.EmailClaim = firstNonEmpty(in.EmailClaim, "email")
+	r.NameClaim = firstNonEmpty(in.NameClaim, "name")
+	r.RoleClaim = in.RoleClaim
+	r.RoleResolution = firstNonEmpty(in.RoleResolution, string(identity.ResolveHighestPermissionCount))
+	r.MinSessionDurationSeconds = in.MinSessionDurationSeconds
+	if r.MinSessionDurationSeconds == 0 {
+		r.MinSessionDurationSeconds = 1800
+	}
+	if in.Enabled != nil {
+		r.Enabled = *in.Enabled
+	}
+	if in.ClientSecret != nil {
+		sealed, err := store.SealSecret(*in.ClientSecret)
+		if err != nil {
+			return err
+		}
+		r.ClientSecretEnc = sealed
+	}
+	return validateProvider(*r)
+}
+
+func validateProvider(r store.IdentityProvider) error {
+	switch {
+	case r.Name == "":
+		return errors.New("name is required")
+	case r.ClientID == "":
+		return errors.New("client_id is required")
+	case r.Type != oidc.TypeGeneric && r.Type != oidc.TypeKeycloak:
+		return errors.New("type must be generic or keycloak")
+	case r.TokenSource != oidc.SourceIDToken && r.TokenSource != oidc.SourceAccessToken:
+		return errors.New("token_source must be id_token or access_token")
+	case r.RoleResolution != string(identity.ResolveHighestPermissionCount) && r.RoleResolution != string(identity.ResolveOrder):
+		return errors.New("role_resolution must be highest_permission_count or order")
+	case r.MinSessionDurationSeconds < 300 || r.MinSessionDurationSeconds > 7*24*3600:
+		return errors.New("min_session_duration_seconds must be between 300 and 604800")
+	}
+	issuer, err := ConfigFromRow(r, "", "").Issuer()
+	if err != nil {
+		return err
+	}
+	return checkIssuerURL(issuer)
+}
+
+// checkIssuerURL requires https, except for a provider on this machine.
+func checkIssuerURL(issuer string) error {
+	u, err := url.Parse(issuer)
+	if err != nil || u.Host == "" {
+		return errors.New("issuer URL is not a valid URL")
+	}
+	if u.Scheme == "https" {
+		return nil
+	}
+	if u.Scheme == "http" {
+		if ip := net.ParseIP(u.Hostname()); (ip != nil && ip.IsLoopback()) || u.Hostname() == "localhost" {
+			return nil
+		}
+	}
+	return errors.New("the identity provider must use https")
+}
+
+func readJSON(ctx *fasthttp.RequestCtx, v any) bool {
+	if err := json.Unmarshal(ctx.PostBody(), v); err != nil {
+		sendError(ctx, fasthttp.StatusBadRequest, "invalid JSON body")
+		return false
+	}
+	return true
+}
+
+// enableOnly keeps one enabled provider: enabling one disables the others.
+func enableOnly(tx *gorm.DB, r store.IdentityProvider) error {
+	if !r.Enabled {
+		return nil
+	}
+	return tx.Model(&store.IdentityProvider{}).Where("id <> ? AND enabled = ?", r.ID, true).Update("enabled", false).Error
+}
+
+func (h *Handler) createProvider(ctx *fasthttp.RequestCtx, p *Principal, _ []string) {
+	var in providerInput
+	if !readJSON(ctx, &in) {
+		return
+	}
+	r := store.IdentityProvider{ID: uuid.NewString(), CreatedBy: &p.User.ID}
+	if err := in.apply(&r); err != nil {
+		sendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	err := h.db().Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&r).Error; err != nil {
+			return err
+		}
+		return enableOnly(tx, r)
+	})
+	if err != nil {
+		sendError(ctx, fasthttp.StatusConflict, "could not save the provider (is the name taken?)")
+		return
+	}
+	h.invalidateProviders()
+	writeJSON(ctx, fasthttp.StatusCreated, h.view(ctx, r))
+}
+
+func (h *Handler) updateProvider(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+	var r store.IdentityProvider
+	if h.db().First(&r, "id = ?", params[0]).Error != nil {
+		sendError(ctx, fasthttp.StatusNotFound, "provider not found")
+		return
+	}
+	var in providerInput
+	if !readJSON(ctx, &in) {
+		return
+	}
+	if err := in.apply(&r); err != nil {
+		sendError(ctx, fasthttp.StatusBadRequest, err.Error())
+		return
+	}
+	err := h.db().Transaction(func(tx *gorm.DB) error {
+		if err := tx.Save(&r).Error; err != nil {
+			return err
+		}
+		return enableOnly(tx, r)
+	})
+	if err != nil {
+		sendError(ctx, fasthttp.StatusConflict, "could not save the provider")
+		return
+	}
+	h.invalidateProviders()
+	writeJSON(ctx, fasthttp.StatusOK, h.view(ctx, r))
+}
+
+func (h *Handler) deleteProvider(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+	err := h.db().Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("provider_id = ?", params[0]).Delete(&store.MappingRule{}).Error; err != nil {
+			return err
+		}
+		res := tx.Delete(&store.IdentityProvider{}, "id = ?", params[0])
+		if res.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+		return res.Error
+	})
+	if err != nil {
+		sendError(ctx, fasthttp.StatusNotFound, "provider not found")
+		return
+	}
+	h.invalidateProviders()
+	ctx.SetStatusCode(fasthttp.StatusNoContent)
+}
+
+// verifyProvider checks the provider can be discovered with its settings.
+func (h *Handler) verifyProvider(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+	var r store.IdentityProvider
+	if h.db().First(&r, "id = ?", params[0]).Error != nil {
+		sendError(ctx, fasthttp.StatusNotFound, "provider not found")
+		return
+	}
+	secret, err := store.OpenSecret(r.ClientSecretEnc)
+	if err != nil {
+		sendError(ctx, fasthttp.StatusInternalServerError, "stored client secret can't be read")
+		return
+	}
+	reqCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if _, err := oidc.New(reqCtx, ConfigFromRow(r, secret, h.callbackURL(ctx)), nil); err != nil {
+		writeJSON(ctx, fasthttp.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"ok": true})
+}
+
+func (h *Handler) invalidateProviders() {
+	if reg, ok := h.Providers.(*Registry); ok {
+		reg.Invalidate()
+	}
+}
+
+type ruleView struct {
+	Kind      string `json:"kind"`
+	Attribute string `json:"attribute"`
+	Operator  string `json:"operator"`
+	Value     string `json:"value"`
+	Target    string `json:"target"`
+}
+
+func (h *Handler) listRules(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+	var rows []store.MappingRule
+	h.db().Where("provider_id = ?", params[0]).Order("position").Find(&rows)
+	out := make([]ruleView, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, ruleView{Kind: r.Kind, Attribute: r.Attribute, Operator: r.Operator, Value: r.Value, Target: r.Target})
+	}
+	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"rules": out})
+}
+
+// replaceRules replaces a provider's mapping rules; list order is position.
+// Role rules must name a role that exists.
+func (h *Handler) replaceRules(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+	var r store.IdentityProvider
+	if h.db().First(&r, "id = ?", params[0]).Error != nil {
+		sendError(ctx, fasthttp.StatusNotFound, "provider not found")
+		return
+	}
+	var body struct {
+		Rules []ruleView `json:"rules"`
+	}
+	if !readJSON(ctx, &body) {
+		return
+	}
+	rows := make([]store.MappingRule, 0, len(body.Rules))
+	for i, in := range body.Rules {
+		kind := identity.RuleKind(in.Kind)
+		switch {
+		case kind != identity.KindRole && kind != identity.KindTeam && kind != identity.KindBusinessUnit && kind != identity.KindAccessProfile:
+			sendError(ctx, fasthttp.StatusBadRequest, "rule "+strconv.Itoa(i)+": kind must be role, team, business_unit or access_profile")
+			return
+		case !identity.Operator(firstNonEmpty(in.Operator, "equals")).Valid():
+			sendError(ctx, fasthttp.StatusBadRequest, "rule "+strconv.Itoa(i)+": operator must be equals, contains or any")
+			return
+		case strings.TrimSpace(in.Attribute) == "" || strings.TrimSpace(in.Target) == "":
+			sendError(ctx, fasthttp.StatusBadRequest, "rule "+strconv.Itoa(i)+": attribute and target are required")
+			return
+		}
+		if kind == identity.KindRole {
+			var n int64
+			h.db().Model(&store.Role{}).Where("LOWER(name) = ?", strings.ToLower(in.Target)).Count(&n)
+			if n == 0 {
+				sendError(ctx, fasthttp.StatusBadRequest, "rule "+strconv.Itoa(i)+": role "+in.Target+" does not exist")
+				return
+			}
+		}
+		rows = append(rows, store.MappingRule{ID: uuid.NewString(), ProviderID: r.ID, Kind: in.Kind, Position: i,
+			Attribute: strings.TrimSpace(in.Attribute), Operator: firstNonEmpty(in.Operator, "equals"), Value: in.Value, Target: strings.TrimSpace(in.Target)})
+	}
+	err := h.db().Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("provider_id = ?", r.ID).Delete(&store.MappingRule{}).Error; err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return nil
+		}
+		return tx.Create(&rows).Error
+	})
+	if err != nil {
+		sendError(ctx, fasthttp.StatusInternalServerError, "could not save the rules")
+		return
+	}
+	h.listRules(ctx, nil, params)
+}
+
+func (h *Handler) listUsers(ctx *fasthttp.RequestCtx, _ *Principal, _ []string) {
+	type row struct {
+		ID           string     `json:"id"`
+		Email        string     `json:"email"`
+		Name         string     `json:"name"`
+		RoleID       *uint      `json:"role_id"`
+		Role         string     `json:"role"`
+		Status       string     `json:"status"`
+		IsLocalAdmin bool       `json:"is_local_admin"`
+		LastLoginAt  *time.Time `json:"last_login_at"`
+	}
+	var rows []row
+	h.db().Table("gw_users u").
+		Select("u.id, u.email, u.name, u.role_id, r.name AS role, u.status, u.is_local_admin, u.last_login_at").
+		Joins("LEFT JOIN gw_roles r ON r.id = u.role_id").Order("u.email").Scan(&rows)
+	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"users": rows, "count": len(rows)})
+}
+
+type apiKeyView struct {
+	ID         string     `json:"id"`
+	Name       string     `json:"name"`
+	Prefix     string     `json:"prefix"`
+	OwnerID    string     `json:"owner_user_id"`
+	ExpiresAt  *time.Time `json:"expires_at"`
+	LastUsedAt *time.Time `json:"last_used_at"`
+	RevokedAt  *time.Time `json:"revoked_at"`
+	CreatedAt  time.Time  `json:"created_at"`
+}
+
+// listAPIKeys lists the caller's keys; an admin sees every key.
+func (h *Handler) listAPIKeys(ctx *fasthttp.RequestCtx, p *Principal, _ []string) {
+	q := h.db().Order("created_at DESC")
+	if !h.isAdmin(p) {
+		q = q.Where("owner_user_id = ?", p.User.ID)
+	}
+	var rows []store.APIKey
+	q.Find(&rows)
+	out := make([]apiKeyView, 0, len(rows))
+	for _, k := range rows {
+		out = append(out, apiKeyView{ID: k.ID, Name: k.Name, Prefix: k.KeyPrefix, OwnerID: k.OwnerUserID,
+			ExpiresAt: k.ExpiresAt, LastUsedAt: k.LastUsedAt, RevokedAt: k.RevokedAt, CreatedAt: k.CreatedAt})
+	}
+	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"api_keys": out})
+}
+
+// createAPIKey issues a key owned by the caller. The raw key is returned once.
+func (h *Handler) createAPIKey(ctx *fasthttp.RequestCtx, p *Principal, _ []string) {
+	if p.Kind == CredAPIKey {
+		sendError(ctx, fasthttp.StatusForbidden, "an API key can't create API keys")
+		return
+	}
+	var body struct {
+		Name      string     `json:"name"`
+		ExpiresAt *time.Time `json:"expires_at"`
+	}
+	if !readJSON(ctx, &body) {
+		return
+	}
+	if strings.TrimSpace(body.Name) == "" {
+		sendError(ctx, fasthttp.StatusBadRequest, "name is required")
+		return
+	}
+	raw, key, err := h.Accounts.CreateAPIKey(context.Background(), p.User.ID, strings.TrimSpace(body.Name), body.ExpiresAt)
+	if err != nil {
+		sendError(ctx, fasthttp.StatusInternalServerError, "could not create the key")
+		return
+	}
+	writeJSON(ctx, fasthttp.StatusCreated, map[string]any{"id": key.ID, "name": key.Name, "key": raw, "expires_at": key.ExpiresAt})
+}
+
+func (h *Handler) revokeAPIKey(ctx *fasthttp.RequestCtx, p *Principal, params []string) {
+	var key store.APIKey
+	if h.db().First(&key, "id = ?", params[0]).Error != nil || (key.OwnerUserID != p.User.ID && !h.isAdmin(p)) {
+		sendError(ctx, fasthttp.StatusNotFound, "key not found")
+		return
+	}
+	if err := h.Accounts.RevokeAPIKey(context.Background(), key.ID); err != nil {
+		sendError(ctx, fasthttp.StatusInternalServerError, "could not revoke the key")
+		return
+	}
+	ctx.SetStatusCode(fasthttp.StatusNoContent)
+}

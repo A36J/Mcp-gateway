@@ -117,6 +117,9 @@ func (h *Handler) Wrap(next fasthttp.RequestHandler) fasthttp.RequestHandler {
 					return
 				}
 			}
+			if h.serveGW(ctx, p, method, path) {
+				return
+			}
 			next(ctx)
 		case isManagement(path):
 			next(ctx) // public upstream /api route
