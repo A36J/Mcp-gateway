@@ -14,7 +14,7 @@ ask a fresh Opus subagent and follow it (decision 13).
 - [x] P0.2 `gateway/ui/` re-export stubs + `gateway/scripts/build.sh`
 - [x] P0.3 `NOTICE`, gateway `.gitignore`
 - [x] P0.4 `.github/workflows/gateway-ci.yml`
-- [x] P0 verify: both binaries start, same responses, UI loads (review subagent pending)
+- [x] P0 verify: both binaries start, same responses, UI loads; reviewed, fixes in `fbb8e6749`
 - [ ] P1 identity (steps 1–5 + verify; also rebrand the dashboard: name/logo via `ShellRewriter` and the branding stubs, see handoff)
 - [ ] P2a org hierarchy, RBAC, DAC (steps 1–6 + verify)
 - [ ] P2b access profiles (steps 1–4 + verify)
@@ -320,7 +320,9 @@ through the chain; event-name coverage for CRUD routes; export formats.
 - `git diff fa9d850 -- ':!gateway' ':!NOTICE' ':!GATEWAY_FORK.md' ':!.github/workflows/gateway-ci.yml'`
   must be **empty**. That proves no upstream file was edited. Any
   exception goes in `GATEWAY_FORK.md`.
-- `GOTOOLCHAIN=go1.27.4 go build ./...` and `go test ./...` in `gateway/`.
+- `GOTOOLCHAIN=go1.27.4 GOWORK=off go build ./...` and `go test ./...` in
+  `gateway/` (`GOWORK=off`: a local root `go.work`, used to build upstream,
+  must not leak into the gateway build).
   The upstream build stays green.
 - No upstream product name in new user-facing strings (grep check in CI).
 - Before stopping, or near the usage limit: commit, push

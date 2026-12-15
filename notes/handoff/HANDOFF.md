@@ -40,7 +40,9 @@ running; its fixes come next.
 **New requirement (decision 15):** custom code guardrails. Designed by a
 fresh subagent (`research/07-custom-guardrails.md`); added as phase **P4b**.
 
-**Next:** apply the P0 review findings, then **P1**.
+**P0 review:** done; all findings fixed in `fbb8e6749` (smoke false passes, CI path filter, name check, build flags, stubs, NOTICE). Smoke test identical on SQLite and Postgres.
+
+**Next:** **P1** is in progress. The sign-in decision logic is written and tested (`gateway/internal/identity`), the identity models are in progress (`gateway/internal/store`), and the auth-integration approach is with a subagent.
 
 ---
 
