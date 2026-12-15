@@ -1,0 +1,73 @@
+# Handoff
+
+Newest entry first. Each agent adds an entry before it stops.
+
+---
+
+## 2026-12-15: agent session 1 (research)
+
+### Status
+
+- Research on SSO, RBAC, DAC, guardrails and audit logs is **done**:
+  `research/01-upstream-enterprise-spec.md`.
+- User decisions recorded: `decisions.md`.
+- Decision 1 was checked against the docs. Upstream's levels are **fixed**;
+  roles and profiles are extensible. See `research/02-…`. The tree design
+  is recommended and still **awaiting the user's confirmation**.
+- LiteLLM studied for access groups and regex guardrails: `research/03-…`.
+- Compliance rules written: `research/04-compliance.md`.
+- **No code written. The fork branch hasn't been created.**
+
+An earlier draft of 01 was also committed on branch `claude/busy-ride-48wraf`
+at `docs/bifrost-enterprise/RESEARCH.md`. That copy is superseded by this
+branch; ignore it.
+
+### Reproduce the sources
+
+Clone these into a scratch folder, never into the repo:
+
+```bash
+git clone https://github.com/maximhq/bifrost.git && git -C bifrost checkout fa9d850973929a63e50ee4515b23d0b9df1229b9
+git clone https://github.com/BerriAI/litellm.git && git -C litellm checkout b8de3d1474db57d36b2cf0e43b79af6f20cf1503
+```
+
+The litellm commit needs a full clone, or a shallow fetch of that commit.
+Don't open `litellm/litellm/enterprise/**`.
+
+Places to read in upstream:
+
+- Specs: `docs/enterprise/{rbac,data-access-control,teams-business-units-customers,access-profiles,how-identity-sync-works,user-provisioning,audit-logs,guardrails}.mdx` and `docs/enterprise/guardrails/{redaction,custom-regex}.mdx`
+- API contract: diff `docs/openapi/openapi.json` against `openapi-oss.json`. 118 enterprise-only paths
+- Go extension points: `transports/bifrost-http/server/server.go` (exported resolver fields, `RegisterAPIRoutes`), `framework/queryscope`, `framework/storehooks`, `framework/grant`, `transports/bifrost-http/lib/auditchange.go`, `core/schemas/bifrost.go` (context keys `…IsEnterprise`, `…QueryScope`, `…Guardrail*`, `…RedactionData`)
+- UI extension point: `ui/vite.config.mts` (`@enterprise` alias), `ui/app/_fallbacks/enterprise/**` (91 stub files = the contract)
+
+### Proposed phase plan (updated for the decisions)
+
+| Phase | Content |
+| --- | --- |
+| P0 | Fork branch: import upstream unchanged. Add a gateway module with its own `main` wrapping the upstream server. Add `ui/app/enterprise/` re-exporting the fallbacks. CI builds the OSS and the gateway variants |
+| P1 Identity | users, sessions, generic OIDC login, attribute memory, role mapping and refusal rules, admin API keys, `/me`, local-admin break-glass. Then Keycloak *or* Entra |
+| P2a Org + RBAC + DAC | typed org-unit tree (if confirmed) and memberships with sources; role and permission catalogue; route→permission middleware; DAC through `QueryScope`; upstream-compatible team, BU and customer routes; view-as |
+| P2b Access profiles | upstream semantics plus LiteLLM's access-group resource arrays and trusted-root IdP rules; budget templates, per-user and per-unit instances; charging up the tree |
+| P3 Audit | consume `RecordAuditChange`; HMAC signing and key rotation; hash chain; list, detail, verify and export; retention; boot-settings diff |
+| P4 Guardrails (regex only) | rules (CEL) and regex profiles; prebuilt catalogue (RE2 rewrites for 8 patterns); block, redact and detect; redaction modes and Reveal; streaming holdback; monitor mode; fail-closed |
+| P5 | SCIM 2.0 and directory sync, if wanted (not in the decisions yet) |
+
+### Open items for the next agent or the user
+
+- **H-1:** confirm decision 1 (typed tree vs. upstream's 3 fixed levels).
+- **H-2:** naming of wire-level identifiers. Upstream uses `x-bf-*` headers,
+  `sk-bf-*` key prefixes and the `bifrost_config` body field. Do we keep
+  them for client compatibility (functional identifiers) or rename them
+  (stricter reading of decision 7)? Needs the user's call.
+- **H-3:** Keycloak or Entra as the second identity provider.
+- **H-4:** is SCIM in v1 scope? The decisions only mention OIDC.
+- **H-5:** the user should confirm the contract and NDA question in
+  `research/04-compliance.md`.
+- **H-6:** research gap: upstream's guardrail rule and profile API isn't in
+  its OpenAPI, so the shapes come from the docs (01 §7.3). Write a full
+  request and response spec before P4.
+- **H-7:** research gap: an ER diagram and DB schema for the gateway's
+  tables (org units, closure table, memberships, roles and permissions,
+  profiles and budgets, audit events, guardrail rules and profiles). Good
+  next research task.
