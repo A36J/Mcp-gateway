@@ -1,0 +1,4 @@
+# Built dashboard, written by scripts/build.sh. Only the placeholder is kept,
+# so `go:embed all:ui` always has a directory to embed.
+/cmd/gateway/ui/*
+!/cmd/gateway/ui/.placeholder

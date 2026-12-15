@@ -1,0 +1,18 @@
+Gateway
+Copyright 2026 the gateway authors
+
+This product is a fork of an Apache-2.0 licensed open-source project:
+  github.com/maximhq/bifrost
+  Copyright 2025 H3 Labs Inc.
+  Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Files under gateway/, this NOTICE file, GATEWAY_FORK.md and
+.github/workflows/gateway-ci.yml were added by the gateway project. No other
+upstream file has been modified; any future exception is listed in
+GATEWAY_FORK.md.
+
+The upstream project's name and marks are not used to identify this product.
+The Apache License, Version 2.0 grants no trademark rights (section 6).
+
+Third-party notices for components added by the gateway project are listed
+below as they are added.

@@ -1,0 +1,2 @@
+// gateway-ui-stub: re-exports the upstream fallback until the gateway implements this module.
+export * from "@/app/_fallbacks/enterprise/lib/registrations/liveNotices";

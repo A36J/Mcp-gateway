@@ -5,8 +5,22 @@ project `github.com/maximhq/bifrost`.
 
 - **Base:** upstream commit `fa9d850973929a63e50ee4515b23d0b9df1229b9`
   (branch `dev`, 2026-12-15), imported unchanged with its full history.
-- **This file is the only addition so far.** No upstream file has been
-  modified.
+- **No upstream file has been modified.** The gateway's additions are:
+  - `gateway/`: the gateway's Go module (`cmd/gateway`), its dashboard
+    modules (`ui/`), and build, smoke-test and UI-contract scripts
+    (`scripts/`). `gateway/UPSTREAM_BASE` holds the upstream commit we're on.
+  - `NOTICE`, this file, and `.github/workflows/gateway-ci.yml`.
+
+## Building
+
+```bash
+gateway/scripts/build.sh tmp/gateway          # dashboard + binary (needs Node, Go 1.27.4 via GOTOOLCHAIN)
+gateway/scripts/smoke.sh tmp/upstream tmp/gateway
+```
+
+`GATEWAY_ENTERPRISE_UI=1` builds the dashboard with `gateway/ui` linked in as
+`ui/app/enterprise`. That switches the dashboard into enterprise mode, so
+it's off until the backend runs in enterprise mode (plan step P1).
 
 ## Plan
 
@@ -54,4 +68,5 @@ git fetch upstream dev
 git merge upstream/dev   # history is shared, so this is an ordinary merge
 ```
 
-Record the new upstream base commit in this file after each merge.
+Record the new upstream base commit in `gateway/UPSTREAM_BASE` after each
+merge, then run `node gateway/scripts/ui-stubs.mjs` and the smoke test.

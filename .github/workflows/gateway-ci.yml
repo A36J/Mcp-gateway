@@ -1,0 +1,82 @@
+# CI for the gateway layer. Upstream's own workflows are left as they are.
+name: gateway-ci
+
+on:
+  push:
+    branches: ["claude/gateway-fork"]
+  pull_request:
+    paths:
+      - "gateway/**"
+      - "NOTICE"
+      - "GATEWAY_FORK.md"
+      - ".github/workflows/gateway-ci.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  add-only:
+    # No upstream file may change, apart from the exceptions listed in GATEWAY_FORK.md.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Fetch the upstream base commit
+        run: git fetch --no-tags --depth=1 origin "$(cat gateway/UPSTREAM_BASE)"
+      - name: Upstream files are unchanged
+        run: |
+          base="$(cat gateway/UPSTREAM_BASE)"
+          changed="$(git diff --name-only "$base" HEAD -- . \
+            ':!gateway' ':!NOTICE' ':!GATEWAY_FORK.md' ':!.github/workflows/gateway-ci.yml')"
+          if [ -n "$changed" ]; then
+            echo "Upstream files changed (add-only rule, see GATEWAY_FORK.md):"
+            echo "$changed"
+            exit 1
+          fi
+      - name: No upstream product name in gateway UI text
+        run: |
+          # Implemented UI files only (stubs re-export upstream); import lines are exempt.
+          hits="$(grep -rniE 'bifrost' gateway/ui --include='*.ts' --include='*.tsx' -l \
+            | xargs -r grep -L 'gateway-ui-stub' \
+            | xargs -r grep -niE 'bifrost' | grep -viE '^\S+:[0-9]+:\s*(import|export) ' || true)"
+          if [ -n "$hits" ]; then
+            echo "$hits"
+            exit 1
+          fi
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version: "1.27.4"
+          cache-dependency-path: |
+            gateway/go.sum
+            transports/go.sum
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: ".nvmrc"
+      - name: UI contract covered
+        run: node gateway/scripts/ui-stubs.mjs --check
+      - name: Build the dashboard once (upstream UI)
+        run: cd ui && npm ci && npx vite build
+      - name: Build the upstream binary
+        # Upstream's unreleased packages only resolve through a local Go workspace
+        # (upstream's own `make build LOCAL=1` path). go.work is gitignored upstream.
+        run: |
+          go work init ./core ./framework ./transports $(for d in plugins/*/; do [ -f "$d/go.mod" ] && printf './%s ' "${d%/}"; done)
+          rm -rf transports/bifrost-http/ui && cp -r ui/out transports/bifrost-http/ui
+          cd transports/bifrost-http && CGO_ENABLED=1 go build -o ../../tmp/upstream .
+      - name: Build the gateway binary
+        run: |
+          rm -rf gateway/cmd/gateway/ui && cp -r ui/out gateway/cmd/gateway/ui
+          SKIP_UI=1 gateway/scripts/build.sh tmp/gateway
+      - name: Build the gateway enterprise dashboard
+        run: |
+          ln -s ../../gateway/ui ui/app/enterprise
+          cd ui && npx vite build && npm run typecheck
+      - name: Vet and test the gateway module
+        run: cd gateway && GOWORK=off go vet ./... && GOWORK=off go test ./...
+      - name: Smoke test both binaries
+        run: gateway/scripts/smoke.sh tmp/upstream tmp/gateway
