@@ -11,7 +11,9 @@ import (
 	"github.com/A36J/Mcp-gateway/gateway/internal/accounts"
 	"github.com/A36J/Mcp-gateway/gateway/internal/identity/oidc"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/temptoken"
 	"github.com/valyala/fasthttp"
 )
 
@@ -33,6 +35,14 @@ type Settings struct {
 	PublicURL string
 	// SecureCookies sets the Secure flag on the session cookie.
 	SecureCookies bool
+	// TempTokenAuth lets upstream's scoped temp tokens authorize the pages
+	// they were issued for (MCP per-user OAuth and headers pages).
+	TempTokenAuth bool
+}
+
+// TempTokens validates upstream's scoped temp tokens for a method and path.
+type TempTokens interface {
+	Validate(ctx context.Context, plaintext, method, path string) (*temptoken.ValidatedToken, error)
 }
 
 // Hook runs after a management request is authenticated (RBAC, DAC: P2a).
@@ -51,6 +61,8 @@ type Handler struct {
 	CloseWS func(sessionID string)
 	// Inference classifies non-/api routes; nil treats none as inference.
 	Inference *Classifier
+	// TempTokens validates upstream temp tokens; nil disables them.
+	TempTokens TempTokens
 	Hooks     []Hook
 
 	routes map[string]fasthttp.RequestHandler
@@ -108,6 +120,10 @@ func (h *Handler) Wrap(next fasthttp.RequestHandler) fasthttp.RequestHandler {
 		case isManagement(path) && !isPublicAPI(path):
 			p, status, msg := h.authenticateManagement(ctx)
 			if p == nil {
+				if status == fasthttp.StatusUnauthorized && h.tryTempToken(ctx, method, path) {
+					next(ctx)
+					return
+				}
 				sendError(ctx, status, msg)
 				return
 			}
@@ -127,6 +143,29 @@ func (h *Handler) Wrap(next fasthttp.RequestHandler) fasthttp.RequestHandler {
 			h.serveOther(ctx, method, path, next)
 		}
 	}
+}
+
+// tryTempToken accepts an upstream scoped temp token on a request that
+// carries no other credential, exactly as upstream's own fallback does: it
+// must be valid for this method and path, and its scope is stamped for the
+// handler, which checks it. It reports whether the request may continue.
+func (h *Handler) tryTempToken(ctx *fasthttp.RequestCtx, method, path string) bool {
+	token := string(ctx.Request.Header.Peek("X-Bifrost-Temp-Token"))
+	if token == "" || h.TempTokens == nil || !h.Settings().TempTokenAuth {
+		return false
+	}
+	if bearerToken(ctx) != "" || len(ctx.Request.Header.Cookie(SessionCookie)) > 0 {
+		return false // a presented credential that failed is not rescued by a temp token
+	}
+	v, err := h.TempTokens.Validate(ctx, token, method, path)
+	if err != nil || v == nil {
+		return false
+	}
+	ctx.SetUserValue(schemas.BifrostContextKeyTempTokenScope, v.Scope)
+	ctx.SetUserValue(schemas.BifrostContextKeyTempTokenResourceID, v.ResourceID)
+	// Let the request past upstream's setup lock; the handler enforces the scope.
+	ctx.SetUserValue(schemas.IsAPIKeyAuthContextKey, true)
+	return true
 }
 
 // scrubUpstreamCredentials removes upstream's own dashboard credentials from

@@ -55,6 +55,7 @@ func Install(ctx context.Context, s *upstream.BifrostHTTPServer, logger schemas.
 			out.EnforceInferenceAuth = cs.EnforceAuthOnInference
 			out.DualCredential = string(cs.DualCredentialConflictBehavior)
 			out.AllowedOrigins = cs.AllowedOrigins
+			out.TempTokenAuth = cs.MCPEnableTempTokenAuth
 		}
 		return out
 	}
@@ -65,6 +66,9 @@ func Install(ctx context.Context, s *upstream.BifrostHTTPServer, logger schemas.
 		h.CloseWS = s.WebSocketHandler.CloseSessionClients
 	}
 	h.Inference = NewClassifier(s.Router.List())
+	if s.TempTokens != nil {
+		h.TempTokens = s.TempTokens
+	}
 
 	// Our layer runs inside upstream's root handler (body limits, base path,
 	// security headers, CORS preflight, recovery), directly before the router.

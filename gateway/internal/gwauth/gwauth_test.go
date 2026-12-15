@@ -12,6 +12,7 @@ import (
 	"github.com/A36J/Mcp-gateway/gateway/internal/identity/oidctest"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/temptoken"
 	"github.com/valyala/fasthttp"
 	"gorm.io/driver/sqlite"
 	"gorm.io/gorm"
@@ -407,5 +408,34 @@ func TestSafeReturnPath(t *testing.T) {
 		if got := safeReturnPath(in); got != want {
 			t.Errorf("safeReturnPath(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+type fakeTempTokens map[string]string // token -> allowed "METHOD path"
+
+func (f fakeTempTokens) Validate(_ context.Context, tok, method, path string) (*temptoken.ValidatedToken, error) {
+	if f[tok] == method+" "+path {
+		return &temptoken.ValidatedToken{Scope: "mcp_oauth", ResourceID: "client-1"}, nil
+	}
+	return nil, temptoken.ErrTokenNotFound
+}
+
+func TestTempTokens(t *testing.T) {
+	e := newEnv(t)
+	e.h.TempTokens = fakeTempTokens{"tt": "GET /api/oauth/per-user/flow/1"}
+	hdr := map[string]string{"X-Bifrost-Temp-Token": "tt"}
+	if ctx := e.do("GET", "/api/oauth/per-user/flow/1", hdr, nil, ""); ctx.Response.StatusCode() != 401 {
+		t.Fatal("temp tokens must be off unless enabled")
+	}
+	e.settings.TempTokenAuth = true
+	e.do("GET", "/api/oauth/per-user/flow/1", hdr, nil, "")
+	if e.reached == nil || e.reached.UserValue(schemas.BifrostContextKeyTempTokenScope) != "mcp_oauth" {
+		t.Fatal("valid temp token refused or scope not stamped")
+	}
+	if ctx := e.do("GET", "/api/providers", hdr, nil, ""); ctx.Response.StatusCode() != 401 {
+		t.Fatal("temp token accepted outside its path")
+	}
+	if ctx := e.do("GET", "/api/oauth/per-user/flow/1", map[string]string{"X-Bifrost-Temp-Token": "tt", "Authorization": "Bearer bfst-bad"}, nil, ""); ctx.Response.StatusCode() != 401 {
+		t.Fatal("a failed credential must not be rescued by a temp token")
 	}
 }
