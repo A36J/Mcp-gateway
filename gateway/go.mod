@@ -5,6 +5,7 @@ go 1.27.4
 require (
 	github.com/coreos/go-oidc/v3 v3.12.0
 	github.com/go-jose/go-jose/v4 v4.1.6
+	github.com/google/uuid v1.6.0
 	github.com/maximhq/bifrost/core v1.20.0
 	github.com/maximhq/bifrost/framework v1.17.0
 	github.com/maximhq/bifrost/transports/v2 v2.0.0
@@ -115,7 +116,6 @@ require (
 	github.com/google/jsonschema-go v0.4.3 // indirect
 	github.com/google/pprof v0.0.0-20260802141513-ef3492d7dac3 // indirect
 	github.com/google/s2a-go v0.1.9 // indirect
-	github.com/google/uuid v1.6.0 // indirect
 	github.com/googleapis/enterprise-certificate-proxy v0.3.16 // indirect
 	github.com/googleapis/gax-go/v2 v2.22.0 // indirect
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.30.0 // indirect

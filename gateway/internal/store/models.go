@@ -67,6 +67,9 @@ type User struct {
 	Status                string  `gorm:"type:varchar(16);not null;default:'active'"` // active | disabled
 	IsServiceAccount      bool    `gorm:"not null;default:false"`
 	IsLocalAdmin          bool    `gorm:"not null;default:false"`
+	// PasswordHash is set only for the break-glass local admin
+	// (framework/encrypt.Hash: bcrypt, or PBKDF2 in FIPS mode).
+	PasswordHash string `gorm:"type:text"`
 	DisableContentLogging *bool
 	LastLoginAt           *time.Time
 	CreatedBy             *string `gorm:"type:varchar(64)"`

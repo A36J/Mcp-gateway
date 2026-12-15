@@ -35,6 +35,12 @@ func migrations() []*migrator.Migration {
 			},
 		},
 		{ID: "gw_0002_seed_permissions_and_system_roles", Migrate: seedRBAC},
+		{
+			ID: "gw_0003_users_password_hash",
+			Migrate: func(tx *gorm.DB) error {
+				return migrator.AddColumnIfNotExists(tx, nil, &User{}, "PasswordHash")
+			},
+		},
 	}
 }
 
