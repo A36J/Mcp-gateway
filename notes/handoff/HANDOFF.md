@@ -4,6 +4,59 @@ Newest entry first. Each agent adds an entry before it stops.
 
 ---
 
+## 2026-12-16: agent session 1, update 7 (P1 mostly done)
+
+**On `claude/gateway-fork`, `fd073bac9`.** Packages under `gateway/internal/`:
+
+| Package | What it does |
+| --- | --- |
+| `identity` | sign-in decision logic: the refusal table and attribute memory |
+| `identity/oidc` | generic + Keycloak OIDC client, PKCE, nonce, refresh, bearer verification |
+| `identity/oidctest` | mock identity provider for tests |
+| `store` | `gw_*` tables in their own `gw_migrations` table; permission catalogue = the dashboard enum; Admin, Developer and Viewer seeded; `gw_roles.id` is an integer |
+| `accounts` | sign-in, sessions, `bfst-` API keys, break-glass admin |
+| `gwauth` | the auth layer in front of upstream's router (decision 16), plus session, SSO and `/api/gw/me` endpoints; `Install()` is called from main |
+
+**Verified live (SQLite + Postgres):** upstream's real handlers accept
+requests our layer authenticates. `gateway/scripts/smoke.sh` covers this.
+
+**Run it locally:**
+
+1. `service postgresql start`
+2. Build: `SKIP_UI=1 gateway/scripts/build.sh tmp/gateway`.
+   `tmp/upstream` needs a `go.work`; see the CI file.
+3. Run with `GATEWAY_ADMIN_EMAIL` and `GATEWAY_ADMIN_PASSWORD` (12+
+   characters), plus a `config.json` pointing pricing at the `file://`
+   fixtures (see `smoke.sh`).
+
+**Behaviour notes:**
+
+- **Inference is enforced by default.** Upstream's
+  `enforce_auth_on_inference` default (true) now takes effect, because
+  dashboard auth is always on. Virtual-key requests pass to upstream as
+  before.
+- **Internal Bifrost-MCP tool calls** are re-pointed through our layer once
+  upstream's Bifrost MCP is running, which needs `bifrost_url`. Until then
+  they are refused.
+
+**Still to do in P1:**
+
+- **P1 step 5 endpoints:** identity provider CRUD + verify, mapping rules,
+  users (read), admin API keys (create/list/revoke). Gate them on Admin role
+  until P2a's RBAC.
+- **Known gap:** upstream's temp-token pages (`/api/oauth/per-user/*`, MCP
+  per-user OAuth) are refused by our layer. Handle `X-Bifrost-Temp-Token`
+  via `s.TempTokens`, and test it.
+- **P1.d:**
+  - enterprise UI in `gateway/ui`: `loginView`, `tokenManager`,
+    `baseQueryWithRefresh`, `scimApi`;
+  - set `GATEWAY_ENTERPRISE_UI=1` as the default;
+  - rebrand (`ShellRewriter`, branding stubs, i18n override);
+  - Keycloak end-to-end login (Keycloak from its GitHub release + JDK);
+  - the **review subagent**.
+
+---
+
 ## 2026-12-16: agent session 1, update 6 (P0 done; custom guardrails designed)
 
 **P0** is on `claude/gateway-fork` @ `8f72be4d2`. A review subagent is
