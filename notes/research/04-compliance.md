@@ -34,12 +34,12 @@ it once.
    product (decision 7). Don't use their logos.
 4. Never copy doc prose into code, docs or UI strings. Write our own.
 
-## Risks to rule out (the user needs to confirm these)
+## Risks to rule out
 
-1. **Contracts.** Has anyone on the project signed up for upstream's or
-   LiteLLM's enterprise trial, signed an NDA, or accepted terms that forbid
-   reverse engineering or building competing products? Also check the
-   employer's policy.
+1. **Contracts.** Confirmed clear by the user on 2026-12-15: nobody on the
+   project has signed an enterprise trial, NDA or terms with Maxim or
+   BerriAI. Agents joining later must not sign up for either enterprise
+   trial.
 2. **Clean-room discipline.** Nobody who has seen closed enterprise
    binaries, images or private code implements the matching feature.
 3. **Patents.** Apache-2.0's patent grant covers only contributed OSS code.

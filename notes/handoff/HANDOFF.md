@@ -4,6 +4,28 @@ Newest entry first. Each agent adds an entry before it stops.
 
 ---
 
+## 2026-12-15: agent session 1, update (decisions closed)
+
+The user answered H-1 to H-5:
+
+- **H-1:** typed org-unit tree. **Confirmed.**
+- **H-2:** keep `x-bf-*`, `sk-bf-*` and `bifrost_config` as wire identifiers.
+- **H-3:** Keycloak (open source, Apache-2.0) is the second identity
+  provider. It can run in docker compose for development and tests.
+- **H-4:** no SCIM in v1. P5 is dropped from v1.
+- **H-5:** no contracts or NDAs signed. Confirmed.
+
+`decisions.md` (items 1, 5, 9, 10, 11) and `research/04-compliance.md` are
+updated. The plan in the entry below still stands, except: P1 is "generic
+OIDC + Keycloak", and P5 (SCIM) is out of v1.
+
+**Remaining open items:** H-6 (guardrail API spec) and H-7 (DB schema / ER
+diagram for the tree, RBAC, profiles, audit and guardrails). Both are
+research tasks for the next agent. After those, implementation can start on
+a new fork branch, once the user gives the go-ahead.
+
+---
+
 ## 2026-12-15: agent session 1 (research)
 
 ### Status
@@ -46,12 +68,12 @@ Places to read in upstream:
 | Phase | Content |
 | --- | --- |
 | P0 | Fork branch: import upstream unchanged. Add a gateway module with its own `main` wrapping the upstream server. Add `ui/app/enterprise/` re-exporting the fallbacks. CI builds the OSS and the gateway variants |
-| P1 Identity | users, sessions, generic OIDC login, attribute memory, role mapping and refusal rules, admin API keys, `/me`, local-admin break-glass. Then Keycloak *or* Entra |
+| P1 Identity | users, sessions, generic OIDC login, attribute memory, role mapping and refusal rules, admin API keys, `/me`, local-admin break-glass. Then Keycloak (realm roles via the access token, `realm_access.roles`) |
 | P2a Org + RBAC + DAC | typed org-unit tree (if confirmed) and memberships with sources; role and permission catalogue; route→permission middleware; DAC through `QueryScope`; upstream-compatible team, BU and customer routes; view-as |
 | P2b Access profiles | upstream semantics plus LiteLLM's access-group resource arrays and trusted-root IdP rules; budget templates, per-user and per-unit instances; charging up the tree |
 | P3 Audit | consume `RecordAuditChange`; HMAC signing and key rotation; hash chain; list, detail, verify and export; retention; boot-settings diff |
 | P4 Guardrails (regex only) | rules (CEL) and regex profiles; prebuilt catalogue (RE2 rewrites for 8 patterns); block, redact and detect; redaction modes and Reveal; streaming holdback; monitor mode; fail-closed |
-| P5 | SCIM 2.0 and directory sync, if wanted (not in the decisions yet) |
+| ~~P5~~ | SCIM 2.0 and directory sync: **out of v1** (decision 10) |
 
 ### Open items for the next agent or the user
 
