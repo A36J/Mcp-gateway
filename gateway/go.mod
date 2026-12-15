@@ -4,8 +4,12 @@ go 1.27.4
 
 require (
 	github.com/maximhq/bifrost/core v1.20.0
+	github.com/maximhq/bifrost/framework v1.17.0
 	github.com/maximhq/bifrost/transports/v2 v2.0.0
 	go.uber.org/automaxprocs v1.6.0
+	gorm.io/driver/postgres v1.6.0
+	gorm.io/driver/sqlite v1.6.0
+	gorm.io/gorm v1.31.1
 )
 
 require (
@@ -130,7 +134,6 @@ require (
 	github.com/mattn/go-colorable v0.1.14 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/mattn/go-sqlite3 v1.14.32 // indirect
-	github.com/maximhq/bifrost/framework v1.17.0 // indirect
 	github.com/maximhq/bifrost/plugins/compat v0.5.11 // indirect
 	github.com/maximhq/bifrost/plugins/governance v1.12.7 // indirect
 	github.com/maximhq/bifrost/plugins/logging v1.13.3 // indirect
@@ -237,9 +240,6 @@ require (
 	google.golang.org/protobuf v1.36.12 // indirect
 	gopkg.in/warnings.v0 v0.1.2 // indirect
 	gorm.io/driver/clickhouse v0.7.0 // indirect
-	gorm.io/driver/postgres v1.6.0 // indirect
-	gorm.io/driver/sqlite v1.6.0 // indirect
-	gorm.io/gorm v1.31.1 // indirect
 )
 
 replace github.com/mark3labs/mcp-go => github.com/maximhq/mcp-go v0.0.0-20261201222051-03f9d89f8289

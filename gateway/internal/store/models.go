@@ -1,0 +1,179 @@
+// Package store holds the gateway's own tables (all prefixed gw_) and their
+// migrations. Upstream tables are never altered; see
+// notes/research/06-data-model.md for the design these models follow.
+package store
+
+import (
+	"time"
+)
+
+// IdentityProvider is one configured OIDC provider (06 §1). At most one is
+// enabled in v1.
+type IdentityProvider struct {
+	ID      string `gorm:"primaryKey;type:varchar(64)"`
+	Name    string `gorm:"type:varchar(255);not null;uniqueIndex:idx_gw_idp_name"`
+	Type    string `gorm:"type:varchar(32);not null"` // generic | keycloak
+	Enabled bool   `gorm:"not null;default:false"`
+
+	IssuerURL string `gorm:"type:text"` // generic; derived for keycloak
+	ServerURL string `gorm:"type:text"` // keycloak
+	Realm     string `gorm:"type:varchar(255)"`
+
+	ClientID        string `gorm:"type:varchar(512);not null"`
+	ClientSecretEnc string `gorm:"type:text"` // sealed with SealSecret; never returned by the API
+	Audience        string `gorm:"type:varchar(512)"`
+	Scopes          string `gorm:"type:text"` // space-separated; default "openid profile email offline_access"
+
+	TokenSource    string `gorm:"type:varchar(32);not null;default:'id_token'"` // id_token | access_token
+	UserIDClaim    string `gorm:"type:varchar(255);not null;default:'sub'"`
+	EmailClaim     string `gorm:"type:varchar(255);not null;default:'email'"`
+	NameClaim      string `gorm:"type:varchar(255);not null;default:'name'"`
+	RoleClaim      string `gorm:"type:varchar(255)"` // used when there are no role rules
+	RoleResolution string `gorm:"type:varchar(64);not null;default:'highest_permission_count'"`
+
+	MinSessionDurationSeconds int    `gorm:"not null;default:1800"`
+	TrustedNetworks           string `gorm:"type:text"` // JSON list of {cidr, description}
+
+	CreatedBy *string `gorm:"type:varchar(64)"`
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+func (IdentityProvider) TableName() string { return "gw_identity_providers" }
+
+// MappingRule is one IdP attribute mapping rule (06 §1).
+type MappingRule struct {
+	ID         string `gorm:"primaryKey;type:varchar(64)"`
+	ProviderID string `gorm:"type:varchar(64);not null;index:idx_gw_rules_provider"`
+	Kind       string `gorm:"type:varchar(32);not null"` // role | team | business_unit | access_profile
+	Position   int    `gorm:"not null;default:0"`
+	Attribute  string `gorm:"type:varchar(512);not null"`
+	Operator   string `gorm:"type:varchar(16);not null;default:'equals'"` // equals | contains | any
+	Value      string `gorm:"type:text"`
+	Target     string `gorm:"type:varchar(255);not null"` // role, team, BU or profile name
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+}
+
+func (MappingRule) TableName() string { return "gw_idp_mapping_rules" }
+
+// User is a person (or service account) known to the gateway.
+type User struct {
+	ID                    string  `gorm:"primaryKey;type:varchar(64)"`
+	Email                 string  `gorm:"type:varchar(320);not null;uniqueIndex:idx_gw_users_email"` // stored lower-cased
+	Name                  string  `gorm:"type:varchar(255)"`
+	RoleID                *uint   `gorm:"index:idx_gw_users_role"`
+	RoleSource            string  `gorm:"type:varchar(16);not null;default:'manual'"` // idp | manual
+	Status                string  `gorm:"type:varchar(16);not null;default:'active'"` // active | disabled
+	IsServiceAccount      bool    `gorm:"not null;default:false"`
+	IsLocalAdmin          bool    `gorm:"not null;default:false"`
+	DisableContentLogging *bool
+	LastLoginAt           *time.Time
+	CreatedBy             *string `gorm:"type:varchar(64)"`
+	CreatedAt             time.Time
+	UpdatedAt             time.Time
+}
+
+func (User) TableName() string { return "gw_users" }
+
+// UserIdentity links a user to a subject at a provider.
+type UserIdentity struct {
+	ID         string `gorm:"primaryKey;type:varchar(64)"`
+	UserID     string `gorm:"type:varchar(64);not null;index:idx_gw_identities_user"`
+	ProviderID string `gorm:"type:varchar(64);not null;uniqueIndex:idx_gw_identities_subject"`
+	Subject    string `gorm:"type:varchar(512);not null;uniqueIndex:idx_gw_identities_subject"`
+	CreatedAt  time.Time
+}
+
+func (UserIdentity) TableName() string { return "gw_user_identities" }
+
+// UserAttributes is the attribute memory: the last value the provider sent
+// for every claim path the rules read.
+type UserAttributes struct {
+	UserID      string `gorm:"primaryKey;type:varchar(64)"`
+	ProviderID  string `gorm:"primaryKey;type:varchar(64)"`
+	Attributes  string `gorm:"type:text;not null"` // JSON object
+	UpdatedFrom string `gorm:"type:varchar(16);not null"` // signin | refresh | reconcile
+	UpdatedAt   time.Time
+}
+
+func (UserAttributes) TableName() string { return "gw_user_attributes" }
+
+// Session is a dashboard session. Only the hash of the cookie value is stored.
+type Session struct {
+	ID               string  `gorm:"primaryKey;type:varchar(64)"` // SHA-256 of the session token
+	UserID           string  `gorm:"type:varchar(64);not null;index:idx_gw_sessions_user"`
+	ProviderID       *string `gorm:"type:varchar(64)"`
+	RefreshTokenEnc  string  `gorm:"type:text"`
+	IDTokenExpiresAt *time.Time
+	ExpiresAt        time.Time `gorm:"not null;index:idx_gw_sessions_expires"`
+	LastSeenAt       time.Time `gorm:"not null"`
+	ViewAsUserID     *string   `gorm:"type:varchar(64)"`
+	UserAgent        string    `gorm:"type:text"`
+	IP               string    `gorm:"type:varchar(64)"`
+	CreatedAt        time.Time
+}
+
+func (Session) TableName() string { return "gw_sessions" }
+
+// APIKey is an admin API key (prefix "bfst-", kept for client compatibility).
+type APIKey struct {
+	ID          string `gorm:"primaryKey;type:varchar(64)"`
+	Name        string `gorm:"type:varchar(255);not null"`
+	KeyHash     string `gorm:"type:varchar(128);not null;uniqueIndex:idx_gw_api_keys_hash"`
+	KeyPrefix   string `gorm:"type:varchar(32);not null"` // first characters, for display
+	OwnerUserID string `gorm:"type:varchar(64);not null;index:idx_gw_api_keys_owner"`
+	Scopes      string `gorm:"type:text"` // JSON; optional narrowing below the owner's role
+	ExpiresAt   *time.Time
+	LastUsedAt  *time.Time
+	RevokedAt   *time.Time
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
+func (APIKey) TableName() string { return "gw_api_keys" }
+
+// SigninRefusal rate-limits "sign-in refused" notices to one per user (or
+// subject), per reason, per hour.
+type SigninRefusal struct {
+	Key            string    `gorm:"primaryKey;type:varchar(600)"` // userID-or-subject + "|" + reason
+	Reason         string    `gorm:"type:varchar(64);not null"`
+	LastNotifiedAt time.Time `gorm:"not null"`
+	Count          int       `gorm:"not null;default:0"`
+}
+
+func (SigninRefusal) TableName() string { return "gw_signin_refusals" }
+
+// Permission is one (resource, operation) pair. Seeded from code; read-only.
+type Permission struct {
+	ID          int    `gorm:"primaryKey"`
+	Resource    string `gorm:"type:varchar(64);not null;uniqueIndex:idx_gw_permissions_pair"`
+	Operation   string `gorm:"type:varchar(32);not null;uniqueIndex:idx_gw_permissions_pair"`
+	Description string `gorm:"type:text"`
+}
+
+func (Permission) TableName() string { return "gw_permissions" }
+
+// Role is a named set of permissions with a data access scope.
+type Role struct {
+	// ID is an integer because upstream type-asserts the request's role id
+	// (BifrostContextKeyUserRoleID) as uint.
+	ID          uint   `gorm:"primaryKey;autoIncrement"`
+	Name        string `gorm:"type:varchar(255);not null;uniqueIndex:idx_gw_roles_name"`
+	Description string `gorm:"type:text"`
+	IsSystem    bool   `gorm:"not null;default:false"`
+	DAC         string `gorm:"type:varchar(32);not null;default:'own-data'"`
+	CreatedBy   *string `gorm:"type:varchar(64)"`
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
+func (Role) TableName() string { return "gw_roles" }
+
+// RolePermission grants a permission to a role.
+type RolePermission struct {
+	RoleID       uint `gorm:"primaryKey;autoIncrement:false"`
+	PermissionID int  `gorm:"primaryKey;autoIncrement:false"`
+}
+
+func (RolePermission) TableName() string { return "gw_role_permissions" }
