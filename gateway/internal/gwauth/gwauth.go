@@ -77,6 +77,12 @@ func NewHandler(acc *accounts.Service, providers Providers, settings func() Sett
 	return h
 }
 
+// AddPublicRoute serves "METHOD /path" without authentication (for example
+// the dashboard's branding assets, shown on the login page).
+func (h *Handler) AddPublicRoute(methodAndPath string, fn fasthttp.RequestHandler) {
+	h.routes[methodAndPath] = fn
+}
+
 // publicAPI are /api routes upstream serves without a credential. They are
 // passed through unmarked, so upstream's own rules apply to them.
 var publicAPIExact = map[string]bool{

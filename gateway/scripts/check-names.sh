@@ -10,6 +10,8 @@ cd "$repo_root"
 status=0
 while IFS= read -r -d '' file; do
 	if grep -q 'gateway-ui-stub' "$file"; then continue; fi
+	# Files that replace the upstream name must contain it; they say so.
+	if grep -q 'gateway-check-names: replaces-upstream-name' "$file"; then continue; fi
 	# -H keeps the filename even for a single file.
 	# Only text a person can read counts: string literals and JSX text, i.e. the
 	# name right after a quote, backtick or '>' with no closing delimiter

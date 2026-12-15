@@ -4,12 +4,10 @@
 #   gateway/scripts/build.sh [output-path]      default output: tmp/gateway
 #
 # Environment:
-#   GATEWAY_ENTERPRISE_UI=1  Build the dashboard with the gateway's own
-#                            enterprise UI (gateway/ui, linked in as
-#                            ui/app/enterprise). Off by default until the
-#                            backend runs in enterprise mode (plan step P1):
-#                            linking it switches the dashboard into enterprise
-#                            mode.
+#   GATEWAY_ENTERPRISE_UI=0  Build the plain upstream dashboard instead of the
+#                            gateway's own (gateway/ui, linked in as
+#                            ui/app/enterprise). Default 1 since P1: the
+#                            gateway's sign-in, sessions and branding need it.
 #   SKIP_UI=1                Reuse the dashboard already in gateway/cmd/gateway/ui.
 #   GO_TOOLCHAIN             Go toolchain to use (default go1.27.4, as upstream's go.mod needs).
 #   GATEWAY_VERSION          Version stamped into the binary (default v1.0.0, upstream's default).
@@ -43,12 +41,12 @@ if [ "${SKIP_UI:-0}" != "1" ]; then
 		exit 1
 	fi
 	remove_link
-	if [ "${GATEWAY_ENTERPRISE_UI:-0}" = "1" ]; then
+	if [ "${GATEWAY_ENTERPRISE_UI:-1}" = "1" ]; then
 		ln -s ../../gateway/ui "$link"
 		trap remove_link EXIT
 		echo "dashboard: gateway enterprise UI"
 	else
-		echo "dashboard: upstream UI (GATEWAY_ENTERPRISE_UI not set)"
+		echo "dashboard: plain upstream UI (GATEWAY_ENTERPRISE_UI=0)"
 	fi
 
 	(

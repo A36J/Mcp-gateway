@@ -68,14 +68,8 @@ jobs:
           go work init ./core ./framework ./transports $(for d in plugins/*/; do [ -f "$d/go.mod" ] && printf './%s ' "${d%/}"; done)
           rm -rf transports/bifrost-http/ui && cp -r ui/out transports/bifrost-http/ui
           cd transports/bifrost-http && CGO_ENABLED=1 go build -tags sqlite_static -o ../../tmp/upstream .
-      - name: Build the gateway binary
-        run: |
-          rm -rf gateway/cmd/gateway/ui && cp -r ui/out gateway/cmd/gateway/ui
-          SKIP_UI=1 gateway/scripts/build.sh tmp/gateway
-      - name: Build the gateway enterprise dashboard
-        run: |
-          ln -s ../../gateway/ui ui/app/enterprise
-          cd ui && npx vite build && npm run typecheck
+      - name: Build the gateway binary with its own dashboard (type-checked)
+        run: gateway/scripts/build.sh tmp/gateway
       - name: Vet and test the gateway module
         run: cd gateway && GOWORK=off go vet ./... && GOWORK=off go test ./...
       - name: Smoke test both binaries (SQLite and Postgres)

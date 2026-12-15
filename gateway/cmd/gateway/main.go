@@ -24,6 +24,7 @@ import (
 
 	core "github.com/maximhq/bifrost/core"
 	schemas "github.com/maximhq/bifrost/core/schemas"
+	"github.com/A36J/Mcp-gateway/gateway/internal/brand"
 	"github.com/A36J/Mcp-gateway/gateway/internal/gwauth"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -88,6 +89,10 @@ func main() {
 	upstream.SetLogger(logger)
 	handlers.SetLogger(logger)
 
+	// The dashboard's page shell carries the gateway's name and marks; it must
+	// be set before Bootstrap, which registers the UI routes with it.
+	server.ShellRewriter = brand.RewriteShell
+
 	ctx := context.Background()
 	started := time.Now()
 	if err := server.Bootstrap(ctx); err != nil {
@@ -98,9 +103,13 @@ func main() {
 
 	// The gateway's enterprise layer: identity and the auth layer in front of
 	// the upstream router (notes/research/08-auth-integration.md).
-	if _, err := gwauth.Install(ctx, server, logger); err != nil {
+	auth, err := gwauth.Install(ctx, server, logger)
+	if err != nil {
 		logger.Error("failed to install the gateway auth layer: %v", err)
 		os.Exit(1)
+	}
+	for route, fn := range brand.Routes(server.BasePath) {
+		auth.AddPublicRoute(route, fn)
 	}
 
 	// Start blocks until SIGINT/SIGTERM triggers a graceful shutdown.
