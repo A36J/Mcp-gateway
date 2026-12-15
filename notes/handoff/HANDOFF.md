@@ -4,6 +4,16 @@ Newest entry first. Each agent adds an entry before it stops.
 
 ---
 
+## 2026-12-16: agent session 1, update 5 (plan approved)
+
+- The implementation plan is approved: `plan/IMPLEMENTATION_PLAN.md`. The
+  UI is built **with each phase** (user's choice).
+- The scheduled wake-up (`trig_01R38PBRv2jqYDZbZyyWH5qj`, 05:41 IST, 16
+  Dec) now resumes the plan from the first unchecked box.
+- **Next:** P0.1.
+
+---
+
 ## 2026-12-15: agent session 1, update 4 (guard kept, fork branch created)
 
 - **G-6 kept:** the RBAC privilege-escalation guard stays, at the user's

@@ -36,6 +36,7 @@ docs.
 | `notes/research/04-compliance.md` | Licence and clean-room rules every agent must follow |
 | `notes/research/05-guardrails-api-spec.md` | Guardrail rules and regex-profile API, CEL variables, runtime algorithm, log contract |
 | `notes/research/06-data-model.md` | Logical DB schema: identity, Customer/BU/Team hierarchy (upstream model), RBAC/DAC, access profiles, audit, guardrails, ER diagram |
+| `notes/plan/IMPLEMENTATION_PLAN.md` | **Approved implementation plan** with a progress checklist. Resumed sessions continue from the first unchecked box |
 | `notes/handoff/HANDOFF.md` | Current status, next steps, how to reproduce the source checkouts |
 
 ## Rules for every agent
