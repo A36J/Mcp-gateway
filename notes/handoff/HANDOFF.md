@@ -4,6 +4,37 @@ Newest entry first. Each agent adds an entry before it stops.
 
 ---
 
+## 2026-12-15: agent session 1, update 4 (guard kept, fork branch created)
+
+- **G-6 kept:** the RBAC privilege-escalation guard stays, at the user's
+  request. Spec in 01 §5.3; recorded as decision 12.
+- **Fork branch created:** `claude/gateway-fork`.
+  - Upstream `maximhq/bifrost` `dev@fa9d850973929a63e50ee4515b23d0b9df1229b9`,
+    imported with its **full history** (10,099 commits, ~1.3 GB), so
+    upstream updates are a normal `git merge`.
+  - One commit on top adds `GATEWAY_FORK.md`. No upstream file is changed.
+  - Upstream history has blobs of 60–72 MB (old test binaries,
+    `bifrost-server`). GitHub warns above 50 MB but accepts them.
+- **No code written yet.**
+
+### Next step: P0
+
+P0 is the first code. Wait for the user's go-ahead, then on
+`claude/gateway-fork`:
+
+1. Add a gateway Go module with its own `main`. It wraps upstream's
+   `server.BifrostHTTPServer`, sets `BifrostContextKeyIsEnterprise`, and
+   leaves every resolver nil for now.
+2. Add `ui/app/enterprise/` re-exporting `ui/app/_fallbacks/enterprise`, so
+   the UI builds unchanged.
+3. Add `NOTICE`.
+4. Set up CI that builds both the plain upstream server and the gateway
+   build.
+
+Check: the gateway build serves exactly what upstream does.
+
+---
+
 ## 2026-12-15: agent session 1, update 3 (hierarchy reverted to upstream's model)
 
 The user revised decision 1: **use upstream's org hierarchy, RBAC and DAC
@@ -16,8 +47,8 @@ exactly**, with "the exact flexibility Bifrost offers".
   - A group-owned key is scoped to that group only.
   - Deleting a group never deletes or re-parents others. A customer delete
     unlinks its teams and BUs.
-- **RBAC privilege-escalation guard dropped** (upstream has none). The docs'
-  warning stays: only admins get RBAC and Users write.
+- **RBAC privilege-escalation guard: KEPT** at the user's request, as
+  **G-6**. It's the one RBAC deviation from upstream; spec in 01 §5.3.
 - **`06-data-model.md` §2–§5 rewritten:**
   - Teams and customers use upstream's own tables.
   - New tables: `gw_business_units`, `gw_team_customers`,
@@ -28,7 +59,7 @@ exactly**, with "the exact flexibility Bifrost offers".
     columns, so the log sidecar is gone.
   - Removed: the closure table, the custom unit types, and the `units` /
     `unit_types` CEL variables (05).
-- **G-3 to G-5 still stand:** seconds timeout, audited reveal, audit hash
+- **G-3 to G-6 stand:** seconds timeout, audited reveal, audit hash
   chain.
 
 ---

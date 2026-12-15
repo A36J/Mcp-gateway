@@ -16,8 +16,9 @@ code. On top of it we add our own clean-room versions of these features:
 - Regex guardrails
 - Audit logs
 
-The fork will live on a **new branch** of its own, separate from this notes
-branch. That branch hasn't been created yet.
+The fork lives on its own branch, **`claude/gateway-fork`**: upstream
+`dev@fa9d850` imported unchanged with full history, plus `GATEWAY_FORK.md`
+(the fork's rules). Code goes there; notes stay here.
 
 **Naming rule:** our product is called **"the gateway"**. The upstream
 project's name is used only to cite where information came from (sources,

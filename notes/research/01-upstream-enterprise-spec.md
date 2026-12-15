@@ -403,11 +403,24 @@ UI renders, even when nothing enforces them yet.
 - `GET /api/governance/users/me/permissions` returns
   `{resource: {operation: bool}}`, which feeds the UI's `RbacProvider`.
 - The permission check runs on *every* request, including view-as tabs.
-- Warning from the docs, which we keep: anyone who can edit roles or assign
-  them is effectively an admin. **Decision 1 (revised) says RBAC follows
-  upstream exactly**, so there is no extra escalation guard; grant `RBAC` and
-  `Users` write permissions only to administrators. (An earlier draft
-  proposed a stricter guard; it was dropped. The user can still ask for it.)
+- **Privilege-escalation guard (G-6, the user kept it on purpose; stricter
+  than upstream).** The docs warn that anyone who can edit or assign roles
+  is effectively an admin. The gateway blocks that path:
+  - A caller can't create or edit a role that grants a (resource, operation)
+    pair the caller doesn't hold, or a DAC scope (default or per-resource
+    override) wider than the caller's own for that resource.
+    "Wider": `all-data` > everything else; `own-data` < everything else; the
+    three group scopes are incomparable, so granting a different one counts
+    as wider.
+  - A caller can't assign a user a role that would fail that test, and can't
+    assign or change their **own** role.
+  - Breaking either rule returns `403` with `code: "privilege_escalation"`
+    and writes a high-severity audit event.
+  - The local break-glass admin and `all-data` holders of every permission
+    (in practice, Admin) are not limited.
+  - Role mappings from the IdP are not subject to the guard: they are
+    configured by whoever holds `UserProvisioning:Update`, which is itself
+    guarded.
 
 ### 5.4 API (from the OpenAPI)
 

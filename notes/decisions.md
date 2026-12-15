@@ -7,7 +7,7 @@ on 2026-12-15. Their answers are below with what the research found.
 | --- | --- | --- | --- |
 | 1 | Hierarchy model | "Upstream has 3 levels, but I believe those are extensible, same with roles and budget profiles. Check against the docs." Then "yes tree design please". **Revised the same day:** "let's go with the Bifrost approach for the RBAC and DAC, that is the organisation hierarchy; we need the exact flexibility Bifrost offers" | **Decided: upstream's fixed model, exactly.** Customer / Business unit / Team, any number of each, no nesting; teams and BUs link to many customers; upstream's 5 DAC scopes. The tree design is **dropped**. See below |
 | 2 | Access profiles | Build them. Use LiteLLM's OSS core as a reference (it does the same with *access groups*) | **Decided.** Moved into scope. See `research/03-litellm-reference.md` §2 |
-| 3 | Where the fork lives | A new branch | **Decided.** The fork branch is separate from this notes branch and hasn't been created yet |
+| 3 | Where the fork lives | A new branch | **Done.** Branch `claude/gateway-fork`: upstream `dev@fa9d850` with full history, plus only `GATEWAY_FORK.md` |
 | 4 | Deployment for v1 | One server, Postgres | **Decided.** No clustering. Caches are in-process and invalidated on write |
 | 5 | Identity providers for v1 | Generic OIDC, plus Keycloak or Entra. Then: **Keycloak** | **Decided: generic OIDC + Keycloak.** Keycloak is open source (Apache-2.0, a CNCF project), so we can run it in docker compose for development and tests. Entra is out of v1 |
 | 6 | Guardrails | Regex only. LiteLLM's OSS code has a regex filter we can use as reference. No third-party guardrail providers for now | **Decided.** See `research/03-litellm-reference.md` §3 |
@@ -15,6 +15,7 @@ on 2026-12-15. Their answers are below with what the research found.
 | 9 | Wire identifiers (`x-bf-*` headers, `sk-bf-*` key prefixes, `bifrost_config` body field) | **Keep** | **Decided.** They are functional identifiers that keep existing clients working. Decision 7 applies to product names, UI, packages and docs, not to these |
 | 10 | SCIM 2.0 / directory sync in v1 | **No** | **Decided.** v1 identity is OIDC sign-in only (claims, attribute memory, mapping rules, session refresh). SCIM, directory sync and bulk import are deferred |
 | 11 | Contracts and NDAs (compliance risk 1) | User confirms nobody on the project has signed an enterprise trial, NDA or terms with Maxim or BerriAI | **Confirmed** |
+| 12 | RBAC privilege-escalation guard | **Keep it** (asked after being told upstream has none) | **Decided.** The only RBAC behaviour stricter than upstream. Spec: `research/01-upstream-enterprise-spec.md` §5.3 (G-6) |
 | 8 | Way of working | Research only. Notes go on a new branch in a `notes/` folder so several agents can hand work over | **Decided.** This branch |
 
 ## Decision 1: what the check found
