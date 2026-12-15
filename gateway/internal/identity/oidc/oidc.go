@@ -293,3 +293,11 @@ func audienceHas(aud any, want string) bool {
 	}
 	return false
 }
+
+// WithRedirectURL returns a copy of the client that uses another callback
+// URL (the gateway's external URL can differ per deployment and base path).
+func (c *Client) WithRedirectURL(u string) *Client {
+	cp := *c
+	cp.oauth.RedirectURL = u
+	return &cp
+}

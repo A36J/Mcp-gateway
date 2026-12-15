@@ -231,3 +231,35 @@ func (s *Service) LocalAdminLogin(ctx context.Context, email, password string) (
 	}
 	return &user, nil
 }
+
+// SessionByID looks a session up by its stored id (the hash), as carried by
+// WebSocket tickets. Only valid (unexpired) sessions of active users count.
+func (s *Service) SessionByID(ctx context.Context, id string) (*store.Session, *store.User, bool) {
+	if id == "" {
+		return nil, nil, false
+	}
+	db := s.DB.WithContext(ctx)
+	var sess store.Session
+	if db.First(&sess, "id = ?", id).Error != nil || !s.Now().Before(sess.ExpiresAt) {
+		return nil, nil, false
+	}
+	var user store.User
+	if db.First(&user, "id = ?", sess.UserID).Error != nil || user.Status != "active" {
+		return nil, nil, false
+	}
+	return &sess, &user, true
+}
+
+// UserByIdentity finds the user linked to a subject at a provider.
+func (s *Service) UserByIdentity(ctx context.Context, providerID, subject string) (*store.User, bool) {
+	db := s.DB.WithContext(ctx)
+	var ident store.UserIdentity
+	if db.Where("provider_id = ? AND subject = ?", providerID, subject).First(&ident).Error != nil {
+		return nil, false
+	}
+	var user store.User
+	if db.First(&user, "id = ?", ident.UserID).Error != nil || user.Status != "active" {
+		return nil, false
+	}
+	return &user, true
+}

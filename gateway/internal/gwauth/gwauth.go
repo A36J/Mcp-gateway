@@ -1,0 +1,420 @@
+package gwauth
+
+import (
+	"context"
+	"encoding/json"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/A36J/Mcp-gateway/gateway/internal/accounts"
+	"github.com/A36J/Mcp-gateway/gateway/internal/identity/oidc"
+	"github.com/A36J/Mcp-gateway/gateway/internal/store"
+	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/valyala/fasthttp"
+)
+
+// SessionCookie is the gateway's dashboard session cookie (HttpOnly).
+const SessionCookie = "gw_session"
+
+// Settings are read on every request, so changes made in the dashboard apply
+// without a restart. Install wires them to upstream's live client config.
+type Settings struct {
+	// EnforceInferenceAuth requires a credential on inference routes.
+	EnforceInferenceAuth bool
+	// DualCredential is prefer_idp (default), prefer_vk or error.
+	DualCredential string
+	// AllowedOrigins are extra origins allowed to make cookie-authenticated
+	// writes (the request's own host is always allowed).
+	AllowedOrigins []string
+	// PublicURL is the gateway's external base URL, used to build the OIDC
+	// callback. Empty derives it from the request.
+	PublicURL string
+	// SecureCookies sets the Secure flag on the session cookie.
+	SecureCookies bool
+}
+
+// Hook runs after a management request is authenticated (RBAC, DAC: P2a).
+// Returning false means the hook has written a response.
+type Hook func(ctx *fasthttp.RequestCtx, p *Principal) bool
+
+// Handler is the auth layer.
+type Handler struct {
+	Accounts  *accounts.Service
+	Providers Providers
+	Settings  func() Settings
+	// Tickets consumes upstream WebSocket tickets (issued by upstream's
+	// POST /api/session/ws-ticket for our session id).
+	Tickets interface{ Consume(string) string }
+	// CloseWS closes a session's dashboard WebSocket clients on logout.
+	CloseWS func(sessionID string)
+	// Inference classifies non-/api routes; nil treats none as inference.
+	Inference *Classifier
+	Hooks     []Hook
+
+	routes map[string]fasthttp.RequestHandler
+	flows  *flowStore
+	bearer bearerCache
+}
+
+// NewHandler builds the auth layer and its endpoints.
+func NewHandler(acc *accounts.Service, providers Providers, settings func() Settings) *Handler {
+	h := &Handler{Accounts: acc, Providers: providers, Settings: settings, flows: newFlowStore()}
+	h.registerRoutes()
+	return h
+}
+
+// publicAPI are /api routes upstream serves without a credential. They are
+// passed through unmarked, so upstream's own rules apply to them.
+var publicAPIExact = map[string]bool{
+	"/api/version":                    true,
+	"/api/oauth/callback":             true,
+	"/api/oauth/client-metadata.json": true,
+}
+var publicAPIPrefixes = []string{"/api/dev/", "/api/skills/serve/"}
+
+func isManagement(path string) bool {
+	return path == "/api" || strings.HasPrefix(path, "/api/") || path == "/v1/mcp" || strings.HasPrefix(path, "/v1/mcp/")
+}
+
+func isPublicAPI(path string) bool {
+	if publicAPIExact[path] {
+		return true
+	}
+	for _, p := range publicAPIPrefixes {
+		if strings.HasPrefix(path, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// Wrap puts the auth layer in front of next (upstream's router). Paths are
+// matched on PathOriginal, exactly as the router dispatches.
+func (h *Handler) Wrap(next fasthttp.RequestHandler) fasthttp.RequestHandler {
+	return func(ctx *fasthttp.RequestCtx) {
+		scrubUpstreamCredentials(ctx)
+		path := string(ctx.Request.URI().PathOriginal())
+		method := string(ctx.Method())
+
+		if fn, ok := h.routes[method+" "+path]; ok {
+			fn(ctx)
+			return
+		}
+		switch {
+		case path == "/ws":
+			h.serveDashboardWS(ctx, next)
+		case isManagement(path) && !isPublicAPI(path):
+			p, status, msg := h.authenticateManagement(ctx)
+			if p == nil {
+				sendError(ctx, status, msg)
+				return
+			}
+			stamp(ctx, p)
+			for _, hook := range h.Hooks {
+				if !hook(ctx, p) {
+					return
+				}
+			}
+			next(ctx)
+		case isManagement(path):
+			next(ctx) // public upstream /api route
+		default:
+			h.serveOther(ctx, method, path, next)
+		}
+	}
+}
+
+// scrubUpstreamCredentials removes upstream's own dashboard credentials from
+// every request, so they can never be replayed past the gateway (including
+// through internal MCP tool calls).
+func scrubUpstreamCredentials(ctx *fasthttp.RequestCtx) {
+	ctx.Request.Header.Del("X-Bifrost-Setup-Token")
+	ctx.Request.Header.DelCookie("token")
+	ctx.Request.Header.DelCookie("bifrost_setup_session")
+	if a := ctx.Request.Header.Peek("Authorization"); len(a) >= 6 && strings.EqualFold(string(a[:6]), "basic ") {
+		ctx.Request.Header.Del("Authorization")
+	}
+}
+
+// bearerToken returns the Authorization bearer value, if any.
+func bearerToken(ctx *fasthttp.RequestCtx) string {
+	a := string(ctx.Request.Header.Peek("Authorization"))
+	if len(a) > 7 && strings.EqualFold(a[:7], "bearer ") {
+		return strings.TrimSpace(a[7:])
+	}
+	return ""
+}
+
+// authenticateManagement accepts, in order: an admin API key, an identity
+// provider token, a dashboard session cookie.
+func (h *Handler) authenticateManagement(ctx *fasthttp.RequestCtx) (*Principal, int, string) {
+	reqCtx := context.Background()
+	if tok := bearerToken(ctx); tok != "" {
+		if strings.HasPrefix(tok, accounts.APIKeyPrefix) {
+			key, user, err := h.Accounts.AuthenticateAPIKey(reqCtx, tok)
+			if err != nil {
+				return nil, fasthttp.StatusUnauthorized, "invalid API key"
+			}
+			return principalFor(user, CredAPIKey, "", key.ID), 0, ""
+		}
+		if oidc.LooksLikeJWT(tok) {
+			p, err := h.authenticateIDPToken(reqCtx, tok)
+			if err != nil {
+				return nil, fasthttp.StatusUnauthorized, "invalid identity token"
+			}
+			return p, 0, ""
+		}
+		return nil, fasthttp.StatusUnauthorized, "unsupported credential"
+	}
+	if raw := string(ctx.Request.Header.Cookie(SessionCookie)); raw != "" {
+		p, err := h.sessionPrincipal(ctx, reqCtx, raw)
+		if err != nil {
+			return nil, fasthttp.StatusUnauthorized, "session expired"
+		}
+		if !isSafeMethod(ctx) && !h.sameOrigin(ctx) {
+			return nil, fasthttp.StatusForbidden, "cross-origin request refused"
+		}
+		return p, 0, ""
+	}
+	return nil, fasthttp.StatusUnauthorized, "authentication required"
+}
+
+func principalFor(u *store.User, kind CredentialKind, sessionID, apiKeyID string) *Principal {
+	p := &Principal{User: *u, Kind: kind, SessionID: sessionID, APIKeyID: apiKeyID}
+	if u.RoleID != nil {
+		p.RoleID = *u.RoleID
+	}
+	if u.IsLocalAdmin && kind == CredSession {
+		p.Kind = CredLocalAdmin
+	}
+	return p
+}
+
+// sessionPrincipal validates a session cookie, refreshing an expired one
+// silently with the identity provider.
+func (h *Handler) sessionPrincipal(ctx *fasthttp.RequestCtx, reqCtx context.Context, raw string) (*Principal, error) {
+	sess, user, state, err := h.Accounts.ValidateSession(reqCtx, raw)
+	if err != nil {
+		return nil, err
+	}
+	switch state {
+	case accounts.SessionValid:
+		return principalFor(user, CredSession, sess.ID, ""), nil
+	case accounts.SessionExpired:
+		user, err = h.refreshSession(reqCtx, sess)
+		if err != nil {
+			_ = h.Accounts.RevokeSession(reqCtx, sess.ID)
+			clearSessionCookie(ctx, h.Settings())
+			return nil, err
+		}
+		return principalFor(user, CredSession, sess.ID, ""), nil
+	}
+	return nil, accounts.ErrInvalidCredentials
+}
+
+// serveOther handles inference routes and dashboard assets.
+func (h *Handler) serveOther(ctx *fasthttp.RequestCtx, method, path string, next fasthttp.RequestHandler) {
+	if h.Inference == nil || !h.Inference.IsInference(method, path) {
+		next(ctx) // dashboard assets and pages
+		return
+	}
+	settings := h.Settings()
+	tok := bearerToken(ctx)
+	hasVK := hasVirtualKey(ctx)
+	switch {
+	case strings.HasPrefix(tok, accounts.APIKeyPrefix):
+		key, user, err := h.Accounts.AuthenticateAPIKey(context.Background(), tok)
+		if err != nil {
+			sendError(ctx, fasthttp.StatusUnauthorized, "invalid API key")
+			return
+		}
+		stamp(ctx, principalFor(user, CredAPIKey, "", key.ID))
+	case tok != "" && !strings.HasPrefix(tok, "sk-bf-") && oidc.LooksLikeJWT(tok):
+		p, err := h.authenticateIDPToken(context.Background(), tok)
+		if err != nil {
+			if settings.EnforceInferenceAuth {
+				sendError(ctx, fasthttp.StatusUnauthorized, "invalid identity token")
+				return
+			}
+			break // not ours to block: the request continues without an identity
+		}
+		if hasVK {
+			switch settings.DualCredential {
+			case "error":
+				sendError(ctx, fasthttp.StatusBadRequest, "send either an identity token or a virtual key, not both")
+				return
+			case "prefer_vk":
+				next(ctx) // the virtual key governs; the token is left for MCP token exchange
+				return
+			default: // prefer_idp: the token governs, the key is ignored
+				stripVirtualKeyHeaders(ctx)
+			}
+		}
+		stamp(ctx, p)
+	case settings.EnforceInferenceAuth && tok == "" && !hasVK:
+		sendError(ctx, fasthttp.StatusUnauthorized, "authentication required")
+		return
+	}
+	next(ctx)
+}
+
+var vkHeaders = []string{"x-bf-vk", "x-api-key", "x-goog-api-key", "api-key"}
+
+func hasVirtualKey(ctx *fasthttp.RequestCtx) bool {
+	if strings.HasPrefix(bearerToken(ctx), "sk-bf-") {
+		return true
+	}
+	for _, h := range vkHeaders {
+		if len(ctx.Request.Header.Peek(h)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func stripVirtualKeyHeaders(ctx *fasthttp.RequestCtx) {
+	for _, h := range vkHeaders {
+		ctx.Request.Header.Del(h)
+	}
+}
+
+// serveDashboardWS authenticates the dashboard WebSocket with an upstream
+// ticket (issued for our session id). Cookies are not accepted on upgrades.
+func (h *Handler) serveDashboardWS(ctx *fasthttp.RequestCtx, next fasthttp.RequestHandler) {
+	ticket := string(ctx.QueryArgs().Peek("ticket"))
+	if ticket == "" || h.Tickets == nil {
+		sendError(ctx, fasthttp.StatusUnauthorized, "ticket required")
+		return
+	}
+	sessionID := h.Tickets.Consume(ticket)
+	sess, user, ok := h.Accounts.SessionByID(context.Background(), sessionID)
+	if !ok {
+		sendError(ctx, fasthttp.StatusUnauthorized, "invalid ticket")
+		return
+	}
+	stamp(ctx, principalFor(user, CredSession, sess.ID, ""))
+	next(ctx)
+}
+
+func isSafeMethod(ctx *fasthttp.RequestCtx) bool {
+	return ctx.IsGet() || ctx.IsHead() || ctx.IsOptions()
+}
+
+// sameOrigin checks a cookie-authenticated write comes from the gateway's
+// own origin (or an allowed one): cross-site request forgery protection on
+// top of SameSite=Lax.
+func (h *Handler) sameOrigin(ctx *fasthttp.RequestCtx) bool {
+	origin := string(ctx.Request.Header.Peek("Origin"))
+	if origin == "" {
+		ref := string(ctx.Request.Header.Peek("Referer"))
+		if ref == "" {
+			return false
+		}
+		if u, err := url.Parse(ref); err == nil {
+			origin = u.Scheme + "://" + u.Host
+		}
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	if strings.EqualFold(u.Host, string(ctx.Host())) {
+		return true
+	}
+	s := h.Settings()
+	for _, allowed := range s.AllowedOrigins {
+		if strings.EqualFold(strings.TrimRight(allowed, "/"), origin) {
+			return true
+		}
+	}
+	if s.PublicURL != "" {
+		if pu, err := url.Parse(s.PublicURL); err == nil && strings.EqualFold(pu.Host, u.Host) {
+			return true
+		}
+	}
+	return false
+}
+
+// bearerCache remembers verified identity tokens until they expire, so an
+// IdP JWT sent on every request is verified and applied once.
+type bearerCache struct {
+	mu      sync.Mutex
+	entries map[string]bearerEntry
+}
+
+type bearerEntry struct {
+	userID  string
+	expires time.Time
+}
+
+func (c *bearerCache) get(raw string) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.entries[encrypt.HashSHA256(raw)]
+	if !ok || time.Now().After(e.expires) {
+		return "", false
+	}
+	return e.userID, true
+}
+
+func (c *bearerCache) put(raw, userID string, expires time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil || len(c.entries) > 10000 {
+		c.entries = map[string]bearerEntry{}
+	}
+	// Re-check at most every 5 minutes even for long-lived tokens, so a role
+	// removed at the IdP or a disabled user takes effect.
+	if limit := time.Now().Add(5 * time.Minute); expires.After(limit) {
+		expires = limit
+	}
+	c.entries[encrypt.HashSHA256(raw)] = bearerEntry{userID: userID, expires: expires}
+}
+
+// authenticateIDPToken verifies an identity-provider token and signs its
+// user in (just-in-time provisioning, role mapping), as an SSO sign-in does.
+func (h *Handler) authenticateIDPToken(reqCtx context.Context, raw string) (*Principal, error) {
+	if userID, ok := h.bearer.get(raw); ok {
+		var u store.User
+		if h.Accounts.DB.WithContext(reqCtx).First(&u, "id = ? AND status = ?", userID, "active").Error == nil && u.RoleID != nil {
+			return principalFor(&u, CredIDPToken, "", ""), nil
+		}
+	}
+	prov, err := h.Providers.Active(reqCtx)
+	if err != nil || prov == nil {
+		return nil, accounts.ErrInvalidCredentials
+	}
+	claims, subject, expiry, err := prov.Client.VerifyBearer(reqCtx, raw)
+	if err != nil {
+		return nil, err
+	}
+	user, err := h.Accounts.SignIn(reqCtx, accounts.Identity{ProviderID: prov.Row.ID, Subject: subject, Claims: claims})
+	if err != nil {
+		return nil, err
+	}
+	h.bearer.put(raw, user.ID, expiry)
+	return principalFor(user, CredIDPToken, "", ""), nil
+}
+
+// sendError writes the gateway's JSON error shape, which matches upstream's
+// ({error:{message}, status_code, is_bifrost_error}) so the dashboard and
+// clients handle it the same way.
+func sendError(ctx *fasthttp.RequestCtx, status int, message string) {
+	ctx.SetStatusCode(status)
+	ctx.SetContentType("application/json")
+	ctx.Response.Header.Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(ctx).Encode(map[string]any{
+		"is_bifrost_error": false,
+		"status_code":      status,
+		"error":            map[string]any{"message": message},
+	})
+}
+
+func writeJSON(ctx *fasthttp.RequestCtx, status int, v any) {
+	ctx.SetStatusCode(status)
+	ctx.SetContentType("application/json")
+	ctx.Response.Header.Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(ctx).Encode(v)
+}

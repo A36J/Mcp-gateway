@@ -16,7 +16,7 @@ while IFS= read -r -d '' file; do
 	# between. Identifiers (upstream Go/TS symbols) are not user-facing.
 	hits="$(grep -HnE "[\"'\`>][^\"'\`<]*[Bb][Ii][Ff][Rr][Oo][Ss][Tt]" "$file" \
 		| grep -vE '^[^:]+:[0-9]+:\s*(import\b|export\b.*\bfrom\b|//|\*|"github\.com/)' \
-		| grep -viE 'github\.com/maximhq/bifrost|x-bf-|bifrost_config|BIFROST_[A-Z_]+' || true)"
+		| grep -viE 'github\.com/maximhq/bifrost|x-bf-|x-bifrost-|bifrost_config|is_bifrost_error|BIFROST_[A-Z_]+' || true)"
 	if [ -n "$hits" ]; then
 		echo "$hits"
 		status=1
