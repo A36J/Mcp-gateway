@@ -40,7 +40,10 @@ function stubFor(relPath, source) {
 	const target = "@/app/_fallbacks/enterprise/" + relPath.replace(/\\/g, "/").replace(/\.(ts|tsx)$/, "");
 	const lines = [`// ${STUB_MARKER}: re-exports the upstream fallback until the gateway implements this module.`];
 	lines.push(`export * from "${target}";`);
-	if (/^\s*export\s+default\b/m.test(source) || /export\s*\{[^}]*\bdefault\b[^}]*\}/m.test(source)) {
+	// Comments are stripped first so a commented-out "export default" can't
+	// produce a re-export that fails to compile.
+	const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`])\/\/.*$/gm, "$1");
+	if (/^\s*export\s+default\b/m.test(code) || /export\s*\{[^}]*\bdefault\b[^}]*\}/m.test(code)) {
 		lines.push(`export { default } from "${target}";`);
 	}
 	return lines.join("\n") + "\n";
@@ -57,6 +60,18 @@ for (const file of walk(fallbackRoot)) {
 	fs.mkdirSync(path.dirname(dest), { recursive: true });
 	fs.writeFileSync(dest, stubFor(rel, fs.readFileSync(file, "utf8")));
 	written++;
+}
+
+// Stubs whose upstream fallback no longer exists (upstream removed the module).
+const stale = [];
+for (const file of fs.existsSync(gatewayUiRoot) ? walk(gatewayUiRoot) : []) {
+	const rel = path.relative(gatewayUiRoot, file);
+	if (!fs.existsSync(path.join(fallbackRoot, rel)) && fs.readFileSync(file, "utf8").includes(STUB_MARKER)) stale.push(rel);
+}
+if (stale.length > 0) {
+	console.error(`gateway/ui has ${stale.length} stub(s) for modules upstream no longer has; delete them:`);
+	for (const rel of stale) console.error("  " + rel);
+	if (checkOnly) process.exitCode = 1;
 }
 
 if (checkOnly) {

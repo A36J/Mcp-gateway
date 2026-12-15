@@ -12,6 +12,10 @@
 #                            mode.
 #   SKIP_UI=1                Reuse the dashboard already in gateway/cmd/gateway/ui.
 #   GO_TOOLCHAIN             Go toolchain to use (default go1.27.4, as upstream's go.mod needs).
+#   GATEWAY_VERSION          Version stamped into the binary (default v1.0.0, upstream's default).
+#   BUILD_TAGS               Extra Go build tags, as upstream's `make build`.
+#   GATEWAY_STATIC=1         Link statically on Linux, as upstream's release build does
+#                            (needs static libc, e.g. in an Alpine image).
 #
 # Upstream files are never modified. The ui/app/enterprise link is gitignored
 # by upstream and is removed again when the build finishes.
@@ -24,15 +28,18 @@ embed_dir="$repo_root/gateway/cmd/gateway/ui"
 link="$repo_root/ui/app/enterprise"
 export GOTOOLCHAIN="${GO_TOOLCHAIN:-go1.27.4}"
 
+# Only ever remove a link this script made, never a developer's own link
+# to some other enterprise UI checkout.
+our_link() { [ -L "$link" ] && [ "$(readlink "$link")" = "../../gateway/ui" ]; }
 remove_link() {
-	if [ -L "$link" ]; then rm "$link"; fi
+	if our_link; then rm "$link"; fi
 }
 
 if [ "${SKIP_UI:-0}" != "1" ]; then
 	node "$repo_root/gateway/scripts/ui-stubs.mjs" --check
 
-	if [ -e "$link" ] && [ ! -L "$link" ]; then
-		echo "error: $link exists and is not the gateway's link; refusing to touch it" >&2
+	if { [ -e "$link" ] || [ -L "$link" ]; } && ! our_link; then
+		echo "error: $link exists and is not the gateway's link; move it away first" >&2
 		exit 1
 	fi
 	remove_link
@@ -59,8 +66,14 @@ fi
 mkdir -p "$(dirname "$out")"
 (
 	cd "$repo_root/gateway"
+	ldflags="-w -s -X main.Version=${GATEWAY_VERSION:-v1.0.0}"
+	if [ "${GATEWAY_STATIC:-0}" = "1" ] && [ "$(uname -s)" = "Linux" ]; then
+		ldflags="-w -s -extldflags -static -X main.Version=${GATEWAY_VERSION:-v1.0.0}"
+	fi
+	# Same flags as upstream's `make build`: sqlite_static, stripped, trimpath.
 	CGO_ENABLED=1 GOWORK=off go build -trimpath \
-		-ldflags "-X main.Version=${GATEWAY_VERSION:-v0.0.0-dev}" \
+		-tags "sqlite_static ${BUILD_TAGS:-}" \
+		-ldflags "$ldflags" \
 		-o "$out" ./cmd/gateway
 )
 echo "built $out"

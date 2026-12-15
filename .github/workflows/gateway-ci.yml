@@ -4,12 +4,9 @@ name: gateway-ci
 on:
   push:
     branches: ["claude/gateway-fork"]
+  # No path filter: the add-only check must also run when a change touches
+  # only upstream files, which is exactly what it exists to catch.
   pull_request:
-    paths:
-      - "gateway/**"
-      - "NOTICE"
-      - "GATEWAY_FORK.md"
-      - ".github/workflows/gateway-ci.yml"
   workflow_dispatch:
 
 permissions:
@@ -33,19 +30,20 @@ jobs:
             echo "$changed"
             exit 1
           fi
-      - name: No upstream product name in gateway UI text
-        run: |
-          # Implemented UI files only (stubs re-export upstream); import lines are exempt.
-          hits="$(grep -rniE 'bifrost' gateway/ui --include='*.ts' --include='*.tsx' -l \
-            | xargs -r grep -L 'gateway-ui-stub' \
-            | xargs -r grep -niE 'bifrost' | grep -viE '^\S+:[0-9]+:\s*(import|export) ' || true)"
-          if [ -n "$hits" ]; then
-            echo "$hits"
-            exit 1
-          fi
+      - name: No upstream product name in gateway user-facing text
+        run: gateway/scripts/check-names.sh
 
   build:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
@@ -67,7 +65,7 @@ jobs:
         run: |
           go work init ./core ./framework ./transports $(for d in plugins/*/; do [ -f "$d/go.mod" ] && printf './%s ' "${d%/}"; done)
           rm -rf transports/bifrost-http/ui && cp -r ui/out transports/bifrost-http/ui
-          cd transports/bifrost-http && CGO_ENABLED=1 go build -o ../../tmp/upstream .
+          cd transports/bifrost-http && CGO_ENABLED=1 go build -tags sqlite_static -o ../../tmp/upstream .
       - name: Build the gateway binary
         run: |
           rm -rf gateway/cmd/gateway/ui && cp -r ui/out gateway/cmd/gateway/ui
@@ -78,5 +76,7 @@ jobs:
           cd ui && npx vite build && npm run typecheck
       - name: Vet and test the gateway module
         run: cd gateway && GOWORK=off go vet ./... && GOWORK=off go test ./...
-      - name: Smoke test both binaries
+      - name: Smoke test both binaries (SQLite and Postgres)
+        env:
+          SMOKE_POSTGRES_DSN: "host=127.0.0.1 port=5432 user=postgres password=postgres sslmode=disable"
         run: gateway/scripts/smoke.sh tmp/upstream tmp/gateway

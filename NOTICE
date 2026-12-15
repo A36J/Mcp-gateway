@@ -14,5 +14,11 @@ GATEWAY_FORK.md.
 The upstream project's name and marks are not used to identify this product.
 The Apache License, Version 2.0 grants no trademark rights (section 6).
 
+Binaries also contain third-party components listed in upstream's
+THIRD_PARTY_NOTICES.md, which applies to this product unchanged.
+
+gateway/cmd/gateway/main.go is derived from upstream's
+transports/bifrost-http/main.go and modified by the gateway project.
+
 Third-party notices for components added by the gateway project are listed
 below as they are added.

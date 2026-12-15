@@ -1,6 +1,10 @@
 // Command gateway runs the gateway: the upstream HTTP server with the
 // gateway's enterprise layer added through upstream's extension points.
 //
+// Derived from upstream transports/bifrost-http/main.go (Apache-2.0) and
+// modified by the gateway project: own flag/env names and banner; the
+// enterprise layer is wired in here.
+//
 // P0 (this version) adds nothing yet. It starts the upstream server exactly
 // as the upstream entry point does, so the two builds serve the same thing.
 // The enterprise layer (identity, RBAC/DAC, access profiles, audit,
@@ -52,7 +56,7 @@ func envFirst(names ...string) string {
 
 func main() {
 	if Version == "" {
-		Version = "v0.0.0-dev"
+		Version = "v1.0.0" // same default as upstream's entry point
 	}
 
 	server := upstream.NewBifrostHTTPServer(Version, uiContent)
