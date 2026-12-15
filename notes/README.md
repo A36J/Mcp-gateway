@@ -33,6 +33,8 @@ docs.
 | `notes/research/02-hierarchy-extensibility.md` | Checks whether upstream's hierarchy, roles and profiles can be extended (decision 1) |
 | `notes/research/03-litellm-reference.md` | LiteLLM's MIT core used as a reference for access groups and regex guardrails, including license boundaries |
 | `notes/research/04-compliance.md` | Licence and clean-room rules every agent must follow |
+| `notes/research/05-guardrails-api-spec.md` | Guardrail rules and regex-profile API, CEL variables, runtime algorithm, log contract |
+| `notes/research/06-data-model.md` | Logical DB schema: identity, org tree (closure table), RBAC/DAC scope grammar, access profiles, audit, guardrails, ER diagram |
 | `notes/handoff/HANDOFF.md` | Current status, next steps, how to reproduce the source checkouts |
 
 ## Rules for every agent

@@ -4,6 +4,33 @@ Newest entry first. Each agent adds an entry before it stops.
 
 ---
 
+## 2026-12-15: agent session 1, update 2 (H-6, H-7 done)
+
+- **H-6 done:** `research/05-guardrails-api-spec.md`. Regex-only rule and
+  profile API, built from upstream's config schema, core log types and doc
+  examples.
+- **H-7 done:** `research/06-data-model.md`. All new tables use the `gw_`
+  prefix; upstream tables are never altered. Mirror kinds (team, customer,
+  business unit) sync into upstream's own tables, and other unit types live
+  only in sidecars.
+- Gateway-specific decisions are marked **[G]** in both files. Five of them
+  depart from upstream behaviour, so the user should see them before
+  implementation:
+  - **G-1:** a key owned by a unit is scoped to that unit **and its
+    subtree**. Upstream scopes it to that group only.
+  - **G-2:** deleting a unit re-parents its children to its parent.
+  - **G-3:** guardrail rule `timeout` is in seconds. Upstream's examples are
+    inconsistent here.
+  - **G-4:** every reveal of a redacted log value writes a high-severity
+    audit event.
+  - **G-5:** the audit hash chain (`seq`, `prev_hash`) is in addition to
+    upstream's per-row HMAC.
+- **Research phase complete.** Next is implementation on a new fork branch,
+  starting with P0, once the user says go. Implementation-level open points
+  are D-1 to D-4 in 06 §9.
+
+---
+
 ## 2026-12-15: agent session 1, update (decisions closed)
 
 The user answered H-1 to H-5:
