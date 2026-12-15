@@ -4,6 +4,60 @@ Newest entry first. Each agent adds an entry before it stops.
 
 ---
 
+## 2026-12-16: agent session 1, update 8 (P1 verified end to end with Keycloak)
+
+**On `claude/gateway-fork`, `d7e71dc25`.** Since update 7:
+
+- **Admin endpoints:** identity providers, mapping rules, users and API keys
+  under `/api/gw/*`.
+- **Temp tokens** go through our layer. The known gap from update 7 is
+  closed.
+- **Branding:** `internal/brand` provides the logo, icon, shell rewrite and
+  `/api/branding`.
+- **Gateway dashboard:** `gateway/ui` has a login view (SSO + break-glass),
+  cookie sessions, refresh-on-401, and an i18n rebrand hook.
+  `GATEWAY_ENTERPRISE_UI` now defaults to 1.
+
+**Real Keycloak end to end (Chromium):**
+
+- SSO sign-in lands Alice in the workspace as Admin, via the realm role
+  `gateway-admin` → Admin rule.
+- An IdP role change (to viewer) shows up at the next sign-in.
+- Removing all gateway roles gives a refusal with a reason on the login
+  page; the account is kept and its role removed.
+- No visible upstream name on the login or workspace pages.
+
+**How to reproduce:**
+
+1. Keycloak 26.8.3 comes from **Maven Central**:
+   `org/keycloak/keycloak-quarkus-dist`. GitHub access to the keycloak repo
+   isn't enabled in this session.
+2. Run `bin/kc.sh start-dev --http-port 8085` with
+   `KC_BOOTSTRAP_ADMIN_USERNAME` and `KC_BOOTSTRAP_ADMIN_PASSWORD` set.
+   Java 21 is preinstalled.
+3. Through the admin REST API, create:
+   - realm `acme`;
+   - realm roles `gateway-admin` and `gateway-viewer`;
+   - confidential client `gateway` with redirect
+     `<gateway>/api/scim/oauth/callback` and PKCE S256;
+   - user `alice`, with a verified email.
+4. Register the provider in the gateway with `POST /api/gw/identity-providers`
+   (`type keycloak`, `server_url`, `realm`) and
+   `PUT .../rules`: `realm_access.roles` equals `gateway-admin` → Admin.
+
+**P1 follow-ups** (not blocking):
+
+- The dashboard tries to reach upstream's website and a CDN (upstream UI
+  code, probably its update check). Consider a CSP `connect-src` added
+  through the shell rewriter.
+- The setup checklist still suggests "dashboard auth" and "SCIM". Tailor it.
+- One uninformative page error ("Event") on the workspace.
+
+**Waiting on:** the P1 review subagent. Apply its fixes, then tick P1 and
+start **P2a**.
+
+---
+
 ## 2026-12-16: agent session 1, update 7 (P1 mostly done)
 
 **On `claude/gateway-fork`, `fd073bac9`.** Packages under `gateway/internal/`:
