@@ -65,6 +65,10 @@ the customer level rolls up.
 
 ## What this means for the gateway
 
+> **Outcome:** the user chose upstream's fixed model exactly (see
+> `../decisions.md` item 1). The tree analysis below is kept for the record
+> only.
+
 The user's instinct ("extensible") holds for **roles and profiles** but not
 for **levels**. To model *any* organization's internal hierarchy, the
 gateway needs:

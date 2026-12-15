@@ -5,7 +5,7 @@ on 2026-12-15. Their answers are below with what the research found.
 
 | # | Question | User's answer | Status |
 | --- | --- | --- | --- |
-| 1 | Hierarchy model | "Upstream has 3 levels, but I believe those are extensible, same with roles and budget profiles. Check against the docs." Then, after the check: **"yes tree design please"** | **Decided: typed org-unit tree.** See below and `research/02-hierarchy-extensibility.md` |
+| 1 | Hierarchy model | "Upstream has 3 levels, but I believe those are extensible, same with roles and budget profiles. Check against the docs." Then "yes tree design please". **Revised the same day:** "let's go with the Bifrost approach for the RBAC and DAC, that is the organisation hierarchy; we need the exact flexibility Bifrost offers" | **Decided: upstream's fixed model, exactly.** Customer / Business unit / Team, any number of each, no nesting; teams and BUs link to many customers; upstream's 5 DAC scopes. The tree design is **dropped**. See below |
 | 2 | Access profiles | Build them. Use LiteLLM's OSS core as a reference (it does the same with *access groups*) | **Decided.** Moved into scope. See `research/03-litellm-reference.md` §2 |
 | 3 | Where the fork lives | A new branch | **Decided.** The fork branch is separate from this notes branch and hasn't been created yet |
 | 4 | Deployment for v1 | One server, Postgres | **Decided.** No clustering. Caches are in-process and invalidated on write |
@@ -27,10 +27,25 @@ The user was **half right**:
 | Roles | Yes: Admin, Developer and Viewer, plus any custom roles | Partly. The resources and operations a role can grant are a fixed list in code. The visibility (DAC) scope is one of 5 fixed values |
 | Access profiles | Yes, and they compose (a user can hold several) | Yes, within their fields: providers, models, budgets, rate limits, MCP, relays |
 
-**Decided (user confirmed):** a typed org-unit tree with admin-defined
-levels. It still serves upstream's customer, business-unit and team API as
-views over the tree, so upstream's UI extension points keep working. Design
-outline: `research/01-upstream-enterprise-spec.md` §4.3.
+**Decided (revised by the user):** copy upstream's model exactly. That
+means its flexibility and no more:
+
+- any number of customers, BUs and teams;
+- teams and BUs each linked to any number of customers;
+- users in any number of teams and BUs;
+- unlimited custom roles, with the 5 fixed DAC scopes plus per-resource
+  overrides;
+- unlimited, composable access profiles.
+
+There is no nesting and no custom level types. This also settles the
+earlier **[G]** choices the other way:
+
+- A group-owned key is scoped to that group only.
+- Deleting a group never deletes or re-parents other groups. A customer
+  delete only unlinks its teams and BUs.
+
+Design: `research/06-data-model.md` §2 and §3. The earlier tree proposal in
+`research/01-upstream-enterprise-spec.md` §4.2–4.3 is **superseded**.
 
 ## Effects on the plan
 

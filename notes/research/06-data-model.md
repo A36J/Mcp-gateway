@@ -1,8 +1,8 @@
 # Data model (H-7)
 
-The logical schema for the gateway's enterprise layer: identity, org tree,
+The logical schema for the gateway's enterprise layer: identity, org hierarchy,
 RBAC/DAC, access profiles, audit, and guardrails. It follows decisions 1
-(tree), 2 (profiles), 4 (single server, Postgres), 5 (OIDC and Keycloak),
+(upstream's fixed hierarchy, revised), 2 (profiles), 4 (single server, Postgres), 5 (OIDC and Keycloak),
 6 (regex guardrails), 9 (keep wire identifiers) and 10 (no SCIM).
 
 This is a design document. Column types are logical; implementing agents
@@ -15,24 +15,23 @@ pick exact SQL types and write the migrations.
 1. **Add-only.** Every new table has the prefix `gw_`. Upstream tables
    (`governance_*`, `logs`, …) are **not altered**. Where upstream needs to
    see our data, we either:
-   - **mirror** rows into upstream tables through its own store API, e.g. a
-     unit of type `team` gets a `governance_teams` row with the same ID; or
+   - use upstream's own tables for teams and customers, written through its
+     store API, and add only sidecar tables for what they can't hold; or
    - answer through upstream's resolver hooks (`ExternalQuotaBudgetResolver`,
      `VirtualKeyAssigneeResolver`, `VirtualKeyBusinessUnitResolver`, …).
 2. **Two databases, as upstream:**
    - The **config store** (Postgres) holds every `gw_*` table except audit
-     events and log sidecars.
-   - The **log store** (Postgres) holds `gw_audit_events` and
-     `gw_log_units`.
+     events.
+   - The **log store** (Postgres) holds `gw_audit_events`.
    - v1 supports Postgres only (decision 4). SQLite is out.
 3. **IDs** are UUID strings, matching upstream's `varchar(255)` string IDs,
-   so mirrored rows can share an ID. Every table has `created_at` and
+   so our rows can reference upstream rows directly. Every table has `created_at` and
    `updated_at`. Every user-editable table has `created_by` (user ID,
    nullable), which DAC uses.
 4. **Source tracking.** Anything identity can grant (role, membership,
    profile) records **where it came from**. Syncs only change rows from
    their own source.
-5. **Caches** (principal, unit sets, compiled CEL, profile instances) are
+5. **Caches** (principal, group sets, compiled CEL, profile instances) are
    in-process and invalidated on write. No gossip (decision 4).
 
 ---
@@ -65,13 +64,13 @@ One table for all rule kinds.
 | Column | Notes |
 | --- | --- |
 | `id`, `provider_id` | |
-| `kind` | `role` \| `unit` \| `access_profile` |
+| `kind` | `role` \| `team` \| `business_unit` \| `access_profile` |
 | `position` | list order: it breaks role ties and drives the `order` strategy |
 | `attribute` | dotted claim path, e.g. `realm_access.roles` or `groups` |
 | `operator` | `equals` \| `contains` \| `any` (`any` = upstream's `"*"`). Operators come from LiteLLM; `any` matches only when the attribute is present |
 | `value` | |
 | `target_role_id` | for `role` rules |
-| `target_unit_id`, or `target_unit_type` + `target_unit_name` | for `unit` rules. With the type and name pair, a missing unit is auto-created |
+| `target_team_name` / `target_business_unit_name` | for `team` and `business_unit` rules. A missing team or BU is auto-created. Customers are never targets |
 | `target_profile_id` | for `access_profile` rules |
 
 **Trusted roots** (from LiteLLM): `attribute` must start at a claim taken
@@ -142,98 +141,82 @@ state.
 
 ---
 
-## 2. Org tree (decision 1)
+## 2. Org hierarchy: upstream's fixed model (decision 1, revised)
 
-### `gw_org_unit_types`
+Exactly upstream's model: **Customer**, **Business unit**, **Team**, plus
+users. You can create any number of each. They cannot nest, and you can't
+add a level.
+
+| Entity | Belongs to | Members | Can own keys | Access profile |
+| --- | --- | --- | --- | --- |
+| Customer | – | teams and BUs (many-to-many) | yes | one |
+| Business unit | any number of customers | users | yes | one |
+| Team | any number of customers | users | yes | one |
+| User | any number of teams and BUs | – | yes | several |
+
+- Users reach customers **only through** their teams and BUs.
+- **Customers are never synced** from the IdP. Teams and BUs can be, and IdP
+  rules auto-create missing ones.
+
+### Storage (add-only)
+
+| Entity | Where it lives |
+| --- | --- |
+| Team | upstream `governance_teams`, written through upstream's store API |
+| Customer | upstream `governance_customers`, written through upstream's store API |
+| Business unit | **`gw_business_units`** (upstream has no BU table; see below) |
+
+**`gw_business_units`**:
 
 | Column | Notes |
 | --- | --- |
-| `id`, `key` | `key` is a slug, unique |
-| `display_name` | |
-| `can_own_keys` | |
-| `can_hold_profile` | |
-| `allows_direct_members` | |
-| `allowed_parent_type_ids` | jsonb list; empty = any |
-| `mirror_kind` | `team` \| `customer` \| `business_unit` \| null |
-| `is_system` | |
-
-Seeded: `customer` (mirror `customer`), `business_unit` (mirror
-`business_unit`), `team` (mirror `team`). Admins add more, e.g. `division`,
-`department`, `squad`.
-
-### `gw_org_units`
-
-| Column | Notes |
-| --- | --- |
-| `id` | equals the mirror row's ID when `mirror_kind` is set |
-| `type_id`, `name` | unique `(type_id, name)` |
-| `parent_id` | nullable: the primary reporting line |
-| `access_profile_id` | nullable. At most one profile per unit (upstream: one per group) |
+| `id`, `name` | `name` is unique and **immutable** (upstream) |
+| `rate_limit_id` | nullable, points at an upstream `governance_rate_limits` row. These are legacy limits; BU legacy budgets are upstream `governance_budgets` rows with `business_unit_id` set, which that table already has |
+| `calendar_aligned` | |
 | `disable_content_logging` | tri-state |
-| `name_locked` | upstream: BU names immutable; IdP-wildcard-created teams follow IdP renames |
 | `source` | `manual` \| `idp` \| `config` |
-| `config_hash` | for config.json sync, as upstream |
-
-### `gw_org_unit_links`
-
-Matrix and secondary parents, e.g. one team under several customers
-(upstream's many-to-many).
-
-Columns: `child_id`, `parent_id`, `created_by`. Primary key
-`(child_id, parent_id)`.
-
-### `gw_org_unit_closure`
-
-Columns: `ancestor_id`, `descendant_id`, `depth`. Primary key
-`(ancestor_id, descendant_id)`. Indexed on `(descendant_id)` and
-`(ancestor_id, depth)`.
-
-It's built over the **DAG** of `parent_id` plus `gw_org_unit_links`. Each
-unit has the self-row `depth 0`. When two paths exist, `depth` is the
-shortest.
-
-**Maintenance** happens in the same transaction as the edge change:
-
-- **Insert an edge** (a, d): add `{x ∈ ancestors(a)} × {y ∈ descendants(d)}`
-  and keep the minimum depth.
-- **Delete or reparent:** recompute the descendants' rows from the remaining
-  edges. Org trees are small, so a subtree rebuild is fine.
-- **Reject:** cycles (`d` is already an ancestor of `a`), depth > 16, and
-  parent types not in `allowed_parent_type_ids`.
-
-### `gw_memberships`
-
-| Column | Notes |
-| --- | --- |
-| `user_id`, `unit_id` | unique `(user_id, unit_id)`; a single source per row |
-| `source` | `manual` \| `claims` (`scim_attr` and `scim_group` are reserved for later) |
-| `mapping_rule_id` | nullable |
+| `config_hash` | |
 | `created_by` | |
 
-**Takeover rule:** when an IdP rule grants a membership that exists as
-`manual`, the row becomes `claims` and follows the IdP from then on.
+**Customer links** (many-to-many, which upstream's single
+`governance_teams.customer_id` can't hold):
 
-### Mirrors into upstream (add-only)
+- **`gw_team_customers`**: `team_id`, `customer_id`, `created_by`. Primary
+  key is the pair.
+  - Upstream's `governance_teams.customer_id` is kept equal to the
+    **first** linked customer, so OSS read paths stay correct.
+  - config.json's team `customer_id` creates the first link, as upstream.
+- **`gw_business_unit_customers`**: `business_unit_id`, `customer_id`,
+  `created_by`. Primary key is the pair.
 
-Done through upstream's store API, never with raw SQL:
+**Memberships** (no per-member roles, as upstream):
 
-| Unit type `mirror_kind` | Upstream row | Kept in sync |
-| --- | --- | --- |
-| `team` | `governance_teams` (same `id`, `name`) | `customer_id` is set to the unit's **nearest** `customer`-kind ancestor. Upstream allows only one, so the full many-to-many lives in our tables |
-| `customer` | `governance_customers` (same `id`, `name`) | |
-| `business_unit` | none (upstream has no BU table) | upstream's `business_unit_id` columns on `governance_virtual_keys` and `governance_budgets` hold our unit ID |
-| any other type | none | ownership and attribution go through our sidecar tables (§4, §5) |
+- **`gw_team_members`**: `team_id`, `user_id`, `source`, `mapping_rule_id`,
+  `created_by`. Primary key `(team_id, user_id)`.
+- **`gw_business_unit_members`**: same columns, keyed by `business_unit_id`.
+- `source` is `manual` or `claims`. SCIM sources are reserved for later.
+- **Takeover:** if the IdP grants a membership that already exists as
+  `manual`, the IdP takes it over: the row becomes `claims` and follows the
+  IdP from then on, including removal.
 
-**Upstream-compatible API** (`/api/governance/teams`, `/business-units`,
-`/customers`, and their `members`, `users` and `customers` sub-routes) is
-served as views over units of those three kinds.
+**Group access profile**, one per group:
 
-### Deletion semantics (upstream rules, generalized)
+- **`gw_group_access_profiles`**: `group_kind` (`team` \| `business_unit` \|
+  `customer`), `group_id`, `profile_id`. Primary key
+  `(group_kind, group_id)`.
+- This is a sidecar because upstream's `access_profile` field on teams and
+  customers exists only in the config file and isn't stored.
+- A group has **either** a profile **or** legacy budgets and a rate limit,
+  never both. Upstream's governance plugin asks a registered check before
+  it writes limits; we register that check.
+
+### Deletion (upstream rules)
 
 | Deleted | Effect |
 | --- | --- |
-| a unit | its memberships, links, profile attachment and alert rules are removed. Its keys are kept but unowned. Its children are **re-parented** to its parent **[G]**. A customer-kind unit doesn't delete its children, only unlinks them, as upstream |
-| a unit type | refused while units of that type exist |
+| **Team** | memberships, customer links, profile attachment, budgets, rate limit and alert rules are removed. Keys are kept but unowned |
+| **Business unit** | same as a team |
+| **Customer** | profile attachment, budgets, rate limit and alert rules are removed. Its teams and BUs are **unlinked, not deleted**. Keys are kept but unowned |
 
 ---
 
@@ -244,8 +227,7 @@ served as views over units of those three kinds.
 Seeded from code, read-only. Columns: `id`, `resource`, `operation`,
 `description`. Unique `(resource, operation)`.
 
-- **Resources:** the 55 values of the UI `RbacResource` enum, plus
-  `OrgUnitTypes` **[G]**.
+- **Resources:** the 55 values of the UI `RbacResource` enum.
 - **Operations:** `View`, `Create`, `Update`, `Delete`, `Download`,
   `Reveal`, `CreateStandalone`, `ViewAs`.
 
@@ -255,45 +237,57 @@ Seeded from code, read-only. Columns: `id`, `resource`, `operation`,
 | --- | --- |
 | `id`, `name` (unique), `description` | |
 | `is_system` | Admin, Developer and Viewer can't be deleted |
-| `dac_scope` | see below |
+| `dac` | one of `own-data`, `team-data`, `business-unit-data`, `customer-data`, `all-data` |
 
 ### Other RBAC tables
 
 - `gw_role_permissions`: `role_id`, `permission_id`. Primary key is the
   pair.
-- `gw_role_dac_overrides`: `role_id`, `resource`, `dac_scope`. Primary key
-  `(role_id, resource)`.
+- `gw_role_dac_overrides`: `role_id`, `resource`, `dac` (the `entity_dac`
+  map). Primary key `(role_id, resource)`.
 - `gw_role_profile_links`: `role_id`, `profile_id`, `default_for_new_users`.
-  A profile attached to a role.
 
-### DAC scope grammar (decision 1)
+### DAC: upstream's exact semantics
 
-Stored as a string, validated on save. Invalid values are rejected; config
-entries with invalid values are skipped with a warning.
+The five values are **separate scopes, not a ladder**. Every scope includes
+the person's own data. A person in several groups sees all of them
+combined.
 
-| Scope | Visible units U(p) for person p | Upstream equivalent |
-| --- | --- | --- |
-| `own` | none: only p's own rows | `own-data` |
-| `member:<type,…\|*>` | units p is directly in, filtered to those types | `team-data` = `member:team`; `business-unit-data` = `member:business_unit` |
-| `subtree:<type,…\|*>` | p's direct units of those types, plus all their descendants | (new) "my department and below" = `subtree:department` |
-| `ancestor_subtree:<type>` | every ancestor of type T of p's units (closure), plus all *their* descendants | `customer-data` = `ancestor_subtree:customer` |
-| `all` | everything | `all-data` |
+| Scope | Visible groups G(p) for person p |
+| --- | --- |
+| `own-data` | none: only p's own rows |
+| `team-data` | the teams p is a member of |
+| `business-unit-data` | the BUs p is a member of |
+| `customer-data` | C = the customers linked to p's teams and BUs; G = C ∪ every team and BU linked to any customer in C |
+| `all-data` | everything, including rows with no owner |
 
-- Every scope **includes `own`**. Scopes are **not** a ladder, as in
-  upstream: `member:team` doesn't include `member:business_unit`.
-- Resolution runs at authentication time, giving a `Principal`: `{user_id,
-  role_id, perms bitset, scope per resource → set of unit IDs (U) and user
-  IDs (members of U)}`. It's cached per user and dropped on membership,
-  role, closure or role-scope change.
-- Machine credentials:
+For the per-resource table of what each scope shows (users, keys, logs,
+audit, prompts and so on), use upstream's matrix (01 §6.2) as-is.
 
-  | Credential | Scoped as |
-  | --- | --- |
-  | VK owned by a user | that user's principal |
-  | VK owned by unit X | `subtree:*` rooted at X **[G]** (upstream: that group only) |
-  | VK with no owner | unscoped |
-  | API key | its owner |
-  | IdP JWT | that user |
+**Machine credentials** (upstream table):
+
+| Credential | Scoped as |
+| --- | --- |
+| A user's key | that user's principal; if unassigned, its creator's |
+| Team-owned key | `team-data` over **that team only** |
+| BU-owned key | `business-unit-data` over that BU |
+| Customer-owned key | `customer-data` over that customer |
+| Key with no owner | unscoped |
+| API key | its owner |
+| IdP JWT | that user |
+
+**Rows with no owner:**
+
+- Prompts, API keys, guardrails, access profiles and projects with no owner
+  are visible to everyone.
+- Keys, users, groups, logs and audit rows with no owner are visible only to
+  `all-data`.
+- Users in no group are visible only to themselves and to `all-data`.
+
+**Resolution** runs at authentication time, giving a `Principal`:
+`{user_id, role_id, perms bitset, dac per resource → team IDs, BU IDs,
+customer IDs, and the user IDs of members of those groups}`. It's cached per
+user and dropped on membership, link, role or role-DAC change.
 
 ---
 
@@ -355,15 +349,15 @@ several sources at once, one row each.
 - **Effective source precedence:** `idp` > `role` > `manual`.
 - An `idp` row can't be detached by hand.
 
-Unit holders use `gw_org_units.access_profile_id`: one profile per unit,
-giving one shared instance.
+Group holders use `gw_group_access_profiles` (§2): one shared instance per
+group.
 
-**`gw_profile_instances`**: the budget and rate-limit instances.
+**`gw_profile_instances`**:
 
 | Column | Notes |
 | --- | --- |
 | `id`, `profile_id` | |
-| `holder_kind` | `user` \| `unit` |
+| `holder_kind` | `user` \| `team` \| `business_unit` \| `customer` |
 | `holder_id` | |
 | `profile_version` | |
 | `is_active` | |
@@ -383,65 +377,59 @@ Unique `(profile_id, holder_kind, holder_id)`.
   `token_current_usage`, `token_last_reset`, `request_current_usage`,
   `request_last_reset`.
 
-### Virtual-key ownership sidecar
+### Virtual-key ownership
 
-**`gw_virtual_key_owners`**: one owner per key.
+A key has **at most one** owner. Setting one clears the others.
 
-| Column | Notes |
-| --- | --- |
-| `virtual_key_id` | primary key |
-| `owner_kind` | `user` \| `unit` |
-| `owner_id` | |
-| `locked` | true while the owner holds any profile |
-
-- For mirror kinds, the upstream `team_id`, `customer_id` and
-  `business_unit_id` columns on `governance_virtual_keys` are also kept in
-  sync.
-- Other unit types exist only here.
+- **Team, BU or customer owner:** upstream's `team_id`, `business_unit_id`
+  and `customer_id` columns on `governance_virtual_keys` already exist; we
+  use them.
+- **User owner:** sidecar **`gw_virtual_key_users`** (`virtual_key_id` as
+  primary key, `user_id`). This is upstream's `enterprise_virtual_key_users`
+  link under our name. Served to upstream through
+  `VirtualKeyAssigneeResolver`.
+- **Locked** isn't stored. It's derived as "the owner holds a profile".
 - **`gw_virtual_key_rotations`**: `virtual_key_id`, `profile_id`,
   `scheduled_for`, `rotated_at`, `status`. Unique
-  `(virtual_key_id, profile_id, scheduled_for)` guarantees "never rotate
-  twice per run".
+  `(virtual_key_id, profile_id, scheduled_for)`.
 
-### Charging set for one request (decision 1 + upstream rule 2)
+### Charging set for one request (upstream rules)
 
-1. The user's **paying personal instance**: one of their user instances
-   whose profile allows the model and still has room. Deterministic choice
-   **[G]**: the most specific allow (model > provider > all), then the most
-   remaining budget, then `profile_id`.
-2. Plus **every unit instance** for U = ancestors(units of the user) from
-   the closure, plus link parents, **each counted once**, whose profile has
-   a budget line for this provider or model, or a global line.
-3. The request is allowed only if **all** charged instances have room. The
-   full cost is added to each.
-4. A group-owned key is charged on its owner unit's instance plus every
-   ancestor unit instance.
+**A user's own request** (their key or their sign-in):
 
-Upstream charged only customers above teams and BUs. The tree generalizes
-this to every ancestor level that holds a profile.
+1. **One** personal instance pays: one that allows the model and has room.
+   Deterministic choice **[G]**: the most specific allow (model > provider >
+   all), then the most remaining budget, then `profile_id`. If none can pay,
+   the group profiles pay alone.
+2. Plus **every** team the user is in, **every** BU, and **every** customer
+   linked to those teams and BUs, each counted once. That covers profile
+   instances and legacy limits alike. A group profile's provider or model
+   budget is charged only when it has a line for that provider or model.
+3. The request is allowed only if every charged budget and rate limit has
+   room. The full cost is added to each.
+
+**A group-owned key:**
+
+| Key owned by | Charged |
+| --- | --- |
+| team | the key's own limits (if it has no profile), the team, every customer linked to the team |
+| BU | the key's own limits (if it has no profile), the BU, every customer linked to the BU |
+| customer | the key's own limits (if it has no profile), that customer |
 
 ---
 
 ## 5. Logs and attribution (log store)
 
-Upstream's `logs` row already carries:
+No sidecar is needed. Upstream's `logs` row already carries:
 
-- `virtual_key_id`, `user_id`, `user_name`, `user_email`
-- `team_id(s)`, `customer_id(s)`, `business_unit_id(s)` and their names
-- `project_id`
+- `user_id`, `user_name`, `user_email`
+- `team_id`/`team_ids`, `business_unit_id`/`business_unit_ids`,
+  `customer_id`/`customer_ids`, and their names
 
-These are filled from governance context keys. The gateway fills them for
-the three mirror kinds.
-
-**`gw_log_units`** (sidecar, log store): `log_id`, `unit_id`. Indexed on
-`(unit_id, log_id)`.
-
-- It holds **every** unit (all types, the whole ancestor set) the request
-  was attributed to, written at log time. DAC and analytics filter through
-  it.
-- It's stored, not computed, so requests made with a group key stay with
-  the group after the sender leaves.
-- MCP logs get the same sidecar: `gw_mcp_log_units`.
+These are filled from upstream's governance context keys
+(`BifrostContextKeyGovernanceTeamIDs` …). DAC filters on those columns
+through `QueryScope`. Requests made with a group key stay with the group,
+because attribution is stored on the row at write time.
 
 ---
 
@@ -464,8 +452,8 @@ The columns match the published upstream list (01 §8.2), plus our chain:
 - `signature`, `created_at`
 - **[G]** `seq` (bigint, monotonic), `prev_hash`, `row_hash`: the chain, so
   deletions can be detected
-- **[G]** `initiator_unit_ids` (jsonb): for DAC. Audit visibility is "own
-  changes + members' changes"
+- **[G]** `initiator_team_ids`, `initiator_business_unit_ids` (jsonb): for
+  DAC. Audit visibility is "own changes + members' changes"
 
 Indexes: `(event_time)`, `(event_name, event_time)`,
 `(initiator_id, event_time)`, `(target_type, target_id)`, `(seq)` unique.
@@ -518,27 +506,28 @@ erDiagram
   gw_roles ||--o{ gw_role_permissions : grants
   gw_permissions ||--o{ gw_role_permissions : ""
   gw_roles ||--o{ gw_role_dac_overrides : scopes
-  gw_org_unit_types ||--o{ gw_org_units : types
-  gw_org_units ||--o{ gw_org_units : "parent_id"
-  gw_org_units ||--o{ gw_org_unit_links : "matrix parent"
-  gw_org_units ||--o{ gw_org_unit_closure : "ancestor/descendant"
-  gw_users ||--o{ gw_memberships : ""
-  gw_org_units ||--o{ gw_memberships : ""
+  governance_teams ||--o{ gw_team_members : ""
+  gw_business_units ||--o{ gw_business_unit_members : ""
+  gw_users ||--o{ gw_team_members : ""
+  gw_users ||--o{ gw_business_unit_members : ""
+  governance_customers ||--o{ gw_team_customers : ""
+  governance_teams ||--o{ gw_team_customers : ""
+  governance_customers ||--o{ gw_business_unit_customers : ""
+  gw_business_units ||--o{ gw_business_unit_customers : ""
+  gw_access_profiles ||--o{ gw_group_access_profiles : "held by team/BU/customer"
   gw_access_profiles ||--o{ gw_budget_templates : ""
   gw_access_profiles ||--o{ gw_rate_limit_templates : ""
   gw_access_profiles ||--o{ gw_profile_provider_configs : ""
   gw_access_profiles ||--o{ gw_profile_resources : ""
   gw_access_profiles ||--o{ gw_access_profile_versions : ""
-  gw_access_profiles ||--o{ gw_role_profile_links : ""
   gw_roles ||--o{ gw_role_profile_links : ""
-  gw_access_profiles ||--o{ gw_profile_assignments : ""
+  gw_access_profiles ||--o{ gw_role_profile_links : ""
   gw_users ||--o{ gw_profile_assignments : ""
-  gw_org_units }o--o| gw_access_profiles : "holds one"
+  gw_access_profiles ||--o{ gw_profile_assignments : ""
   gw_access_profiles ||--o{ gw_profile_instances : ""
   gw_profile_instances ||--o{ gw_budget_usage : ""
   gw_profile_instances ||--o{ gw_rate_limit_usage : ""
-  gw_virtual_key_owners }o--|| gw_users : "owner (user)"
-  gw_virtual_key_owners }o--|| gw_org_units : "owner (unit)"
+  governance_virtual_keys ||--o| gw_virtual_key_users : "user owner"
   gw_guardrail_rules ||--o{ gw_guardrail_rule_profiles : ""
   gw_guardrail_profiles ||--o{ gw_guardrail_rule_profiles : ""
 ```
@@ -549,11 +538,11 @@ erDiagram
 
 - **D-1:** exact Postgres types and migration tooling. Upstream uses GORM
   migrations through `framework/migrator`; reuse it.
-- **D-2:** which upstream store APIs to use for mirror writes, so upstream's
+- **D-2:** which upstream store APIs to use for team and customer writes, so upstream's
   in-memory governance state reloads (`GovernanceManager` reload hooks).
 - **D-3:** whether `gw_log_units` is written by our logging hook or by
   extending upstream's log writer through a plugin. Prefer a plugin
   (add-only).
-- **D-4:** performance target. The closure lookup plus principal cache must
+- **D-4:** performance target. The principal cache must
   add <1 ms per request at p99. Upstream advertises ~11 µs overhead, so
   everything on the hot path must come from cache.

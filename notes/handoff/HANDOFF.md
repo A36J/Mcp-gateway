@@ -4,6 +4,35 @@ Newest entry first. Each agent adds an entry before it stops.
 
 ---
 
+## 2026-12-15: agent session 1, update 3 (hierarchy reverted to upstream's model)
+
+The user revised decision 1: **use upstream's org hierarchy, RBAC and DAC
+exactly**, with "the exact flexibility Bifrost offers".
+
+- **Model:** Customer / Business unit / Team; teams and BUs many-to-many
+  with customers; users in many teams and BUs; the 5 fixed DAC scopes plus
+  per-resource overrides. The tree design is dropped.
+- **G-1 and G-2 are resolved upstream's way:**
+  - A group-owned key is scoped to that group only.
+  - Deleting a group never deletes or re-parents others. A customer delete
+    unlinks its teams and BUs.
+- **RBAC privilege-escalation guard dropped** (upstream has none). The docs'
+  warning stays: only admins get RBAC and Users write.
+- **`06-data-model.md` §2–§5 rewritten:**
+  - Teams and customers use upstream's own tables.
+  - New tables: `gw_business_units`, `gw_team_customers`,
+    `gw_business_unit_customers`, `gw_team_members`,
+    `gw_business_unit_members`, `gw_group_access_profiles`,
+    `gw_virtual_key_users`.
+  - Log attribution uses upstream's existing team, BU and customer ID
+    columns, so the log sidecar is gone.
+  - Removed: the closure table, the custom unit types, and the `units` /
+    `unit_types` CEL variables (05).
+- **G-3 to G-5 still stand:** seconds timeout, audited reveal, audit hash
+  chain.
+
+---
+
 ## 2026-12-15: agent session 1, update 2 (H-6, H-7 done)
 
 - **H-6 done:** `research/05-guardrails-api-spec.md`. Regex-only rule and
@@ -35,7 +64,7 @@ Newest entry first. Each agent adds an entry before it stops.
 
 The user answered H-1 to H-5:
 
-- **H-1:** typed org-unit tree. **Confirmed.**
+- **H-1:** typed org-unit tree. **Confirmed** (later reverted to upstream's model; see update 3).
 - **H-2:** keep `x-bf-*`, `sk-bf-*` and `bifrost_config` as wire identifiers.
 - **H-3:** Keycloak (open source, Apache-2.0) is the second identity
   provider. It can run in docker compose for development and tests.
@@ -96,8 +125,8 @@ Places to read in upstream:
 | --- | --- |
 | P0 | Fork branch: import upstream unchanged. Add a gateway module with its own `main` wrapping the upstream server. Add `ui/app/enterprise/` re-exporting the fallbacks. CI builds the OSS and the gateway variants |
 | P1 Identity | users, sessions, generic OIDC login, attribute memory, role mapping and refusal rules, admin API keys, `/me`, local-admin break-glass. Then Keycloak (realm roles via the access token, `realm_access.roles`) |
-| P2a Org + RBAC + DAC | typed org-unit tree (if confirmed) and memberships with sources; role and permission catalogue; route→permission middleware; DAC through `QueryScope`; upstream-compatible team, BU and customer routes; view-as |
-| P2b Access profiles | upstream semantics plus LiteLLM's access-group resource arrays and trusted-root IdP rules; budget templates, per-user and per-unit instances; charging up the tree |
+| P2a Org + RBAC + DAC | upstream's Customer/BU/Team model, many-to-many customer links and memberships with sources; role and permission catalogue; route→permission middleware; DAC through `QueryScope`; upstream-compatible team, BU and customer routes; view-as |
+| P2b Access profiles | upstream semantics plus LiteLLM's access-group resource arrays and trusted-root IdP rules; budget templates, per-user and per-unit instances; charging per upstream (personal + every team, BU and linked customer) |
 | P3 Audit | consume `RecordAuditChange`; HMAC signing and key rotation; hash chain; list, detail, verify and export; retention; boot-settings diff |
 | P4 Guardrails (regex only) | rules (CEL) and regex profiles; prebuilt catalogue (RE2 rewrites for 8 patterns); block, redact and detect; redaction modes and Reveal; streaming holdback; monitor mode; fail-closed |
 | ~~P5~~ | SCIM 2.0 and directory sync: **out of v1** (decision 10) |

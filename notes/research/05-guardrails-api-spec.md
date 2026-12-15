@@ -77,8 +77,6 @@ Each error body has `{error:{type:"validation_error", field, message}}` **[G]**:
 | `teams` | list(string) | both | |
 | `business_units` | list(string) | both | |
 | `customer` | string | both | |
-| `units` **[G]** | list(string) | both | **every org unit the request belongs to, plus all their ancestors** (tree, decision 1) |
-| `unit_types` **[G]** | map(string, list(string)) | both | `{ "department": [ids…], "division": [ids…] }` |
 | `role` **[G]** | string | both | role ID |
 | `model`, `provider`, `params`, `service_tier` | string, string, map, string | llm only | `service_tier` is the *requested* tier, `""` if none |
 | `mcp_client`, `mcp_tool`, `mcp_arguments` | string, string, map | mcp only | |
@@ -286,7 +284,7 @@ Log outcome values for filtering and routing: `blocked`, `detected`,
 7. MCP target: the same flow over the parsed tool arguments (input) and
    text-bearing results (output).
 
-## 6. DAC and visibility (ties into decision 1)
+## 6. DAC and visibility
 
 - Guardrail rules and profiles are a **shared library**:
   - Rows with no owner (`created_by` NULL) are visible to everyone with

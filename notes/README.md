@@ -11,7 +11,7 @@ We will fork an Apache-2.0 LLM/MCP gateway and change none of its upstream
 code. On top of it we add our own clean-room versions of these features:
 
 - SSO (OIDC; SCIM later)
-- RBAC and DAC, modelled on the organization's hierarchy
+- RBAC and DAC on upstream's Customer / Business unit / Team hierarchy
 - Access profiles (policy and budget bundles)
 - Regex guardrails
 - Audit logs
@@ -34,7 +34,7 @@ docs.
 | `notes/research/03-litellm-reference.md` | LiteLLM's MIT core used as a reference for access groups and regex guardrails, including license boundaries |
 | `notes/research/04-compliance.md` | Licence and clean-room rules every agent must follow |
 | `notes/research/05-guardrails-api-spec.md` | Guardrail rules and regex-profile API, CEL variables, runtime algorithm, log contract |
-| `notes/research/06-data-model.md` | Logical DB schema: identity, org tree (closure table), RBAC/DAC scope grammar, access profiles, audit, guardrails, ER diagram |
+| `notes/research/06-data-model.md` | Logical DB schema: identity, Customer/BU/Team hierarchy (upstream model), RBAC/DAC, access profiles, audit, guardrails, ER diagram |
 | `notes/handoff/HANDOFF.md` | Current status, next steps, how to reproduce the source checkouts |
 
 ## Rules for every agent

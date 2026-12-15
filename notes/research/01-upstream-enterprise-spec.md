@@ -310,7 +310,7 @@ the SSRF guard reach private IdPs.
 - Memberships carry no per-member role ("no team managers"). Visibility comes
   from the person's role and its DAC scope.
 
-### 4.2 The limitation for us
+### 4.2 The limitation for us (kept for the record; the user accepted it)
 
 Real organizations are trees of **arbitrary depth with typed levels**, such
 as Company → Division → Department → Team → Squad, plus matrix overlays like
@@ -319,7 +319,7 @@ sibling kinds under a reseller-style "customer". Its DAC scopes do not
 follow descendants: being in Engineering doesn't let you see the Platform
 team under it.
 
-### 4.3 Proposal (decision needed: see §9, Q1)
+### 4.3 Proposal (SUPERSEDED: the user chose upstream's fixed model; see `../decisions.md` item 1 and `06-data-model.md` §2)
 
 **A generalized org-unit tree, with Bifrost's three kinds as the default
 unit types.**
@@ -404,10 +404,10 @@ UI renders, even when nothing enforces them yet.
   `{resource: {operation: bool}}`, which feeds the UI's `RbacProvider`.
 - The permission check runs on *every* request, including view-as tabs.
 - Warning from the docs, which we keep: anyone who can edit roles or assign
-  them is effectively an admin. Holding `RBAC:Update` should require
-  `all-data` scope, or we block privilege escalation outright: a user can't
-  grant permissions they don't hold, or a scope wider than their own. **Our
-  version is stricter than Bifrost here.**
+  them is effectively an admin. **Decision 1 (revised) says RBAC follows
+  upstream exactly**, so there is no extra escalation guard; grant `RBAC` and
+  `Users` write permissions only to administrators. (An earlier draft
+  proposed a stricter guard; it was dropped. The user can still ask for it.)
 
 ### 5.4 API (from the OpenAPI)
 
@@ -493,10 +493,11 @@ Rows the table leaves out follow the docs page. The full matrix is at
 ### 6.3 Implementation sketch
 
 - After authN, resolve a `Principal`: `{user_id, role, dac per resource,
-  unit_ids (expanded by scope through the closure table), via_key_owner}`.
+  team, BU and customer IDs expanded per upstream's scope rules (`06-data-model.md`
+  §3), via_key_owner}`.
 - One middleware sets `queryscope.WithQueryScope(ctx, f)`, where `f` is
   chosen **per resource** from the route table. Each scoped table needs
-  owner columns (`created_by`, `owner_user_id`, `owner_unit_id`). Request
+  owner columns (`created_by`, the key's user/team/BU/customer owner). Request
   logs already carry the VK, team and customer, and we add `user_id` and
   `unit_ids` attribution at write time.
 - `DimensionScope` bounds group-by values in analytics, so a team lead's
@@ -541,7 +542,7 @@ Rule fields:
 - MCP only: `mcp_client`, `mcp_tool`, `mcp_arguments`
 
 Message content is **not** available to CEL: profiles inspect the content.
-With our tree (§4), we add `units` (all ancestor unit IDs) and `unit_types`.
+(An earlier draft added tree variables here; dropped with the tree.)
 
 ### 7.2 Runtime semantics
 
