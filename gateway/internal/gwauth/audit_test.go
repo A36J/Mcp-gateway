@@ -25,6 +25,7 @@ func TestAuditCollector(t *testing.T) {
 	status(t, e, "PUT", "/api/governance/rbac/roles/1/permissions", mgrKey, `{"permission_ids":[]}`) // escalation refused
 	e.do("POST", "/api/session/login", map[string]string{"Origin": "http://" + host}, nil, `{"username":"x@y","password":"nope-nope-nope"}`)
 	e.do("DELETE", "/api/providers/openai", admin, nil, "") // upstream route, derived event
+	e.do("POST", "/api/session/ws-ticket", admin, nil, "")  // query-style POST: a read
 
 	var events []store.AuditEvent
 	e.acc.DB.Order("seq").Find(&events)
@@ -43,7 +44,7 @@ func TestAuditCollector(t *testing.T) {
 			t.Errorf("missing %s in %s", want, got)
 		}
 	}
-	if strings.Contains(got, "role.viewed") {
+	if strings.Contains(got, "role.viewed") || strings.Contains(got, "session.") {
 		t.Errorf("a plain read was recorded: %s", got)
 	}
 	if events[0].Changes == "" || !strings.Contains(events[0].Changes, `"path":"name"`) {

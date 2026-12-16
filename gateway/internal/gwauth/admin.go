@@ -55,6 +55,7 @@ func (h *Handler) gwRoutes() []gwRoute {
 		r("POST", viewAsPath, h.startViewAs),
 	}
 	routes = append(routes, h.rbacRoutes(r)...)
+	routes = append(routes, h.auditRoutes(r)...)
 	return append(routes, h.orgRoutes(r)...)
 }
 

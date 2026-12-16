@@ -158,7 +158,10 @@ func (h *Handler) auditRequest(ctx *fasthttp.RequestCtx, p *Principal, method, p
 			live = append(live, c)
 		}
 	}
-	read := method == "GET" || method == "HEAD" || method == "OPTIONS"
+	perm, _ := rbac.Lookup(method, path)
+	// Query-style POSTs the route table classes as View (searches,
+	// previews, the WebSocket ticket) change nothing: they count as reads.
+	read := method == "GET" || method == "HEAD" || method == "OPTIONS" || perm.Operation == "View"
 	esc, _ := ctx.UserValue(escalationKey).(string)
 	if len(live) == 0 && read && !h.Audit.Cfg.IncludeReads && !sensitiveRead(path) && esc == "" {
 		return
@@ -189,7 +192,6 @@ func (h *Handler) auditRequest(ctx *fasthttp.RequestCtx, p *Principal, method, p
 		return
 	}
 	// Derived from the route.
-	perm, _ := rbac.Lookup(method, path)
 	res := resourceEvent[perm.Resource]
 	if res == "" {
 		res = snake(perm.Resource)
@@ -201,10 +203,10 @@ func (h *Handler) auditRequest(ctx *fasthttp.RequestCtx, p *Principal, method, p
 	switch {
 	case strings.HasSuffix(path, "/export"):
 		verb = "exported"
+	case read && verb != "":
+		verb = "queried" // a query-style POST, with include_reads
 	case read:
 		verb = "viewed"
-	case perm.Operation == "View": // query-style POSTs, tests, previews
-		verb = "queried"
 	}
 	e := base
 	e.EventName = res + "." + verb
