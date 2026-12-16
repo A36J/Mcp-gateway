@@ -125,7 +125,7 @@ func (h *Handler) localLogin(ctx *fasthttp.RequestCtx) {
 	user, err := h.Accounts.LocalAdminLogin(reqCtx, body.Username, body.Password)
 	if err != nil {
 		h.logins.fail(limitKey)
-		h.recordAuth(ctx, "auth.login", nil, "failure", "invalid username or password", "")
+		h.recordAuth(ctx, "auth.login", nil, "failure", "invalid username or password", "password")
 		sendError(ctx, fasthttp.StatusUnauthorized, "invalid username or password")
 		return
 	}
@@ -139,7 +139,7 @@ func (h *Handler) localLogin(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	h.setSessionCookie(ctx, raw)
-	h.recordAuth(ctx, "auth.login", user, "success", "break-glass administrator", "")
+	h.recordAuth(ctx, "auth.login", user, "success", "break-glass administrator", "password")
 	writeJSON(ctx, fasthttp.StatusOK, map[string]string{"message": "Login successful"})
 }
 
@@ -153,7 +153,7 @@ func (h *Handler) logout(ctx *fasthttp.RequestCtx) {
 		reqCtx := context.Background()
 		if sess, user, _, err := h.Accounts.ValidateSession(reqCtx, raw); err == nil && sess != nil {
 			_ = h.Accounts.RevokeSession(reqCtx, sess.ID)
-			h.recordAuth(ctx, "auth.logout", user, "success", "", "sso_session")
+			h.recordAuth(ctx, "auth.logout", user, "success", "", sessionMethod(sess))
 			if h.CloseWS != nil {
 				h.CloseWS(sess.ID)
 			}

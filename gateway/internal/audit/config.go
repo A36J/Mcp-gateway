@@ -31,6 +31,10 @@ type Config struct {
 	IncludeReads  bool      `json:"include_reads"`
 }
 
+// generatedKeyID names the key the gateway generates when none is
+// configured; a configured key may not reuse it.
+const generatedKeyID = "generated"
+
 var keyIDRE = regexp.MustCompile(`^[A-Za-z0-9_-]{1,32}$`)
 
 // LoadConfig reads the audit_logs section of appDir/config.json. A missing
@@ -75,6 +79,9 @@ func (c Config) Keys() (map[string][]byte, string, error) {
 	add := func(id, raw string) error {
 		if !keyIDRE.MatchString(id) {
 			return fmt.Errorf("audit key id %q is invalid", id)
+		}
+		if id == generatedKeyID {
+			return fmt.Errorf("audit key id %q is reserved for the generated key", id)
 		}
 		if _, dup := keys[id]; dup {
 			return fmt.Errorf("audit key id %q is configured twice", id)

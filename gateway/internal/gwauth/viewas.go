@@ -87,7 +87,7 @@ func (h *Handler) stopViewAs(ctx *fasthttp.RequestCtx) {
 	}
 	h.db().Model(&store.Session{}).Where("id = ?", sess.ID).Update("view_as_user_id", nil)
 	if sess.ViewAsUserID != nil {
-		h.recordAuth(ctx, "view_as.stopped", user, "success", "stopped viewing as "+*sess.ViewAsUserID, "sso_session")
+		h.recordAuth(ctx, "view_as.stopped", user, "success", "stopped viewing as "+*sess.ViewAsUserID, sessionMethod(sess))
 	}
 	writeJSON(ctx, fasthttp.StatusOK, map[string]string{"message": "Stopped viewing as another user"})
 }

@@ -205,7 +205,7 @@ func writePredicate(w *orWriter, table string, v *Vis) {
 	case table == "gw_business_units":
 		w.in(q("id"), union(v.BUs, v.Org.BusinessUnits))
 	case table == "gw_audit_events":
-		w.in(q("actor_user_id"), v.Users)
+		w.in(q("initiator_id"), v.Users)
 	}
 }
 

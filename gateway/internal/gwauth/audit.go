@@ -5,14 +5,17 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 	"unicode"
 
+	"github.com/A36J/Mcp-gateway/gateway/internal/accounts"
 	"github.com/A36J/Mcp-gateway/gateway/internal/audit"
 	"github.com/A36J/Mcp-gateway/gateway/internal/rbac"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/google/uuid"
+	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/valyala/fasthttp"
 )
@@ -64,8 +67,63 @@ func authMethod(p *Principal) string {
 		return "api_key"
 	case CredIDPToken:
 		return "idp_token"
+	case CredLocalAdmin:
+		return "password"
 	}
 	return "sso_session"
+}
+
+// sessionMethod is the auth method of a dashboard session: the break-glass
+// admin's has no identity provider.
+func sessionMethod(sess *store.Session) string {
+	if sess == nil || sess.ProviderID == nil || *sess.ProviderID == "" {
+		return "password"
+	}
+	return "sso_session"
+}
+
+// recordEvent stores an event; a failure is logged, never silent.
+func (h *Handler) recordEvent(e *store.AuditEvent) {
+	if err := h.Audit.Record(context.Background(), e); err != nil && h.Logger != nil {
+		h.Logger.Error("gateway: audit event %s was not recorded: %v", e.EventName, err)
+	}
+}
+
+// recordAccountChange records what a sign-in changed about an account
+// (user created, role set or removed by the identity provider's claims).
+func (h *Handler) recordAccountChange(_ context.Context, c accounts.AccountChange) {
+	if !h.Audit.Enabled() {
+		return
+	}
+	base := func(name, action string) store.AuditEvent {
+		e := *audit.System("identity_provider", name, action)
+		e.InitiatorID, e.InitiatorName = "system:idp:"+c.ProviderID, "identity provider mapping"
+		e.TargetType, e.TargetID, e.TargetName = "user", c.UserID, c.Email
+		return e
+	}
+	if c.Created {
+		e := base("user.created", "create")
+		h.recordEvent(&e)
+	}
+	if c.RoleBefore != c.RoleAfter {
+		name := "user.role_assigned"
+		if c.RoleAfter == 0 {
+			name = "user.role_removed"
+		}
+		e := base(name, "update")
+		e.Severity = "high"
+		role := func(id uint) any {
+			if id == 0 {
+				return nil
+			}
+			return id
+		}
+		before, _ := json.Marshal(map[string]any{"role_id": role(c.RoleBefore)})
+		after, _ := json.Marshal(map[string]any{"role_id": role(c.RoleAfter)})
+		cs, _ := json.Marshal(audit.Diff(before, after))
+		e.Changes = string(cs)
+		h.recordEvent(&e)
+	}
 }
 
 func hashSession(id string) string {
@@ -82,11 +140,20 @@ func sensitiveRead(path string) bool {
 		strings.Contains(path, "/reveal") || strings.Contains(path, "/copy")
 }
 
+const requestIDKey = "gw-request-id"
+
+// requestID is the request's X-Request-ID: the caller's (up to 128
+// characters) or a generated one, the same for every event of a request.
 func requestID(ctx *fasthttp.RequestCtx) string {
-	if id := string(ctx.Request.Header.Peek("X-Request-ID")); id != "" && len(id) <= 128 {
+	if id, ok := ctx.UserValue(requestIDKey).(string); ok {
 		return id
 	}
-	return uuid.NewString()
+	id := string(ctx.Request.Header.Peek("X-Request-ID"))
+	if id == "" || len(id) > 128 {
+		id = uuid.NewString()
+	}
+	ctx.SetUserValue(requestIDKey, id)
+	return id
 }
 
 // baseEvent fills the request and initiator fields.
@@ -117,6 +184,12 @@ func (h *Handler) baseEvent(ctx *fasthttp.RequestCtx, p *Principal, method, path
 				e.InitiatorBusinessUnitIDs = string(b)
 			}
 		}
+	} else if scope := ctx.UserValue(schemas.BifrostContextKeyTempTokenScope); scope != nil {
+		// A scoped temp token: no user, only what it was issued for.
+		resource := fmt.Sprint(ctx.UserValue(schemas.BifrostContextKeyTempTokenResourceID))
+		e.InitiatorID, e.InitiatorType = "temp_token:"+fmt.Sprint(scope)+":"+resource, "temp_token"
+		e.InitiatorName = "temp token (" + fmt.Sprint(scope) + ")"
+		e.InitiatorHost = e.RequestIP
 	}
 	return e
 }
@@ -176,7 +249,7 @@ func (h *Handler) auditRequest(ctx *fasthttp.RequestCtx, p *Principal, method, p
 		if highSeverity(e.EventName) {
 			e.Severity = "high"
 		}
-		_ = h.Audit.Record(context.Background(), &e)
+		h.recordEvent(&e)
 	}
 	if len(live) > 0 {
 		for _, c := range live {
@@ -278,7 +351,7 @@ func (h *Handler) recordAuth(ctx *fasthttp.RequestCtx, name string, user *store.
 	} else {
 		e.InitiatorType = "anonymous"
 	}
-	_ = h.Audit.Record(context.Background(), &e)
+	h.recordEvent(&e)
 }
 
 // userBySubject finds the account behind a refused sign-in, if any.

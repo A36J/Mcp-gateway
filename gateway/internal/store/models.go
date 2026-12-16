@@ -360,6 +360,7 @@ type AuditState struct {
 	ChainHeadSeq               int64  `gorm:"not null;default:0"`
 	ChainHeadHash              string `gorm:"type:varchar(64);not null;default:''"`
 	LastRetentionCheckpointSeq int64  `gorm:"not null;default:0"`
+	HeadMAC                    string `gorm:"type:varchar(160);not null;default:''"` // signs ChainHeadSeq|ChainHeadHash
 }
 
 func (AuditState) TableName() string { return "gw_audit_state" }

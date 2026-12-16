@@ -80,6 +80,8 @@ type Handler struct {
 	Hooks        []Hook
 	// Audit records management changes and sign-ins; nil records nothing.
 	Audit *audit.Recorder
+	// Logger reports audit write failures; nil is silent.
+	Logger schemas.Logger
 
 	routes map[string]fasthttp.RequestHandler
 	flows  *flowStore
@@ -94,6 +96,7 @@ type Handler struct {
 func NewHandler(acc *accounts.Service, providers Providers, settings func() Settings) *Handler {
 	h := &Handler{Accounts: acc, Providers: providers, Settings: settings, flows: newFlowStore(), RBAC: rbac.NewChecker(acc.DB), Org: org.New(acc.DB), DAC: dac.NewResolver(acc.DB)}
 	h.Org.OnChange = func(...string) { h.DAC.Bump() }
+	acc.OnChange = h.recordAccountChange
 	h.registerRoutes()
 	return h
 }
@@ -148,6 +151,8 @@ func (h *Handler) Wrap(next fasthttp.RequestHandler) fasthttp.RequestHandler {
 			p, status, msg := h.authenticateManagement(ctx)
 			if p == nil {
 				if status == fasthttp.StatusUnauthorized && h.tryTempToken(ctx, method, path) {
+					// Writes made with a temp token are recorded too.
+					defer h.auditRequest(ctx, nil, method, path, time.Now())
 					next(ctx)
 					return
 				}
@@ -156,6 +161,7 @@ func (h *Handler) Wrap(next fasthttp.RequestHandler) fasthttp.RequestHandler {
 			}
 			stamp(ctx, p)
 			defer h.auditRequest(ctx, p, method, path, time.Now())
+			ctx.Response.Header.Set("X-Request-ID", requestID(ctx))
 			if !h.authorize(ctx, p, method, path) {
 				return
 			}

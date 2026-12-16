@@ -65,6 +65,7 @@ func Install(ctx context.Context, s *upstream.BifrostHTTPServer, logger schemas.
 	}
 	registry := &Registry{DB: db}
 	h := NewHandler(acc, registry, settings)
+	h.Logger = logger
 	h.Org.Reload = upstreamReloader{s}
 	acc.Grants = org.NewGrants(h.Org)
 	dac.SetCurrent(h.DAC)

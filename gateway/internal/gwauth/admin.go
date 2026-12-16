@@ -2,6 +2,8 @@ package gwauth
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net"
@@ -134,6 +136,23 @@ func (h *Handler) view(ctx *fasthttp.RequestCtx, r store.IdentityProvider) provi
 		NameClaim: r.NameClaim, RoleClaim: r.RoleClaim, RoleResolution: r.RoleResolution,
 		MinSessionDurationSeconds: r.MinSessionDurationSeconds, CallbackURL: h.callbackURL(ctx),
 	}
+}
+
+// auditedProvider is a provider as its audit diff sees it: the view plus a
+// digest of the stored secret under a secret-named field, so a rotated
+// client secret shows as a redacted change and never as a value.
+type auditedProviderView struct {
+	providerView
+	ClientSecret string `json:"client_secret,omitempty"`
+}
+
+func (h *Handler) auditedProvider(ctx *fasthttp.RequestCtx, r store.IdentityProvider) auditedProviderView {
+	v := auditedProviderView{providerView: h.view(ctx, r)}
+	if r.ClientSecretEnc != "" {
+		sum := sha256.Sum256([]byte(r.ClientSecretEnc))
+		v.ClientSecret = hex.EncodeToString(sum[:8])
+	}
+	return v
 }
 
 func (h *Handler) listProviders(ctx *fasthttp.RequestCtx, _ *Principal, _ []string) {
@@ -281,7 +300,7 @@ func (h *Handler) updateProvider(ctx *fasthttp.RequestCtx, _ *Principal, params 
 		sendError(ctx, fasthttp.StatusNotFound, "provider not found")
 		return
 	}
-	before := h.view(ctx, r)
+	before := h.auditedProvider(ctx, r)
 	var in providerInput
 	if !readJSON(ctx, &in) {
 		return
@@ -301,7 +320,7 @@ func (h *Handler) updateProvider(ctx *fasthttp.RequestCtx, _ *Principal, params 
 		return
 	}
 	h.invalidateProviders()
-	lib.RecordAuditChange(ctx, "identity_provider.updated", "identity_provider", r.ID, r.Name, before, h.view(ctx, r))
+	lib.RecordAuditChange(ctx, "identity_provider.updated", "identity_provider", r.ID, r.Name, before, h.auditedProvider(ctx, r))
 	writeJSON(ctx, fasthttp.StatusOK, h.view(ctx, r))
 }
 

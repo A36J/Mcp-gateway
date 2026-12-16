@@ -57,6 +57,16 @@ type Service struct {
 	DB     *gorm.DB
 	Grants GrantSink
 	Now    func() time.Time
+	// OnChange is told, after commit, what a sign-in changed about the
+	// account (creation, role), for the audit log. Optional.
+	OnChange func(ctx context.Context, c AccountChange)
+}
+
+// AccountChange is what one sign-in changed about an account.
+type AccountChange struct {
+	UserID, Email, ProviderID string
+	Created                   bool
+	RoleBefore, RoleAfter     uint // 0 = none
 }
 
 // New returns a service.
@@ -78,6 +88,7 @@ func (s *Service) SignIn(ctx context.Context, in Identity) (*store.User, error) 
 	var out *store.User
 	var refused *RefusedError
 	grantsApplied := "" // the user whose grants were applied
+	var change *AccountChange
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var provider store.IdentityProvider
 		if err := tx.First(&provider, "id = ?", in.ProviderID).Error; err != nil {
@@ -149,6 +160,7 @@ func (s *Service) SignIn(ctx context.Context, in Identity) (*store.User, error) 
 			if err := tx.Create(user).Error; err != nil {
 				return err
 			}
+			change = &AccountChange{Created: true}
 		}
 		if err := s.linkIdentity(tx, user.ID, provider.ID, in.Subject); err != nil {
 			return err
@@ -169,6 +181,17 @@ func (s *Service) SignIn(ctx context.Context, in Identity) (*store.User, error) 
 		}
 		if d.Outcome == identity.Allowed {
 			user.LastLoginAt = &now
+		}
+		var after uint
+		if user.RoleID != nil {
+			after = *user.RoleID
+		}
+		if after != currentRole || change != nil {
+			if change == nil {
+				change = &AccountChange{}
+			}
+			change.UserID, change.Email, change.ProviderID = user.ID, user.Email, provider.ID
+			change.RoleBefore, change.RoleAfter = currentRole, after
 		}
 		if err := tx.Save(user).Error; err != nil {
 			return err
@@ -196,6 +219,9 @@ func (s *Service) SignIn(ctx context.Context, in Identity) (*store.User, error) 
 	}
 	if err != nil {
 		return nil, err
+	}
+	if change != nil && s.OnChange != nil {
+		s.OnChange(ctx, *change)
 	}
 	if refused != nil {
 		return nil, refused

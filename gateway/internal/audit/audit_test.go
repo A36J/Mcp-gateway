@@ -190,3 +190,94 @@ func TestDiffRedactsAndCaps(t *testing.T) {
 		t.Errorf("cap: %d fields truncated=%v", len(cs.Fields), cs.Truncated)
 	}
 }
+
+func TestLongChainVerifies(t *testing.T) {
+	r, _ := newRecorder(t, Config{})
+	for i := 0; i < 1203; i++ {
+		record(t, r, "x.updated", time.Time{})
+	}
+	if rep := r.VerifyChain(context.Background()); !rep.Valid || rep.Checked != 1203 {
+		t.Fatalf("chain of 1203: %+v", rep)
+	}
+}
+
+func TestPurgeOfEveryRowStaysValid(t *testing.T) {
+	r, _ := newRecorder(t, Config{RetentionDays: 1})
+	old := time.Now().Add(-72 * time.Hour)
+	for i := 0; i < 3; i++ {
+		record(t, r, "x.updated", old)
+	}
+	if n, err := r.Purge(context.Background()); err != nil || n != 3 {
+		t.Fatalf("purge: %d %v", n, err)
+	}
+	if rep := r.VerifyChain(context.Background()); !rep.Valid {
+		t.Fatalf("after purging everything: %+v", rep)
+	}
+	record(t, r, "x.updated", time.Time{})
+	if rep := r.VerifyChain(context.Background()); !rep.Valid || rep.Checked != 2 {
+		t.Fatalf("after a new row: %+v", rep)
+	}
+	// A second purge removes the old checkpoint too and still verifies.
+	r.Now = func() time.Time { return time.Now().UTC().Add(72 * time.Hour) }
+	if _, err := r.Purge(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if rep := r.VerifyChain(context.Background()); !rep.Valid {
+		t.Fatalf("after a second purge: %+v", rep)
+	}
+}
+
+func TestOversizedFieldsAreStillRecorded(t *testing.T) {
+	r, db := newRecorder(t, Config{})
+	e := &store.AuditEvent{EventName: "x.updated", Action: "update", InitiatorID: "u1",
+		UserAgent: strings.Repeat("A", 600), TargetName: strings.Repeat("é", 300) + "\x00", RequestPath: "/a\xff"}
+	if err := r.Record(context.Background(), e); err != nil {
+		t.Fatal(err)
+	}
+	var got store.AuditEvent
+	db.First(&got, "id = ?", e.ID)
+	if len(got.UserAgent) != 512 || len([]rune(got.TargetName)) != 255 || strings.Contains(got.TargetName, "\x00") {
+		t.Errorf("not cut: ua %d name %d", len(got.UserAgent), len([]rune(got.TargetName)))
+	}
+	if rep := r.VerifyChain(context.Background()); !rep.Valid {
+		t.Fatalf("chain: %+v", rep)
+	}
+}
+
+func TestRolledBackHeadIsCaught(t *testing.T) {
+	r, db := newRecorder(t, Config{})
+	for i := 0; i < 3; i++ {
+		record(t, r, "x.updated", time.Time{})
+	}
+	var second store.AuditEvent
+	db.First(&second, "seq = ?", 2)
+	db.Where("seq = ?", 3).Delete(&store.AuditEvent{})
+	db.Model(&store.AuditState{}).Where("id = ?", 1).Updates(map[string]any{"chain_head_seq": 2, "chain_head_hash": second.RowHash})
+	if rep := r.VerifyChain(context.Background()); rep.Valid {
+		t.Fatal("a tail deleted with the head moved back verified")
+	}
+}
+
+func TestKeyIDsAreBoundToTheirSecret(t *testing.T) {
+	if _, _, err := (Config{HMACKeys: []KeyConf{{ID: "generated", Key: strings.Repeat("k", 32)}}, ActiveKeyID: "generated"}).Keys(); err == nil {
+		t.Error("the reserved id was accepted")
+	}
+	r, db := newRecorder(t, Config{HMACKeys: []KeyConf{{ID: "k1", Key: strings.Repeat("a", 32)}}})
+	record(t, r, "x.updated", time.Time{})
+	if _, err := New(db, Config{HMACKeys: []KeyConf{{ID: "k1", Key: strings.Repeat("b", 32)}}}); err == nil {
+		t.Error("a new secret under an old id was accepted")
+	}
+}
+
+func TestSecretNamesInAnyCase(t *testing.T) {
+	for _, n := range []string{"apiKey", "X-Api-Key", "clientSecret", "accessToken", "client_secret", "password"} {
+		if !isSecret(n) {
+			t.Errorf("%s not treated as a secret", n)
+		}
+	}
+	for _, n := range []string{"name", "message_history_count", "keyName"} {
+		if isSecret(n) || isBookkeeping(n) {
+			t.Errorf("%s dropped or redacted", n)
+		}
+	}
+}

@@ -373,8 +373,8 @@ func (h *Handler) listAudit(ctx *fasthttp.RequestCtx, _ *Principal, _ []string) 
 	page := 1
 	if s := string(args.Peek("page")); s != "" {
 		n, err := strconv.Atoi(s)
-		if err != nil || n < 1 {
-			sendError(ctx, fasthttp.StatusBadRequest, "page must be a positive number")
+		if err != nil || n < 1 || n > 1_000_000 {
+			sendError(ctx, fasthttp.StatusBadRequest, "page must be between 1 and 1000000")
 			return
 		}
 		page = n

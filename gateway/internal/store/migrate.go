@@ -67,6 +67,12 @@ func migrations() []*migrator.Migration {
 					&ProfileAssignment{}, &GroupAccessProfile{}, &ProfileInstance{}, &InstanceLimit{}, &VirtualKeyRotation{})
 			},
 		},
+		{
+			ID: "gw_0008_audit_head_mac",
+			Migrate: func(tx *gorm.DB) error {
+				return tx.AutoMigrate(&AuditState{})
+			},
+		},
 	}
 }
 

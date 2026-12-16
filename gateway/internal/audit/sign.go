@@ -37,8 +37,17 @@ func LoadKeyring(db *gorm.DB, cfg Config) (*Keyring, error) {
 	now := time.Now().UTC()
 	if len(keys) > 0 {
 		for id, k := range keys {
+			// A key id is bound to its secret for good: rows signed under the
+			// id must keep verifying, so a new secret needs a new id.
+			var stored store.AuditSigningKey
+			if db.Where("key_id = ?", id).Take(&stored).Error == nil {
+				if stored.Fingerprint != fingerprint(k) {
+					return nil, fmt.Errorf("audit key %q has a different secret than the one it signed with; configure the new secret under a new id and make it active", id)
+				}
+				continue
+			}
 			row := store.AuditSigningKey{KeyID: id, Source: "config", Fingerprint: fingerprint(k), Active: id == active, CreatedAt: now}
-			if err := db.Save(&row).Error; err != nil {
+			if err := db.Create(&row).Error; err != nil {
 				return nil, err
 			}
 		}
@@ -70,13 +79,13 @@ func LoadKeyring(db *gorm.DB, cfg Config) (*Keyring, error) {
 			if err != nil {
 				return nil, err
 			}
-			row := store.AuditSigningKey{KeyID: "generated", KeyEnc: enc, Source: "generated", Fingerprint: fingerprint([]byte(secret)), Active: true, CreatedAt: now}
+			row := store.AuditSigningKey{KeyID: generatedKeyID, KeyEnc: enc, Source: "generated", Fingerprint: fingerprint([]byte(secret)), Active: true, CreatedAt: now}
 			if err := db.Create(&row).Error; err != nil {
 				return nil, err
 			}
-			keys["generated"] = []byte(secret)
+			keys[generatedKeyID] = []byte(secret)
 		}
-		active = "generated"
+		active = generatedKeyID
 	}
 	// Exactly one key is marked active.
 	db.Model(&store.AuditSigningKey{}).Where("key_id <> ?", active).Update("active", false)
@@ -136,6 +145,21 @@ func (k *Keyring) Verify(e *store.AuditEvent) Verification {
 	}
 	v.Valid = true
 	return v
+}
+
+// SignHead signs the chain head with the active key.
+func (k *Keyring) SignHead(seq int64, hash string) string {
+	return "v2:" + k.active + ":" + mac(k.keys[k.active], []byte(fmt.Sprintf("audit-head|%d|%s", seq, hash)))
+}
+
+// VerifyHead checks a chain head's signature.
+func (k *Keyring) VerifyHead(seq int64, hash, sig string) bool {
+	parts := strings.SplitN(sig, ":", 3)
+	if len(parts) != 3 || parts[0] != "v2" {
+		return false
+	}
+	key, ok := k.keys[parts[1]]
+	return ok && hmac.Equal([]byte(mac(key, []byte(fmt.Sprintf("audit-head|%d|%s", seq, hash)))), []byte(parts[2]))
 }
 
 // rowHash links a row into the chain.

@@ -54,3 +54,53 @@ func TestAuditCollector(t *testing.T) {
 		t.Fatalf("chain: %+v", rep)
 	}
 }
+
+func TestAuditReviewFixes(t *testing.T) {
+	e := newEnv(t)
+	rec, err := audit.New(e.acc.DB, audit.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.h.Audit = rec
+	names := func() string {
+		var evs []store.AuditEvent
+		e.acc.DB.Order("seq").Find(&evs)
+		var out []string
+		for _, ev := range evs {
+			out = append(out, ev.EventName+"/"+ev.InitiatorType)
+		}
+		return strings.Join(out, " ")
+	}
+
+	// IdP-driven account changes are recorded with the system as initiator.
+	e.signIn(t, "gateway-viewer")
+	e.signIn(t, "gateway-admin")
+	got := names()
+	for _, want := range []string{"user.created/system", "user.role_assigned/system"} {
+		if strings.Count(got, want) < 1 {
+			t.Errorf("missing %s in %s", want, got)
+		}
+	}
+	if strings.Count(got, "user.role_assigned/system") != 2 {
+		t.Errorf("role change on second sign-in not recorded: %s", got)
+	}
+
+	// Writes through a temp token are recorded.
+	e.h.TempTokens = fakeTempTokens{"tt": "POST /api/oauth/per-user/flow/1"}
+	e.settings.TempTokenAuth = true
+	e.do("POST", "/api/oauth/per-user/flow/1", map[string]string{"X-Bifrost-Temp-Token": "tt"}, nil, `{}`)
+	if !strings.Contains(names(), "/temp_token") {
+		t.Errorf("temp-token write not recorded: %s", names())
+	}
+
+	// The response carries the request ID the event recorded.
+	_, admin := e.userWithKey(t, e.adminID)
+	ctx := e.do("POST", "/api/governance/rbac/roles", map[string]string{"Authorization": admin["Authorization"], "X-Request-ID": "req-123"}, nil, `{"name":"rid_role","dac":"own-data"}`)
+	if string(ctx.Response.Header.Peek("X-Request-ID")) != "req-123" {
+		t.Errorf("X-Request-ID: %q", ctx.Response.Header.Peek("X-Request-ID"))
+	}
+	var ev store.AuditEvent
+	if e.acc.DB.Where("event_name = ?", "role.created").Take(&ev).Error != nil || ev.RequestID != "req-123" {
+		t.Errorf("event request id: %q", ev.RequestID)
+	}
+}

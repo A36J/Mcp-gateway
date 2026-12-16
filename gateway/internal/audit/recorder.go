@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/google/uuid"
@@ -23,7 +25,8 @@ type Recorder struct {
 	Cfg  Config
 	Now  func() time.Time
 
-	mu sync.Mutex
+	mu      sync.Mutex
+	purging sync.RWMutex // a verification never overlaps a purge
 }
 
 // New loads the keyring and returns a recorder.
@@ -35,7 +38,18 @@ func New(db *gorm.DB, cfg Config) (*Recorder, error) {
 	if err := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&store.AuditState{ID: 1}).Error; err != nil {
 		return nil, err
 	}
-	return &Recorder{DB: db, Keys: keys, Cfg: cfg, Now: func() time.Time { return time.Now().UTC() }}, nil
+	r := &Recorder{DB: db, Keys: keys, Cfg: cfg, Now: func() time.Time { return time.Now().UTC() }}
+	// A log written before heads were signed: sign the head it has now.
+	var st store.AuditState
+	if err := db.First(&st, "id = ?", 1).Error; err != nil {
+		return nil, err
+	}
+	if st.HeadMAC == "" && st.ChainHeadSeq > 0 {
+		if err := r.setHead(db, st.ChainHeadSeq, st.ChainHeadHash); err != nil {
+			return nil, err
+		}
+	}
+	return r, nil
 }
 
 // Enabled reports whether events are recorded.
@@ -53,10 +67,6 @@ func (r *Recorder) write(ctx context.Context, e *store.AuditEvent) error {
 	if e.ID == "" {
 		e.ID = uuid.NewString()
 	}
-	if e.EventTime.IsZero() {
-		e.EventTime = r.Now()
-	}
-	e.EventTime = e.EventTime.UTC().Truncate(time.Microsecond)
 	if e.EventType == "" {
 		e.EventType = "activity"
 	}
@@ -75,17 +85,21 @@ func (r *Recorder) write(ctx context.Context, e *store.AuditEvent) error {
 	if r.Cfg.OmitIP {
 		e.RequestIP, e.InitiatorHost = "", ""
 	}
-	e.CreatedAt = r.Now()
+	// Caller-controlled values (a User-Agent, a long name) must never make
+	// the insert fail, or the change would go unrecorded.
+	sanitize(e)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	// Stamped under the lock, so seq order and time order agree.
+	if e.EventTime.IsZero() {
+		e.EventTime = r.Now()
+	}
+	e.EventTime = e.EventTime.UTC().Truncate(time.Microsecond)
+	e.CreatedAt = r.Now()
 	return r.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		var st store.AuditState
-		q := tx
-		if tx.Dialector.Name() == "postgres" {
-			q = tx.Clauses(clause.Locking{Strength: "UPDATE"})
-		}
-		if err := q.First(&st, "id = ?", 1).Error; err != nil {
+		st, err := lockState(tx)
+		if err != nil {
 			return err
 		}
 		e.Seq = st.ChainHeadSeq + 1
@@ -95,9 +109,78 @@ func (r *Recorder) write(ctx context.Context, e *store.AuditEvent) error {
 		if err := tx.Create(e).Error; err != nil {
 			return err
 		}
-		return tx.Model(&store.AuditState{}).Where("id = ?", 1).
-			Updates(map[string]any{"chain_head_seq": e.Seq, "chain_head_hash": e.RowHash}).Error
+		return r.setHead(tx, e.Seq, e.RowHash)
 	})
+}
+
+// lockState reads the state row, locked on Postgres.
+func lockState(tx *gorm.DB) (store.AuditState, error) {
+	var st store.AuditState
+	q := tx
+	if tx.Dialector.Name() == "postgres" {
+		q = tx.Clauses(clause.Locking{Strength: "UPDATE"})
+	}
+	err := q.First(&st, "id = ?", 1).Error
+	return st, err
+}
+
+// setHead moves the chain head, signed so the head can't be rolled back
+// to hide deleted rows without the key.
+func (r *Recorder) setHead(tx *gorm.DB, seq int64, hash string) error {
+	return tx.Model(&store.AuditState{}).Where("id = ?", 1).
+		Updates(map[string]any{"chain_head_seq": seq, "chain_head_hash": hash, "head_mac": r.Keys.SignHead(seq, hash)}).Error
+}
+
+// columnWidths are the varchar widths of the audit columns (characters).
+var columnWidths = []struct {
+	f func(e *store.AuditEvent) *string
+	n int
+}{
+	{func(e *store.AuditEvent) *string { return &e.TypeURI }, 128},
+	{func(e *store.AuditEvent) *string { return &e.EventType }, 16},
+	{func(e *store.AuditEvent) *string { return &e.EventName }, 128},
+	{func(e *store.AuditEvent) *string { return &e.Action }, 32},
+	{func(e *store.AuditEvent) *string { return &e.Outcome }, 16},
+	{func(e *store.AuditEvent) *string { return &e.Severity }, 8},
+	{func(e *store.AuditEvent) *string { return &e.InitiatorID }, 128},
+	{func(e *store.AuditEvent) *string { return &e.InitiatorType }, 64},
+	{func(e *store.AuditEvent) *string { return &e.InitiatorName }, 255},
+	{func(e *store.AuditEvent) *string { return &e.InitiatorHost }, 64},
+	{func(e *store.AuditEvent) *string { return &e.TargetID }, 255},
+	{func(e *store.AuditEvent) *string { return &e.TargetType }, 64},
+	{func(e *store.AuditEvent) *string { return &e.TargetName }, 255},
+	{func(e *store.AuditEvent) *string { return &e.ObserverID }, 64},
+	{func(e *store.AuditEvent) *string { return &e.ObserverName }, 128},
+	{func(e *store.AuditEvent) *string { return &e.ReasonCode }, 64},
+	{func(e *store.AuditEvent) *string { return &e.ReasonType }, 64},
+	{func(e *store.AuditEvent) *string { return &e.RequestMethod }, 16},
+	{func(e *store.AuditEvent) *string { return &e.RequestPath }, 1024},
+	{func(e *store.AuditEvent) *string { return &e.RequestIP }, 64},
+	{func(e *store.AuditEvent) *string { return &e.UserAgent }, 512},
+	{func(e *store.AuditEvent) *string { return &e.RequestID }, 128},
+	{func(e *store.AuditEvent) *string { return &e.SessionID }, 128},
+	{func(e *store.AuditEvent) *string { return &e.AuthMethod }, 32},
+	{func(e *store.AuditEvent) *string { return &e.OnBehalfOfID }, 128},
+}
+
+// sanitize makes every string valid UTF-8 without NULs and cuts it to its
+// column's width.
+func sanitize(e *store.AuditEvent) {
+	clean := func(v string) string {
+		v = strings.ToValidUTF8(v, "\uFFFD")
+		return strings.ReplaceAll(v, "\x00", "")
+	}
+	for _, c := range columnWidths {
+		p := c.f(e)
+		v := clean(*p)
+		if utf8.RuneCountInString(v) > c.n {
+			v = string([]rune(v)[:c.n])
+		}
+		*p = v
+	}
+	for _, p := range []*string{&e.ReasonMessage, &e.Attachments, &e.Changes, &e.Tags, &e.InitiatorTeamIDs, &e.InitiatorBusinessUnitIDs} {
+		*p = clean(*p)
+	}
 }
 
 // System returns an event initiated by a background job.
@@ -159,31 +242,67 @@ func (r *Recorder) Boot(ctx context.Context, applied []AppliedChange) error {
 type AppliedChange struct{ EventName, TargetType, TargetID string }
 
 // Purge deletes events older than the retention period and writes a
-// checkpoint naming the first kept row, so chain verification restarts
-// there. It returns how many rows were deleted.
+// signed checkpoint naming the first kept row, so chain verification
+// restarts there. Rows go by seq, from the start of the chain up to the
+// first row inside the retention period, so a row is never removed from
+// the middle. Delete and checkpoint are one transaction, under the same
+// lock as writes. It returns how many rows were deleted.
 func (r *Recorder) Purge(ctx context.Context) (int64, error) {
 	if r == nil || r.Cfg.RetentionDays <= 0 {
 		return 0, nil
 	}
-	cutoff := r.Now().AddDate(0, 0, -r.Cfg.RetentionDays)
-	// Older checkpoints go too: each purge writes a new one covering the
-	// first row that is left.
-	res := r.DB.WithContext(ctx).Where("event_time < ?", cutoff).Delete(&store.AuditEvent{})
-	if res.Error != nil || res.RowsAffected == 0 {
-		return 0, res.Error
+	r.purging.Lock()
+	defer r.purging.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var deleted int64
+	err := r.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		st, err := lockState(tx)
+		if err != nil {
+			return err
+		}
+		cutoff := r.Now().AddDate(0, 0, -r.Cfg.RetentionDays)
+		var keep store.AuditEvent
+		bound := st.ChainHeadSeq + 1 // no row is recent enough: delete them all
+		if tx.Where("event_time >= ?", cutoff).Order("seq").Take(&keep).Error == nil {
+			bound = keep.Seq
+		}
+		res := tx.Where("seq < ?", bound).Delete(&store.AuditEvent{})
+		if res.Error != nil || res.RowsAffected == 0 {
+			return res.Error
+		}
+		deleted = res.RowsAffected
+		// The first kept row; when none is left, the checkpoint itself is
+		// the first row, and names itself.
+		firstSeq, firstPrev := st.ChainHeadSeq+1, st.ChainHeadHash
+		if bound <= st.ChainHeadSeq {
+			firstSeq, firstPrev = keep.Seq, keep.PrevHash
+		}
+		e := System("retention", "audit.retention_purged", "delete")
+		e.ID = uuid.NewString()
+		e.EventType, e.TypeURI, e.Severity, e.Outcome = "activity", "http://schemas.dmtf.org/cloud/audit/1.0/event", "info", "success"
+		e.ObserverID, e.ObserverName = "gateway", "gateway"
+		e.EventTime = r.Now().UTC().Truncate(time.Microsecond)
+		e.CreatedAt = r.Now()
+		e.ReasonMessage = fmt.Sprintf("deleted %d events older than %d days", deleted, r.Cfg.RetentionDays)
+		e.ReasonCode = fmt.Sprintf("first_kept_seq=%d", firstSeq)
+		cp, _ := json.Marshal(map[string]any{"first_kept_seq": firstSeq, "first_kept_prev_hash": firstPrev, "deleted": deleted})
+		e.Changes = string(cp) // signed (attachments are not)
+		e.Seq, e.PrevHash = st.ChainHeadSeq+1, st.ChainHeadHash
+		e.Signature = r.Keys.Sign(e)
+		e.RowHash = rowHash(e.PrevHash, e.Signature)
+		if err := tx.Create(e).Error; err != nil {
+			return err
+		}
+		if err := r.setHead(tx, e.Seq, e.RowHash); err != nil {
+			return err
+		}
+		return tx.Model(&store.AuditState{}).Where("id = ?", 1).Update("last_retention_checkpoint_seq", e.Seq).Error
+	})
+	if err != nil {
+		return 0, err
 	}
-	var first store.AuditEvent
-	r.DB.WithContext(ctx).Order("seq").First(&first)
-	e := System("retention", "audit.retention_purged", "delete")
-	e.ReasonMessage = fmt.Sprintf("deleted %d events older than %d days", res.RowsAffected, r.Cfg.RetentionDays)
-	e.ReasonCode = fmt.Sprintf("first_kept_seq=%d", first.Seq)
-	cp, _ := json.Marshal(map[string]any{"first_kept_seq": first.Seq, "first_kept_prev_hash": first.PrevHash, "deleted": res.RowsAffected})
-	e.Changes = string(cp) // signed (attachments are not)
-	if err := r.write(ctx, e); err != nil {
-		return res.RowsAffected, err
-	}
-	r.DB.Model(&store.AuditState{}).Where("id = ?", 1).Update("last_retention_checkpoint_seq", e.Seq)
-	return res.RowsAffected, nil
+	return deleted, nil
 }
 
 // RunRetention purges once a day until ctx ends.
@@ -215,20 +334,40 @@ type ChainReport struct {
 
 // VerifyChain walks the log in order and checks every signature, every
 // link and that no row is missing (a retention checkpoint restarts the
-// walk at the first kept row). The head must match the state row, so a
-// deleted tail is caught too.
+// walk at the first kept row). The head must match the signed state row,
+// so a deleted tail is caught too. The walk stops at the head read when it
+// started, so rows written meanwhile don't read as missing.
 func (r *Recorder) VerifyChain(ctx context.Context) ChainReport {
 	rep := ChainReport{Valid: true}
+	r.purging.RLock()
+	defer r.purging.RUnlock()
+	r.mu.Lock()
 	var st store.AuditState
-	r.DB.WithContext(ctx).First(&st, "id = ?", 1)
-	var prev *store.AuditEvent
+	err := r.DB.WithContext(ctx).First(&st, "id = ?", 1).Error
+	r.mu.Unlock()
 	fail := func(seq int64, why string) {
 		if rep.Valid {
 			rep.Valid, rep.BadSeq, rep.Reason = false, seq, why
 		}
 	}
-	var batch []store.AuditEvent
-	err := r.DB.WithContext(ctx).Order("seq").FindInBatches(&batch, 500, func(tx *gorm.DB, _ int) error {
+	if err != nil {
+		fail(0, err.Error())
+		return rep
+	}
+	if st.ChainHeadSeq > 0 || st.HeadMAC != "" {
+		if !r.Keys.VerifyHead(st.ChainHeadSeq, st.ChainHeadHash, st.HeadMAC) {
+			fail(st.ChainHeadSeq, "the chain head is not signed by a configured key")
+		}
+	}
+	var prev *store.AuditEvent
+	after := int64(-1 << 62)
+	for {
+		var batch []store.AuditEvent
+		if err := r.DB.WithContext(ctx).Where("seq > ? AND seq <= ?", after, st.ChainHeadSeq).
+			Order("seq").Limit(500).Find(&batch).Error; err != nil {
+			fail(0, err.Error())
+			break
+		}
 		for i := range batch {
 			e := batch[i]
 			rep.Checked++
@@ -254,10 +393,10 @@ func (r *Recorder) VerifyChain(ctx context.Context) ChainReport {
 			p := e
 			prev = &p
 		}
-		return nil
-	}).Error
-	if err != nil {
-		fail(0, err.Error())
+		if len(batch) < 500 {
+			break
+		}
+		after = batch[len(batch)-1].Seq
 	}
 	switch {
 	case prev == nil && st.ChainHeadSeq != 0:
@@ -278,7 +417,7 @@ func (r *Recorder) checkpointCovers(ctx context.Context, first store.AuditEvent)
 			Seq  int64  `json:"first_kept_seq"`
 			Prev string `json:"first_kept_prev_hash"`
 		}
-		if json.Unmarshal([]byte(cp.Changes), &a) == nil && a.Seq == first.Seq && a.Prev == first.PrevHash && r.Keys.Verify(&cp).Valid {
+		if json.Unmarshal([]byte(cp.Changes), &a) == nil && a.Seq == first.Seq && a.Prev == first.PrevHash && cp.Seq >= first.Seq && r.Keys.Verify(&cp).Valid {
 			return true
 		}
 	}

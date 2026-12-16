@@ -36,7 +36,7 @@ var secretNames = map[string]bool{
 
 // isSecret matches field names that look like secrets (01 §8.2).
 func isSecret(name string) bool {
-	n := strings.ToLower(name)
+	n := snakeName(name)
 	if secretNames[n] {
 		return true
 	}
@@ -48,14 +48,35 @@ func isSecret(name string) bool {
 	return false
 }
 
+// snakeName folds camelCase and hyphens to snake_case: apiKey, X-Api-Key
+// and api_key read alike.
+func snakeName(name string) string {
+	var b strings.Builder
+	for i, r := range name {
+		switch {
+		case r == '-' || r == ' ':
+			b.WriteByte('_')
+		case r >= 'A' && r <= 'Z':
+			if i > 0 && name[i-1] >= 'a' && name[i-1] <= 'z' {
+				b.WriteByte('_')
+			}
+			b.WriteRune(r + 'a' - 'A')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 // isBookkeeping drops fields that change on every write and say nothing.
+// Named fields only: a setting that happens to end in _count is kept.
 func isBookkeeping(name string) bool {
-	n := strings.ToLower(name)
-	switch n {
-	case "created_at", "updated_at", "config_hash", "last_used_at", "last_seen_at", "version":
+	switch snakeName(name) {
+	case "created_at", "updated_at", "config_hash", "last_used_at", "last_seen_at", "version",
+		"usage_count", "request_count", "token_count", "row_hash", "prev_hash":
 		return true
 	}
-	return strings.HasSuffix(n, "_count") || strings.HasSuffix(n, "_hash")
+	return false
 }
 
 // Diff compares two JSON snapshots (either may be nil).
