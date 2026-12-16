@@ -115,7 +115,8 @@ func swapMCPExecutor(ctx context.Context, s *upstream.BifrostHTTPServer, root fa
 			return
 		case <-time.After(delay):
 		}
-		if delay < time.Hour {
+		// Capped, so setting bifrost_url later takes effect within minutes.
+		if delay < 2*time.Minute {
 			delay *= 2
 		}
 	}

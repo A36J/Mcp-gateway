@@ -33,11 +33,19 @@ type Issuer struct {
 	TokenTTL time.Duration
 	// FailRefresh makes refresh_token grants fail (invalid_grant).
 	FailRefresh bool
+	// RotateRefresh makes each refresh token single-use, as providers with
+	// refresh token rotation do. Refreshes counts the successful refreshes.
+	RotateRefresh bool
+	Refreshes     int
+	// NoRefreshIDToken leaves the id_token out of refresh responses, as some
+	// providers do.
+	NoRefreshIDToken bool
 
 	key    *rsa.PrivateKey
 	prefix string // "/realms/<realm>" for a Keycloak-style issuer
 	mu     sync.Mutex
 	code   map[string]pendingCode
+	spent  map[string]bool
 }
 
 type pendingCode struct {
@@ -140,7 +148,18 @@ func (is *Issuer) token(w http.ResponseWriter, r *http.Request) {
 		}
 		nonce, subject = pc.nonce, pc.subject
 	case "refresh_token":
-		if is.FailRefresh || r.Form.Get("refresh_token") == "" {
+		rt := r.Form.Get("refresh_token")
+		is.mu.Lock()
+		reused := is.RotateRefresh && is.spent[rt]
+		if !reused && !is.FailRefresh && rt != "" {
+			if is.spent == nil {
+				is.spent = map[string]bool{}
+			}
+			is.spent[rt] = true
+			is.Refreshes++
+		}
+		is.mu.Unlock()
+		if is.FailRefresh || rt == "" || reused {
 			oauthError(w, "invalid_grant")
 			return
 		}
@@ -160,13 +179,17 @@ func (is *Issuer) token(w http.ResponseWriter, r *http.Request) {
 	}
 	at := is.claims(subject, atAud, "", now)
 	at["azp"] = is.ClientID
-	writeJSON(w, map[string]any{
+	resp := map[string]any{
 		"access_token":  is.sign(at),
 		"id_token":      id,
 		"refresh_token": "rt-" + randomString(),
 		"token_type":    "Bearer",
 		"expires_in":    int(is.TokenTTL.Seconds()),
-	})
+	}
+	if is.NoRefreshIDToken && r.Form.Get("grant_type") == "refresh_token" {
+		delete(resp, "id_token")
+	}
+	writeJSON(w, resp)
 }
 
 func (is *Issuer) claims(subject string, aud any, nonce string, now time.Time) map[string]any {

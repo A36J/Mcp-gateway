@@ -72,6 +72,10 @@ type Handler struct {
 	routes map[string]fasthttp.RequestHandler
 	flows  *flowStore
 	bearer bearerCache
+	// refreshLocks serialize refreshes of the same session (striped by id),
+	// so parallel dashboard calls don't spend a rotated refresh token twice.
+	refreshLocks [64]sync.Mutex
+	logins       loginLimiter
 }
 
 // NewHandler builds the auth layer and its endpoints.
@@ -286,9 +290,8 @@ func (h *Handler) sessionPrincipal(ctx *fasthttp.RequestCtx, reqCtx context.Cont
 	case accounts.SessionValid:
 		return principalFor(user, CredSession, sess.ID, ""), nil
 	case accounts.SessionExpired:
-		user, err = h.refreshSession(reqCtx, sess)
+		user, err = h.refreshExpired(reqCtx, sess.ID)
 		if err != nil {
-			_ = h.Accounts.RevokeSession(reqCtx, sess.ID)
 			clearSessionCookie(ctx, h.Settings())
 			return nil, err
 		}
@@ -306,6 +309,10 @@ func (h *Handler) serveOther(ctx *fasthttp.RequestCtx, method, path string, next
 	settings := h.Settings()
 	tok := bearerToken(ctx)
 	hasVK := hasVirtualKey(ctx)
+	if tok == "" && !hasVK && isRealtimeTransport(path) {
+		next(ctx) // realtime clients authenticate inside the protocol; upstream checks them
+		return
+	}
 	switch {
 	case strings.HasPrefix(tok, accounts.APIKeyPrefix):
 		key, user, err := h.Accounts.AuthenticateAPIKey(context.Background(), tok)
@@ -314,7 +321,7 @@ func (h *Handler) serveOther(ctx *fasthttp.RequestCtx, method, path string, next
 			return
 		}
 		stamp(ctx, principalFor(user, CredAPIKey, "", key.ID))
-	case tok != "" && !strings.HasPrefix(tok, "sk-bf-") && oidc.LooksLikeJWT(tok):
+	case tok != "" && !hasVKPrefix(tok) && oidc.LooksLikeJWT(tok) && h.isProviderToken(tok):
 		p, err := h.authenticateIDPToken(context.Background(), tok)
 		if err != nil {
 			if settings.EnforceInferenceAuth {
@@ -343,24 +350,85 @@ func (h *Handler) serveOther(ctx *fasthttp.RequestCtx, method, path string, next
 	next(ctx)
 }
 
-var vkHeaders = []string{"x-bf-vk", "x-api-key", "x-goog-api-key", "api-key"}
+// Virtual keys, read exactly as upstream reads them: x-bf-vk with any value,
+// and a bearer or provider-style key header whose value has the virtual key
+// prefix (other values in those headers are direct provider keys).
+const vkHeader = "x-bf-vk"
+
+var vkKeyHeaders = []string{"x-api-key", "x-goog-api-key", "api-key", "xi-api-key", "ocp-apim-subscription-key"}
+
+func hasVKPrefix(v string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(v)), "sk-bf-")
+}
 
 func hasVirtualKey(ctx *fasthttp.RequestCtx) bool {
-	if strings.HasPrefix(bearerToken(ctx), "sk-bf-") {
+	if strings.TrimSpace(string(ctx.Request.Header.Peek(vkHeader))) != "" || hasVKPrefix(bearerToken(ctx)) {
 		return true
 	}
-	for _, h := range vkHeaders {
-		if len(ctx.Request.Header.Peek(h)) > 0 {
+	for _, h := range vkKeyHeaders {
+		if hasVKPrefix(string(ctx.Request.Header.Peek(h))) {
 			return true
 		}
 	}
 	return false
 }
 
+// stripVirtualKeyHeaders removes the virtual keys (not provider keys).
 func stripVirtualKeyHeaders(ctx *fasthttp.RequestCtx) {
-	for _, h := range vkHeaders {
-		ctx.Request.Header.Del(h)
+	ctx.Request.Header.Del(vkHeader)
+	for _, h := range vkKeyHeaders {
+		if hasVKPrefix(string(ctx.Request.Header.Peek(h))) {
+			ctx.Request.Header.Del(h)
+		}
 	}
+}
+
+// isProviderToken reports whether a JWT claims to come from the active
+// identity provider. Other JWTs (for example those upstream's own OAuth
+// server issues for MCP and client gateways) are not ours to verify, and
+// checking the claim first keeps made-up tokens from forcing key fetches.
+func (h *Handler) isProviderToken(raw string) bool {
+	iss := strings.TrimRight(oidc.UnverifiedIssuer(raw), "/")
+	if iss == "" {
+		return false
+	}
+	p, err := h.Providers.Active(context.Background())
+	if err != nil || p == nil {
+		return false
+	}
+	want, err := ConfigFromRow(p.Row, "", "").Issuer()
+	return err == nil && strings.TrimRight(want, "/") == iss
+}
+
+// refreshExpired renews an expired session, one refresh per session at a
+// time. A caller that waited finds the session already renewed and uses it;
+// a refresh that fails revokes the session.
+func (h *Handler) refreshExpired(reqCtx context.Context, sessionID string) (*store.User, error) {
+	lock := &h.refreshLocks[fnv32(sessionID)%uint32(len(h.refreshLocks))]
+	lock.Lock()
+	defer lock.Unlock()
+	if _, user, ok := h.Accounts.SessionByID(reqCtx, sessionID); ok {
+		return user, nil // renewed while we waited
+	}
+	var sess store.Session
+	if err := h.Accounts.DB.WithContext(reqCtx).First(&sess, "id = ?", sessionID).Error; err != nil {
+		return nil, accounts.ErrInvalidCredentials
+	}
+	user, err := h.refreshSession(reqCtx, &sess)
+	if err != nil {
+		_ = h.Accounts.RevokeSession(reqCtx, sess.ID)
+		return nil, err
+	}
+	return user, nil
+}
+
+func fnv32(s string) uint32 {
+	x := uint32(2166136261)
+	for i := 0; i < len(s); i++ {
+		x ^= uint32(s[i])
+		x *= 16777619
+	}
+	return x
 }
 
 // serveDashboardWS authenticates the dashboard WebSocket with an upstream
@@ -428,21 +496,21 @@ type bearerCache struct {
 }
 
 type bearerEntry struct {
-	userID  string
-	expires time.Time
+	userID, providerID string
+	expires            time.Time
 }
 
-func (c *bearerCache) get(raw string) (string, bool) {
+func (c *bearerCache) get(raw string) (bearerEntry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.entries[encrypt.HashSHA256(raw)]
 	if !ok || time.Now().After(e.expires) {
-		return "", false
+		return bearerEntry{}, false
 	}
-	return e.userID, true
+	return e, true
 }
 
-func (c *bearerCache) put(raw, userID string, expires time.Time) {
+func (c *bearerCache) put(raw, userID, providerID string, expires time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil || len(c.entries) > 10000 {
@@ -453,21 +521,21 @@ func (c *bearerCache) put(raw, userID string, expires time.Time) {
 	if limit := time.Now().Add(5 * time.Minute); expires.After(limit) {
 		expires = limit
 	}
-	c.entries[encrypt.HashSHA256(raw)] = bearerEntry{userID: userID, expires: expires}
+	c.entries[encrypt.HashSHA256(raw)] = bearerEntry{userID: userID, providerID: providerID, expires: expires}
 }
 
 // authenticateIDPToken verifies an identity-provider token and signs its
 // user in (just-in-time provisioning, role mapping), as an SSO sign-in does.
 func (h *Handler) authenticateIDPToken(reqCtx context.Context, raw string) (*Principal, error) {
-	if userID, ok := h.bearer.get(raw); ok {
+	prov, err := h.Providers.Active(reqCtx)
+	if err != nil || prov == nil || !h.isProviderToken(raw) {
+		return nil, accounts.ErrInvalidCredentials
+	}
+	if e, ok := h.bearer.get(raw); ok && e.providerID == prov.Row.ID {
 		var u store.User
-		if h.Accounts.DB.WithContext(reqCtx).First(&u, "id = ? AND status = ?", userID, "active").Error == nil && u.RoleID != nil {
+		if h.Accounts.DB.WithContext(reqCtx).First(&u, "id = ? AND status = ?", e.userID, "active").Error == nil && u.RoleID != nil {
 			return principalFor(&u, CredIDPToken, "", ""), nil
 		}
-	}
-	prov, err := h.Providers.Active(reqCtx)
-	if err != nil || prov == nil {
-		return nil, accounts.ErrInvalidCredentials
 	}
 	claims, subject, expiry, err := prov.Client.VerifyBearer(reqCtx, raw)
 	if err != nil {
@@ -477,7 +545,7 @@ func (h *Handler) authenticateIDPToken(reqCtx context.Context, raw string) (*Pri
 	if err != nil {
 		return nil, err
 	}
-	h.bearer.put(raw, user.ID, expiry)
+	h.bearer.put(raw, user.ID, prov.Row.ID, expiry)
 	return principalFor(user, CredIDPToken, "", ""), nil
 }
 

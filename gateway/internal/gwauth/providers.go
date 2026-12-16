@@ -11,6 +11,8 @@ import (
 	"github.com/A36J/Mcp-gateway/gateway/internal/identity/oidc"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/fasthttp/router"
+	"github.com/maximhq/bifrost/core/providers/elevenlabs"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/integrations"
 	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
 )
@@ -116,9 +118,29 @@ type Classifier struct {
 
 // notInference are upstream routes outside /api that are not inference:
 // health and metrics probes, robots.txt, the OAuth2 authorization server
-// and discovery documents. They keep upstream's own handling.
+// and discovery documents, and the client gateways under /gateway/ (their
+// sign-in endpoints are public by protocol and the rest check upstream's own
+// gateway bearer). They keep upstream's own handling.
 var notInferenceExact = map[string]bool{"/health": true, "/metrics": true, "/robots.txt": true, "/favicon.ico": true, "/handler": true}
-var notInferencePrefixes = []string{"/oauth2/", "/.well-known/", "/login", "/assets/"}
+var notInferencePrefixes = []string{"/oauth2/", "/.well-known/", "/login", "/assets/", "/gateway/"}
+
+// realtimeTransport are the realtime endpoints whose clients authenticate
+// inside the protocol (upstream's own list, built from the same functions).
+var realtimeTransport = func() map[string]bool {
+	m := map[string]bool{"/elevenlabs" + elevenlabs.NativeScribeRoute: true}
+	for _, list := range [][]string{
+		integrations.OpenAIRealtimePaths(""), integrations.OpenAIRealtimePaths("/openai"),
+		integrations.OpenAIRealtimeWebRTCCallsPaths(""), integrations.OpenAIRealtimeWebRTCCallsPaths("/openai"),
+		integrations.GenAIRealtimePaths("/genai"), integrations.GenAIVertexRealtimePaths("/genai"),
+	} {
+		for _, p := range list {
+			m[p] = true
+		}
+	}
+	return m
+}()
+
+func isRealtimeTransport(path string) bool { return realtimeTransport[path] }
 
 func isNotInference(p string) bool {
 	if notInferenceExact[p] {

@@ -88,7 +88,11 @@ func TestSignInLifecycle(t *testing.T) {
 		t.Fatalf("slim token: %v", err)
 	}
 
-	// IdP sends a group matching no rule: refused, role removed, user kept.
+	// IdP sends a group matching no rule: refused, role removed, user kept,
+	// and her open sessions end.
+	if _, _, err := f.svc.CreateSession(ctx, NewSession{UserID: u.ID, MinDuration: time.Hour}); err != nil {
+		t.Fatal(err)
+	}
 	_, err = f.svc.SignIn(ctx, Identity{ProviderID: "kc", Subject: "s1", Claims: claims("s1", "alice@example.com", "sales")})
 	if refusal(err) != identity.ReasonNoMatchingRole {
 		t.Fatalf("expected refusal, got %v", err)
@@ -96,6 +100,11 @@ func TestSignInLifecycle(t *testing.T) {
 	var stored store.User
 	if f.db.First(&stored, "email = ?", "alice@example.com").Error != nil || stored.RoleID != nil {
 		t.Fatalf("user should be kept without a role: %+v", stored)
+	}
+	var open int64
+	f.db.Model(&store.Session{}).Where("user_id = ?", u.ID).Count(&open)
+	if open != 0 {
+		t.Fatalf("%d sessions survived the role removal", open)
 	}
 }
 
@@ -152,6 +161,16 @@ func TestEmailLinking(t *testing.T) {
 	u, err := f.svc.SignIn(ctx, Identity{ProviderID: "kc", Subject: "s3", Claims: claims("s3", "dana@example.com", "gw-admins")})
 	if err != nil || u.ID != "u-manual" {
 		t.Fatalf("verified link: %+v %v", u, err)
+	}
+
+	// A provider reading the email from another claim never links by email:
+	// email_verified only vouches for "email".
+	f.db.Model(&store.IdentityProvider{}).Where("id = ?", "kc").Update("email_claim", "preferred_username")
+	f.db.Create(&store.User{ID: "u-erin", Email: "erin@example.com", Status: "active", RoleID: &viewer})
+	c = claims("s4", "x@example.com", "gw-admins")
+	c["preferred_username"] = "erin@example.com"
+	if _, err := f.svc.SignIn(ctx, Identity{ProviderID: "kc", Subject: "s4", Claims: c}); refusal(err) != "email_conflict" {
+		t.Fatalf("link through a non-email claim: %v", err)
 	}
 }
 

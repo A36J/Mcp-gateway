@@ -156,7 +156,7 @@ compare() { # mode
 	expect "signed-in governance routes exist" 200 "$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" "$base/api/governance/virtual-keys")"
 	expect "cookie write without Origin refused" 403 "$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" -X POST -H 'Content-Type: application/json' -d '{}' "$base/api/governance/teams")"
 	expect "inference without credential (enforced by default)" 401 "$(curl -s -o /dev/null -w '%{http_code}' "$base/v1/models")"
-	expect "logout" 200 "$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" -X POST "$base/api/session/logout")"
+	expect "logout" 200 "$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" -H "Origin: $base" -X POST "$base/api/session/logout")"
 	expect "session gone after logout" 401 "$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" "$base/api/config")"
 
 	for name in upstream gateway; do

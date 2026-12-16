@@ -65,6 +65,15 @@ func TestGenericSignInAndRefresh(t *testing.T) {
 		t.Fatalf("refreshed claims: %v", ref.Claims)
 	}
 
+	// A provider that sends no id_token on refresh: the grant renews, with
+	// no new claims.
+	is.NoRefreshIDToken = true
+	bare, err := c.Refresh(ctx, tok.RefreshToken)
+	if err != nil || bare.Claims != nil || bare.Expiry.IsZero() {
+		t.Fatalf("refresh without id_token: %+v %v", bare, err)
+	}
+	is.NoRefreshIDToken = false
+
 	is.FailRefresh = true
 	if _, err := c.Refresh(ctx, tok.RefreshToken); err == nil {
 		t.Fatal("refresh should fail")

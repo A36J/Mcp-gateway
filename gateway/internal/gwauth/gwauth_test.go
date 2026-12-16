@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -192,6 +193,19 @@ func TestPublicAPIRoutesPassUnmarked(t *testing.T) {
 
 // signIn runs the browser flow against the mock Keycloak and returns the
 // session cookie.
+// respCookie returns a cookie the response sets.
+func respCookie(ctx *fasthttp.RequestCtx, name string) string {
+	out := ""
+	ctx.Response.Header.VisitAllCookie(func(k, v []byte) {
+		var c fasthttp.Cookie
+		_ = c.ParseBytes(v)
+		if string(c.Key()) == name {
+			out = string(c.Value())
+		}
+	})
+	return out
+}
+
 func (e *env) signIn(t *testing.T, roles ...string) string {
 	t.Helper()
 	r := make([]any, len(roles))
@@ -211,7 +225,11 @@ func (e *env) signIn(t *testing.T, roles ...string) string {
 	}
 	resp.Body.Close()
 	back, _ := url.Parse(resp.Header.Get("Location"))
-	cb := e.do("GET", back.RequestURI(), nil, nil, "")
+	// Without the browser's state cookie, the callback is refused.
+	if lost := e.do("GET", back.RequestURI(), nil, nil, ""); !strings.Contains(string(lost.Response.Header.Peek("Location")), "sign_in_expired") {
+		t.Fatalf("callback without the state cookie: %s", lost.Response.Header.Peek("Location"))
+	}
+	cb := e.do("GET", back.RequestURI(), nil, map[string]string{stateCookie: respCookie(start, stateCookie)}, "")
 	if cb.Response.StatusCode() != 302 {
 		t.Fatalf("callback: %d", cb.Response.StatusCode())
 	}
@@ -270,8 +288,12 @@ func TestSSOSignInSessionAndCSRF(t *testing.T) {
 		t.Fatalf("is-auth-enabled: %s", auth.Response.Body())
 	}
 
-	// Logout revokes the session.
-	e.do("POST", "/api/session/logout", nil, jar, "")
+	// Logout needs a same-origin request (a cross-site page can't sign you out)
+	// and revokes the session.
+	if ctx := e.do("POST", "/api/session/logout", nil, jar, ""); ctx.Response.StatusCode() != 403 {
+		t.Fatalf("logout without Origin: %d", ctx.Response.StatusCode())
+	}
+	e.do("POST", "/api/session/logout", map[string]string{"Origin": "http://" + host}, jar, "")
 	if ctx := e.do("GET", "/api/providers", nil, jar, ""); ctx.Response.StatusCode() != 401 {
 		t.Fatal("session still valid after logout")
 	}
@@ -440,5 +462,106 @@ func TestTempTokens(t *testing.T) {
 	}
 	if ctx := e.do("GET", "/api/oauth/per-user/flow/1", map[string]string{"X-Bifrost-Temp-Token": "tt", "Authorization": "Bearer bfst-bad"}, nil, ""); ctx.Response.StatusCode() != 401 {
 		t.Fatal("a failed credential must not be rescued by a temp token")
+	}
+}
+
+// Parallel dashboard calls on an expired session refresh it once, so a
+// provider that rotates refresh tokens doesn't see the old one reused.
+func TestConcurrentRefreshWithRotation(t *testing.T) {
+	e := newEnv(t)
+	e.issuer.RotateRefresh = true
+	jar := map[string]string{SessionCookie: e.signIn(t, "gateway-admin")}
+	e.now = e.now.Add(2 * time.Hour)
+	codes := make(chan int, 8)
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var ctx fasthttp.RequestCtx
+			ctx.Request.SetRequestURI("/api/providers")
+			ctx.Request.Header.SetHost(host)
+			ctx.Request.Header.SetCookie(SessionCookie, jar[SessionCookie])
+			e.h.Wrap(func(c *fasthttp.RequestCtx) { c.SetStatusCode(200) })(&ctx)
+			codes <- ctx.Response.StatusCode()
+		}()
+	}
+	wg.Wait()
+	close(codes)
+	for c := range codes {
+		if c != 200 {
+			t.Fatalf("a parallel call failed during refresh: %d", c)
+		}
+	}
+	if e.issuer.Refreshes != 1 {
+		t.Fatalf("refreshed %d times", e.issuer.Refreshes)
+	}
+}
+
+// JWTs from another issuer (upstream's own OAuth server) are left to
+// upstream, even with inference auth enforced.
+func TestForeignJWTPassesThrough(t *testing.T) {
+	e := newEnv(t)
+	e.settings.EnforceInferenceAuth = true
+	other := oidctest.New("x", "")
+	defer other.Close()
+	tok := other.TokenFor("someone", "x")
+	if ctx := e.do("POST", "/v1/chat/completions", map[string]string{"Authorization": "Bearer " + tok}, nil, "{}"); e.reached == nil {
+		t.Fatalf("foreign JWT blocked: %d", ctx.Response.StatusCode())
+	}
+	if e.reached.UserValue(principalKey) != nil {
+		t.Fatal("foreign JWT was given an identity")
+	}
+	// Our provider's tokens are still ours.
+	e.issuer.Claims = map[string]any{"sub": "kc-bob", "email": "bob@acme.io", "realm_access": map[string]any{"roles": []any{"gateway-viewer"}}}
+	if e.do("POST", "/v1/chat/completions", map[string]string{"Authorization": "Bearer " + e.issuer.TokenFor("kc-bob", "gw")}, nil, "{}"); e.reached == nil || e.reached.UserValue(principalKey) == nil {
+		t.Fatal("provider token not authenticated")
+	}
+}
+
+func TestVirtualKeyHeadersMatchUpstream(t *testing.T) {
+	e := newEnv(t)
+	e.settings.DualCredential = "error"
+	e.issuer.Claims = map[string]any{"sub": "kc-bob", "email": "bob@acme.io", "realm_access": map[string]any{"roles": []any{"gateway-viewer"}}}
+	idp := "Bearer " + e.issuer.TokenFor("kc-bob", "gw")
+	// xi-api-key carrying a virtual key is a second credential.
+	if ctx := e.do("POST", "/v1/chat/completions", map[string]string{"Authorization": idp, "xi-api-key": "sk-bf-abc"}, nil, "{}"); ctx.Response.StatusCode() != 400 {
+		t.Fatalf("xi-api-key virtual key not seen: %d", ctx.Response.StatusCode())
+	}
+	// A direct provider key is not a virtual key.
+	if e.do("POST", "/v1/chat/completions", map[string]string{"Authorization": idp, "x-api-key": "sk-ant-provider"}, nil, "{}"); e.reached == nil {
+		t.Fatal("provider key treated as a virtual key")
+	}
+	// prefer_idp strips virtual keys but keeps provider keys.
+	e.settings.DualCredential = "prefer_idp"
+	e.do("POST", "/v1/chat/completions", map[string]string{"Authorization": idp, "api-key": "sk-bf-abc", "x-api-key": "sk-ant-provider"}, nil, "{}")
+	if e.reached == nil || len(e.reached.Request.Header.Peek("api-key")) != 0 || string(e.reached.Request.Header.Peek("x-api-key")) != "sk-ant-provider" {
+		t.Fatal("prefer_idp stripped the wrong headers")
+	}
+}
+
+func TestLocalLoginRateLimit(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.acc.EnsureLocalAdmin(context.Background(), "root@local", "a very long password"); err != nil {
+		t.Fatal(err)
+	}
+	origin := map[string]string{"Origin": "http://" + host, "Content-Type": "application/json"}
+	for i := 0; i < loginMaxFailures; i++ {
+		e.do("POST", "/api/session/login", origin, nil, `{"username":"root@local","password":"wrong password here"}`)
+	}
+	if ctx := e.do("POST", "/api/session/login", origin, nil, `{"username":"root@local","password":"a very long password"}`); ctx.Response.StatusCode() != 429 {
+		t.Fatalf("locked-out login: %d", ctx.Response.StatusCode())
+	}
+}
+
+func TestFlowStoreIsCapped(t *testing.T) {
+	s := newFlowStore()
+	for i := 0; i < maxFlows; i++ {
+		if !s.put(randomString(), flow{}) {
+			t.Fatalf("refused at %d", i)
+		}
+	}
+	if s.put("one-more", flow{}) {
+		t.Fatal("store grew past its cap")
 	}
 }

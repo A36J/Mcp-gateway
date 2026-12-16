@@ -155,6 +155,10 @@ func (s *Service) SignIn(ctx context.Context, in Identity) (*store.User, error) 
 			user.RoleID, user.RoleSource = &role, "idp"
 		case identity.RoleRemoved:
 			user.RoleID = nil
+			// Losing the role ends every session at once, not at expiry.
+			if err := tx.Where("user_id = ?", user.ID).Delete(&store.Session{}).Error; err != nil {
+				return err
+			}
 		}
 		if d.Outcome == identity.Allowed {
 			user.LastLoginAt = &now
@@ -193,27 +197,46 @@ func refusalKey(user *store.User, in Identity) string {
 	return in.ProviderID + ":" + in.Subject
 }
 
+// refuseNotice records a refusal, rate-limiting notices to one an hour. It
+// runs in a savepoint: a failed write (say, two first refusals racing) must
+// not abort the surrounding sign-in transaction on Postgres.
 func (s *Service) refuseNotice(tx *gorm.DB, key, reason string) *RefusedError {
 	now := s.Now()
 	id := key + "|" + reason
-	var row store.SigninRefusal
 	notify := false
-	if err := tx.First(&row, "key = ?", id).Error; errors.Is(err, gorm.ErrRecordNotFound) {
-		row = store.SigninRefusal{Key: id, Reason: reason, LastNotifiedAt: now, Count: 1}
-		notify = tx.Create(&row).Error == nil
-	} else if err == nil {
-		row.Count++
-		if now.Sub(row.LastNotifiedAt) >= time.Hour {
-			row.LastNotifiedAt, notify = now, true
+	_ = tx.Transaction(func(sp *gorm.DB) error {
+		var row store.SigninRefusal
+		err := sp.First(&row, "key = ?", id).Error
+		switch {
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			row = store.SigninRefusal{Key: id, Reason: reason, LastNotifiedAt: now, Count: 1}
+			if err := sp.Create(&row).Error; err != nil {
+				return err
+			}
+			notify = true
+		case err != nil:
+			return err
+		default:
+			row.Count++
+			n := now.Sub(row.LastNotifiedAt) >= time.Hour
+			if n {
+				row.LastNotifiedAt = now
+			}
+			if err := sp.Save(&row).Error; err != nil {
+				return err
+			}
+			notify = n
 		}
-		tx.Save(&row)
-	}
+		return nil
+	})
 	return &RefusedError{Reason: reason, Notify: notify}
 }
 
 // findUser finds the user for a subject at a provider. An account is linked
 // by email only when the provider says the email is verified, so an IdP that
 // lets people choose their email can't be used to take over an account.
+// email_verified only speaks for the standard "email" claim, so a provider
+// configured to read the email from another claim never links by email.
 func (s *Service) findUser(tx *gorm.DB, provider store.IdentityProvider, in Identity) (*store.User, error) {
 	var ident store.UserIdentity
 	err := tx.Where("provider_id = ? AND subject = ?", provider.ID, in.Subject).First(&ident).Error
@@ -229,7 +252,7 @@ func (s *Service) findUser(tx *gorm.DB, provider store.IdentityProvider, in Iden
 	}
 	email := strings.ToLower(claimString(in.Claims, provider.EmailClaim))
 	verified, _ := in.Claims["email_verified"].(bool)
-	if email == "" || !verified {
+	if email == "" || !verified || provider.EmailClaim != "email" {
 		return nil, nil
 	}
 	var u store.User

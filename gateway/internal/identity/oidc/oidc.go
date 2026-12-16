@@ -11,6 +11,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -180,6 +181,12 @@ func (c *Client) Refresh(ctx context.Context, refreshToken string) (*Tokens, err
 		return nil, fmt.Errorf("refresh: %w", err)
 	}
 	out, err := c.verifyTokenResponse(ctx, tok, "", false)
+	if errors.Is(err, errNoIDToken) {
+		// Some providers return no id_token on refresh. The refresh itself
+		// proves the grant is still alive; no new claims are known, so the
+		// caller keeps what it has (Claims stays nil).
+		out, err = &Tokens{AccessToken: tok.AccessToken, RefreshToken: tok.RefreshToken, Expiry: tok.Expiry}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -188,6 +195,8 @@ func (c *Client) Refresh(ctx context.Context, refreshToken string) (*Tokens, err
 	}
 	return out, nil
 }
+
+var errNoIDToken = errors.New("token response has no id_token")
 
 func (c *Client) verifyTokenResponse(ctx context.Context, tok *oauth2.Token, nonce string, requireIDToken bool) (*Tokens, error) {
 	out := &Tokens{AccessToken: tok.AccessToken, RefreshToken: tok.RefreshToken}
@@ -224,7 +233,7 @@ func (c *Client) verifyTokenResponse(ctx context.Context, tok *oauth2.Token, non
 		return out, nil
 	}
 	if idClaims == nil {
-		return nil, errors.New("token response has no id_token")
+		return nil, errNoIDToken
 	}
 	if c.cfg.Audience != "" && !audienceHas(idClaims["aud"], c.cfg.Audience) {
 		return nil, fmt.Errorf("id token audience does not include %q", c.cfg.Audience)
@@ -277,6 +286,26 @@ func (c *Client) VerifyBearer(ctx context.Context, raw string) (claims map[strin
 
 // LooksLikeJWT reports whether a bearer value has JWT shape (three
 // base64url segments), so it is worth verifying as an identity token.
+// UnverifiedIssuer reads a JWT's "iss" claim without verifying anything.
+// It only decides which verifier to try; it is never trusted on its own.
+func UnverifiedIssuer(s string) string {
+	parts := strings.Split(s, ".")
+	if len(parts) != 3 {
+		return ""
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(parts[1], "="))
+	if err != nil {
+		return ""
+	}
+	var c struct {
+		Iss string `json:"iss"`
+	}
+	if json.Unmarshal(payload, &c) != nil {
+		return ""
+	}
+	return c.Iss
+}
+
 func LooksLikeJWT(s string) bool {
 	parts := strings.Split(s, ".")
 	return len(parts) == 3 && parts[0] != "" && parts[1] != ""
