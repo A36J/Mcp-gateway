@@ -40,6 +40,8 @@ func (h *Handler) profileRoutes(r func(method, path string, fn adminRoute) gwRou
 			r("PUT", ap+"/{}/deactivate", h.activateProfile(false)),
 			r("POST", ap+"/{}/clone", h.cloneProfile),
 			r("POST", ap+"/{}/propagate", h.propagateProfile),
+			r("POST", ap+"/{}/roles", h.attachProfileRoles),
+			r("DELETE", ap+"/{}/roles/{}", h.detachProfileRole),
 			r("GET", ap+"/{}/versions", h.profileVersions),
 			r("GET", ap+"/{}/versions/{}", h.profileVersion),
 			r("GET", ap+"/{}/audit-logs", h.profileAuditLogs),
@@ -755,4 +757,49 @@ func (h *Handler) lineLimits(ctx context.Context, row store.InstanceLimit, line 
 		}
 	}
 	return budgets, rl
+}
+
+func (h *Handler) attachProfileRoles(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+	row, ok := h.loadProfile(ctx, params[0])
+	if !ok {
+		return
+	}
+	var in struct {
+		RoleIDs         []uint `json:"role_ids"`
+		IsDefault       bool   `json:"is_default"`
+		ApplyToExisting bool   `json:"apply_to_existing"`
+	}
+	if !readJSON(ctx, &in) {
+		return
+	}
+	n, err := h.Profiles.AttachRoles(context.Background(), row.ID, in.RoleIDs, in.IsDefault, in.ApplyToExisting)
+	if err != nil {
+		h.profileErr(ctx, err)
+		return
+	}
+	lib.RecordAuditChange(ctx, "access_profile.roles_attached", "access_profile", params[0], row.Name, nil,
+		map[string]any{"role_ids": in.RoleIDs, "is_default": in.IsDefault, "apply_to_existing": in.ApplyToExisting})
+	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"message": "Roles attached", "users_applied": n})
+}
+
+func (h *Handler) detachProfileRole(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+	row, ok := h.loadProfile(ctx, params[0])
+	if !ok {
+		return
+	}
+	rid, ok := profileID(params[1])
+	if !ok {
+		sendError(ctx, fasthttp.StatusNotFound, "role not attached")
+		return
+	}
+	if err := h.Profiles.DetachRole(context.Background(), row.ID, rid); err != nil {
+		if errors.Is(err, profiles.ErrNotFound) {
+			sendError(ctx, fasthttp.StatusNotFound, "role not attached")
+			return
+		}
+		h.profileErr(ctx, err)
+		return
+	}
+	lib.RecordAuditChange(ctx, "access_profile.role_detached", "access_profile", params[0], row.Name, map[string]any{"role_id": rid}, nil)
+	writeJSON(ctx, fasthttp.StatusOK, map[string]string{"message": "Role detached"})
 }

@@ -1,6 +1,7 @@
 package gwauth
 
 import (
+	"context"
 	"errors"
 	"regexp"
 	"slices"
@@ -580,8 +581,9 @@ func (h *Handler) assignRole(ctx *fasthttp.RequestCtx, p *Principal, params []st
 	}
 	role := body.RoleID
 	var beforeRole any
+	var oldRole uint
 	if user.RoleID != nil {
-		beforeRole = *user.RoleID
+		beforeRole, oldRole = *user.RoleID, *user.RoleID
 	}
 	if err := h.db().Model(&user).Updates(map[string]any{"role_id": role, "role_source": "manual"}).Error; err != nil {
 		sendError(ctx, fasthttp.StatusInternalServerError, "could not assign the role")
@@ -589,5 +591,9 @@ func (h *Handler) assignRole(ctx *fasthttp.RequestCtx, p *Principal, params []st
 	}
 	lib.RecordAuditChange(ctx, "user.role_assigned", "user", user.ID, firstNonEmpty(user.Name, user.Email),
 		map[string]any{"role_id": beforeRole}, map[string]any{"role_id": role})
+	if h.Profiles != nil {
+		// The new role's default profile replaces the old role's.
+		_ = h.Profiles.RoleChanged(context.Background(), user.ID, oldRole, role)
+	}
 	writeJSON(ctx, fasthttp.StatusOK, map[string]string{"message": "Role assigned"})
 }

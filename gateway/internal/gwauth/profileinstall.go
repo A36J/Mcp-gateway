@@ -4,7 +4,9 @@ import (
 	"context"
 	"time"
 
+	"github.com/A36J/Mcp-gateway/gateway/internal/accounts"
 	"github.com/A36J/Mcp-gateway/gateway/internal/dac"
+	"github.com/A36J/Mcp-gateway/gateway/internal/identity"
 	"github.com/A36J/Mcp-gateway/gateway/internal/profiles"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -44,7 +46,37 @@ func (h *Handler) installProfiles(ctx context.Context, s *upstream.BifrostHTTPSe
 		s.GovernanceHandler.SetExternalEntityGovernanceResolver(entityResolver)
 	}
 	h.Hooks = append(h.Hooks, h.profileGuard)
+	// Sign-in: IdP mapping rules grant profiles too, and a role the IdP
+	// sets brings its default profile.
+	h.Accounts.Grants = chainGrants{h.Accounts.Grants, profiles.NewGrants(h.Profiles)}
+	prevChange := h.Accounts.OnChange
+	h.Accounts.OnChange = func(ctx context.Context, c accounts.AccountChange) {
+		if prevChange != nil {
+			prevChange(ctx, c)
+		}
+		_ = h.Profiles.RoleChanged(ctx, c.UserID, c.RoleBefore, c.RoleAfter)
+	}
 	return nil
+}
+
+// chainGrants runs several sign-in grant sinks in order.
+type chainGrants []accounts.GrantSink
+
+func (c chainGrants) ApplyGrants(ctx context.Context, tx *gorm.DB, userID string, d identity.Decision) error {
+	for _, g := range c {
+		if err := g.ApplyGrants(ctx, tx, userID, d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c chainGrants) Committed(ctx context.Context, userID string) {
+	for _, g := range c {
+		if cm, ok := g.(accounts.GrantCommitter); ok {
+			cm.Committed(ctx, userID)
+		}
+	}
 }
 
 // usageResetter clears in-memory usage on the live store.

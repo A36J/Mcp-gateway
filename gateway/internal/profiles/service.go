@@ -511,61 +511,75 @@ func (s *Service) Assign(ctx context.Context, userID string, profileID uint, sou
 	}
 	var inst *store.ProfileInstance
 	var ch *Changed
-	created := false
 	err = s.db(ctx).Transaction(func(tx *gorm.DB) error {
-		var a store.ProfileAssignment
-		if tx.Where("user_id = ? AND profile_id = ? AND source = ?", userID, profileID, source).Take(&a).Error == nil {
-			a.SourceRef, a.ExpiresAt = ref, expires
-			if err := tx.Save(&a).Error; err != nil {
-				return err
-			}
-		} else if err := tx.Create(&store.ProfileAssignment{UserID: userID, ProfileID: profileID, Source: source,
-			SourceRef: ref, ExpiresAt: expires, CreatedAt: s.now()}).Error; err != nil {
-			return err
-		}
 		var err error
-		inst, ch, err = s.ensureInstance(tx, p, store.HolderUser, userID, expires)
-		created = ch != nil
+		inst, ch, err = s.AssignTx(tx, userID, p, source, ref, expires)
 		return err
 	})
 	if err != nil {
 		return nil, false, err
 	}
-	return inst, created, s.commit(ctx, ch)
+	return inst, ch != nil, s.commit(ctx, ch)
+}
+
+// AssignTx is Assign inside tx; commit the returned change after tx.
+func (s *Service) AssignTx(tx *gorm.DB, userID string, p store.AccessProfile, source, ref string, expires *time.Time) (*store.ProfileInstance, *Changed, error) {
+	var a store.ProfileAssignment
+	if tx.Where("user_id = ? AND profile_id = ? AND source = ?", userID, p.ID, source).Take(&a).Error == nil {
+		a.SourceRef, a.ExpiresAt = ref, expires
+		if err := tx.Save(&a).Error; err != nil {
+			return nil, nil, err
+		}
+	} else if err := tx.Create(&store.ProfileAssignment{UserID: userID, ProfileID: p.ID, Source: source,
+		SourceRef: ref, ExpiresAt: expires, CreatedAt: s.now()}).Error; err != nil {
+		return nil, nil, err
+	}
+	return s.ensureInstance(tx, p, store.HolderUser, userID, expires)
 }
 
 // Unassign removes one source's assignment; the copy goes when no
 // assignment is left. It reports whether the copy was removed.
 func (s *Service) Unassign(ctx context.Context, userID string, profileID uint, source string) (bool, error) {
 	var ch *Changed
-	removed := false
 	err := s.db(ctx).Transaction(func(tx *gorm.DB) error {
-		q := tx.Where("user_id = ? AND profile_id = ?", userID, profileID)
-		if source != "" {
-			q = q.Where("source = ?", source)
-		}
-		if err := q.Delete(&store.ProfileAssignment{}).Error; err != nil {
-			return err
-		}
-		var left int64
-		tx.Model(&store.ProfileAssignment{}).Where("user_id = ? AND profile_id = ?", userID, profileID).Count(&left)
-		if left > 0 {
-			return nil
-		}
-		var in store.ProfileInstance
-		if tx.Where("profile_id = ? AND holder_kind = ? AND holder_id = ?", profileID, store.HolderUser, userID).Take(&in).Error != nil {
-			return nil
-		}
 		var err error
-		ch, err = s.removeInstance(tx, in)
-		removed = true
+		ch, err = s.UnassignTx(tx, userID, profileID, source)
 		return err
 	})
 	if err != nil {
 		return false, err
 	}
-	return removed, s.commit(ctx, ch)
+	return ch != nil, s.commit(ctx, ch)
 }
+
+// UnassignTx is Unassign inside tx: a non-nil change means the copy went.
+func (s *Service) UnassignTx(tx *gorm.DB, userID string, profileID uint, source string) (*Changed, error) {
+	q := tx.Where("user_id = ? AND profile_id = ?", userID, profileID)
+	if source != "" {
+		q = q.Where("source = ?", source)
+	}
+	if err := q.Delete(&store.ProfileAssignment{}).Error; err != nil {
+		return nil, err
+	}
+	var left int64
+	tx.Model(&store.ProfileAssignment{}).Where("user_id = ? AND profile_id = ?", userID, profileID).Count(&left)
+	if left > 0 {
+		return nil, nil
+	}
+	var in store.ProfileInstance
+	if tx.Where("profile_id = ? AND holder_kind = ? AND holder_id = ?", profileID, store.HolderUser, userID).Take(&in).Error != nil {
+		return nil, nil
+	}
+	ch, err := s.removeInstance(tx, in)
+	if ch == nil && err == nil {
+		ch = &Changed{}
+	}
+	return ch, err
+}
+
+// Commit makes upstream follow changes written inside a caller's
+// transaction (AssignTx, UnassignTx), after it committed.
+func (s *Service) Commit(ctx context.Context, chs ...*Changed) error { return s.commit(ctx, chs...) }
 
 // Assignments lists a user's assignments of a profile.
 func (s *Service) Assignments(ctx context.Context, userID string, profileID uint) []store.ProfileAssignment {

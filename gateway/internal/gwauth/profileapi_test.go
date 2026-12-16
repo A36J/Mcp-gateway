@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/A36J/Mcp-gateway/gateway/internal/accounts"
 	"github.com/A36J/Mcp-gateway/gateway/internal/profiles"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
@@ -169,5 +170,52 @@ func TestProfileGuardsAndQuota(t *testing.T) {
 	}
 	if r, _ := quotaResolver(context.Background(), &tables.TableVirtualKey{ID: "other"}); r != nil {
 		t.Errorf("an unowned key is governed: %+v", r)
+	}
+}
+
+func TestProfileRolesAndIdPGrants(t *testing.T) {
+	e := newEnv(t)
+	e.withProfiles(t)
+	e.h.Accounts.Grants = chainGrants{e.h.Accounts.Grants, profiles.NewGrants(e.h.Profiles)}
+	e.h.Accounts.OnChange = func(ctx context.Context, c accounts.AccountChange) {
+		_ = e.h.Profiles.RoleChanged(ctx, c.UserID, c.RoleBefore, c.RoleAfter)
+	}
+	_, admin := e.userWithKey(t, e.adminID)
+	mk := func(name string) string {
+		_, b := status(t, e, "POST", "/api/governance/access-profiles", admin, `{"name":"`+name+`"}`)
+		var c struct {
+			AccessProfile profiles.Profile `json:"access_profile"`
+		}
+		json.Unmarshal([]byte(b), &c)
+		return itoa(int(c.AccessProfile.ID))
+	}
+	viewerDefault, research := mk("ViewerDefault"), mk("Research")
+	if c, b := status(t, e, "POST", "/api/governance/access-profiles/"+viewerDefault+"/roles", admin,
+		`{"role_ids":[`+itoa(int(e.viewerID))+`],"is_default":true}`); c != 200 {
+		t.Fatalf("attach roles: %d %s", c, b)
+	}
+	e.acc.DB.Create(&store.MappingRule{ID: "p1", ProviderID: "kc", Kind: "access_profile", Position: 5, Attribute: "realm_access.roles", Operator: "contains", Value: "researcher", Target: "Research"})
+
+	// Sign-in as a viewer who is a researcher: the role's default and the
+	// IdP-granted profile.
+	e.signIn(t, "gateway-viewer", "researcher")
+	var u store.User
+	e.acc.DB.Where("email = ?", "alice@acme.io").Take(&u)
+	names := func() string {
+		_, b := status(t, e, "GET", "/api/governance/users/"+u.ID+"/access-profiles", admin, "")
+		return b
+	}
+	if b := names(); !strings.Contains(b, `"name":"ViewerDefault"`) || !strings.Contains(b, `"name":"Research"`) || !strings.Contains(b, `"idp"`) {
+		t.Fatalf("after sign-in: %s", b)
+	}
+	// An IdP grant can't be detached by hand.
+	if c, _ := status(t, e, "DELETE", "/api/governance/users/"+u.ID+"/access-profiles/"+research, admin, ""); c != 409 {
+		t.Errorf("detached an IdP grant: %d", c)
+	}
+	// The claim goes away: so does the grant. The role changes: the
+	// default goes with it.
+	e.signIn(t, "gateway-admin")
+	if b := names(); strings.Contains(b, "Research") || strings.Contains(b, "ViewerDefault") {
+		t.Errorf("after claims and role changed: %s", b)
 	}
 }
