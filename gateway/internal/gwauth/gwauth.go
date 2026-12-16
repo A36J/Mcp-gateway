@@ -13,6 +13,7 @@ import (
 	"github.com/A36J/Mcp-gateway/gateway/internal/dac"
 	"github.com/A36J/Mcp-gateway/gateway/internal/identity/oidc"
 	"github.com/A36J/Mcp-gateway/gateway/internal/org"
+	"github.com/A36J/Mcp-gateway/gateway/internal/profiles"
 	"github.com/A36J/Mcp-gateway/gateway/internal/rbac"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -82,6 +83,10 @@ type Handler struct {
 	Audit *audit.Recorder
 	// Logger reports audit write failures; nil is silent.
 	Logger schemas.Logger
+	// Profiles manages access profiles; GovStore is the governance store
+	// enforcing them (nil until Install swaps it in).
+	Profiles *profiles.Service
+	GovStore *profiles.Store
 
 	routes map[string]fasthttp.RequestHandler
 	flows  *flowStore

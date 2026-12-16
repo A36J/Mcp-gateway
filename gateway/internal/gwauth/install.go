@@ -97,6 +97,11 @@ func Install(ctx context.Context, s *upstream.BifrostHTTPServer, logger schemas.
 	}
 	go h.Audit.RunRetention(ctx)
 
+	// Access profiles (decision 2): the governance store that enforces them.
+	if err := h.installProfiles(ctx, s, logger, db); err != nil {
+		return nil, fmt.Errorf("access profiles: %w", err)
+	}
+
 	// Our layer runs inside upstream's root handler (body limits, base path,
 	// security headers, CORS preflight, recovery), directly before the router.
 	root := handlers.ServerRootHandler(s.CORSMiddleware, s.Config, h.Wrap(s.Router.Handler))

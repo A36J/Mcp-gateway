@@ -1,0 +1,117 @@
+package gwauth
+
+import (
+	"context"
+	"time"
+
+	"github.com/A36J/Mcp-gateway/gateway/internal/dac"
+	"github.com/A36J/Mcp-gateway/gateway/internal/profiles"
+	"github.com/A36J/Mcp-gateway/gateway/internal/store"
+	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/plugins/governance"
+	upstream "github.com/maximhq/bifrost/transports/v2/bifrost-http/server"
+	"gorm.io/gorm"
+)
+
+// installProfiles sets up access profiles and swaps in the governance
+// store that enforces them (note 10 §5). Any failure refuses startup: the
+// plain store would grant users nothing and charge no profile.
+func (h *Handler) installProfiles(ctx context.Context, s *upstream.BifrostHTTPServer, logger schemas.Logger, db *gorm.DB) error {
+	idx := &profiles.Index{DB: db}
+	dac.OnInvalidate(idx.Bump)
+	if prev := h.Org.OnChange; prev != nil {
+		h.Org.OnChange = func(ids ...string) { prev(ids...); idx.Bump() }
+	} else {
+		h.Org.OnChange = func(...string) { idx.Bump() }
+	}
+	mat := &profiles.Materializer{DB: db, Reload: s}
+	h.Profiles = &profiles.Service{DB: db, Index: idx, Mat: mat, Catalog: dbCatalog{db}, LegacyLimits: legacyLimits(db)}
+	var local *governance.LocalGovernanceStore
+	_, err := profiles.SwapGovernance(ctx, s, logger, func(l *governance.LocalGovernanceStore) governance.GovernanceStore {
+		local = l
+		h.GovStore = &profiles.Store{LocalGovernanceStore: l, Live: s.Config.LiveStore, Index: idx,
+			OrgOf: h.DAC.Org, Intersect: s.Config.ShouldIntersectEntityAccessProfiles}
+		return h.GovStore
+	})
+	if err != nil {
+		return err
+	}
+	mat.Reset = usageResetter{local}
+	lateProfiles.Store(h.Profiles)
+	return nil
+}
+
+// usageResetter clears in-memory usage on the live store.
+type usageResetter struct {
+	l *governance.LocalGovernanceStore
+}
+
+func (u usageResetter) ResetBudget(ctx context.Context, id string) {
+	u.l.ResetBudgetUsageInMemory(ctx, id)
+}
+
+func (u usageResetter) ResetRateLimit(ctx context.Context, id string) {
+	now := time.Now()
+	u.l.RebaseRateLimit(ctx, id, 0, 0, &now, &now)
+}
+
+// dbCatalog resolves the names a profile refers to from upstream's tables.
+type dbCatalog struct{ db *gorm.DB }
+
+func (c dbCatalog) MCPClientID(ref string) string {
+	var row struct{ ClientID string }
+	if c.db.Table("config_mcp_clients").Select("client_id").Where("client_id = ? OR name = ?", ref, ref).Limit(1).Scan(&row).Error != nil {
+		return ""
+	}
+	return row.ClientID
+}
+
+func (c dbCatalog) VirtualMCPID(name string) uint {
+	var row struct{ ID uint }
+	c.db.Table("enterprise_mcp_tool_groups").Select("id").Where("name = ?", name).Limit(1).Scan(&row)
+	return row.ID
+}
+
+func (c dbCatalog) VirtualMCPExists(id uint) bool {
+	var n int64
+	c.db.Table("enterprise_mcp_tool_groups").Where("id = ?", id).Count(&n)
+	return n > 0
+}
+
+func (c dbCatalog) RelayRoutes(name string) ([]string, bool) {
+	var n int64
+	c.db.Table("config_relays").Where("name = ?", name).Count(&n)
+	if n == 0 {
+		return nil, false
+	}
+	var ids []string
+	c.db.Table("config_relay_routes").Where("relay_name = ?", name).Pluck("id", &ids)
+	return ids, true
+}
+
+// legacyLimits reports whether a group has budgets or a rate limit of its
+// own.
+func legacyLimits(db *gorm.DB) func(ctx context.Context, kind, id string) bool {
+	return func(ctx context.Context, kind, id string) bool {
+		q := db.WithContext(ctx).Session(&gorm.Session{NewDB: true})
+		ct := map[string][2]string{
+			store.HolderTeam:         {"team_id", "governance_teams"},
+			store.HolderCustomer:     {"customer_id", "governance_customers"},
+			store.HolderBusinessUnit: {"business_unit_id", "gw_business_units"},
+		}[kind]
+		col, table := ct[0], ct[1]
+		if col == "" {
+			return false
+		}
+		var n int64
+		if q.Migrator().HasColumn("governance_budgets", col) {
+			q.Table("governance_budgets").Where(col+" = ?", id).Count(&n)
+		}
+		if n > 0 {
+			return true
+		}
+		q = db.WithContext(ctx).Session(&gorm.Session{NewDB: true})
+		q.Table(table).Where("id = ? AND rate_limit_id IS NOT NULL AND rate_limit_id <> ''", id).Count(&n)
+		return n > 0
+	}
+}

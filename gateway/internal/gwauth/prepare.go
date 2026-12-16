@@ -5,9 +5,11 @@ import (
 	"sync/atomic"
 
 	"github.com/A36J/Mcp-gateway/gateway/internal/dac"
+	"github.com/A36J/Mcp-gateway/gateway/internal/profiles"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/framework/storehooks"
+	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	upstream "github.com/maximhq/bifrost/transports/v2/bifrost-http/server"
 	"gorm.io/gorm"
@@ -19,9 +21,24 @@ import (
 // gives them the gateway's database.
 var lateDB atomic.Pointer[gorm.DB]
 
+// lateProfiles is the profile service, once Install has built it.
+var lateProfiles atomic.Pointer[profiles.Service]
+
 // Prepare must be called before Bootstrap.
 func Prepare(s *upstream.BifrostHTTPServer) {
 	storehooks.RegisterPoolOpened(dac.RegisterCallbacks)
+	// Access-profile copies keep their limits in upstream's model-config
+	// table under these scopes.
+	tables.RegisterModelConfigScope(tables.ModelConfigScopeAccessProfile)
+	tables.RegisterModelConfigScope(tables.ModelConfigScopeEntityAccessProfile)
+	// A group that holds a profile has no budgets or rate limit of its own:
+	// upstream asks this before writing them (and at boot, from config.json).
+	storehooks.RegisterPoolOpened(func(role storehooks.Role, db *gorm.DB) {
+		if role == storehooks.RoleConfig && db != nil {
+			guardDB.Store(db)
+		}
+	})
+	governance.RegisterLegacyLimitGuard(legacyLimitGuard)
 	s.VirtualKeyAssigneeResolver = func(ctx context.Context, vkIDs []string) (map[string]*tables.AssignedUser, error) {
 		db := lateDB.Load()
 		out := map[string]*tables.AssignedUser{}
@@ -49,6 +66,27 @@ func Prepare(s *upstream.BifrostHTTPServer) {
 		}
 		return out, err
 	}
+}
+
+var guardDB atomic.Pointer[gorm.DB]
+
+// legacyLimitGuard names the profile governing a team or customer, which
+// then may not have limits of its own. Before our tables exist it answers
+// "nothing governs".
+func legacyLimitGuard(ctx context.Context, holderKind, holderID string) (string, error) {
+	db := guardDB.Load()
+	if db == nil || !db.Migrator().HasTable("gw_group_access_profiles") {
+		return "", nil
+	}
+	kind := map[string]string{"team": store.HolderTeam, "customer": store.HolderCustomer, "business_unit": store.HolderBusinessUnit}[holderKind]
+	if kind == "" {
+		return "", nil
+	}
+	var row struct{ Name string }
+	err := db.WithContext(ctx).Table("gw_group_access_profiles g").Select("p.name").
+		Joins("JOIN gw_access_profiles p ON p.id = g.profile_id").
+		Where("g.group_kind = ? AND g.group_id = ?", kind, holderID).Limit(1).Scan(&row).Error
+	return row.Name, err
 }
 
 var _ handlers.VirtualKeyAssigneeResolver = (func(context.Context, []string) (map[string]*tables.AssignedUser, error))(nil)

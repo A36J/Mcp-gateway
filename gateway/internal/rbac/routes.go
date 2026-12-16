@@ -74,6 +74,15 @@ var table = []rule{
 	{prefix: "/api/governance/teams", res: "Teams"},
 	{prefix: "/api/governance/customers", res: "Customers"},
 	{prefix: "/api/governance/business-units", res: "BusinessUnits"},
+	// A user's profiles, limits and keys ("*" matches one segment).
+	{prefix: "/api/governance/users/*/access-profiles", res: "AccessProfiles"},
+	{prefix: "/api/governance/users/*/limits", res: "AccessProfiles", op: "View", methods: readMethods},
+	{prefix: "/api/governance/users/*/virtual-keys", res: "VirtualKeys"},
+	{prefix: "/api/governance/access-profiles", res: "AccessProfiles"},
+	{prefix: "/api/access-profiles", res: "AccessProfiles"},
+	{prefix: "/api/users/*/access-profiles", res: "AccessProfiles"},
+	{prefix: "/api/users/*/limits", res: "AccessProfiles", op: "View", methods: readMethods},
+	{prefix: "/api/users/*/virtual-keys", res: "VirtualKeys"},
 	{prefix: "/api/governance/users", res: "Users"},
 	{prefix: "/api/governance/rbac", res: "RBAC"},
 	{prefix: "/api/governance/audit-logs", res: "AuditLogs"},
@@ -153,6 +162,36 @@ func methodOperation(method string) string {
 	return ""
 }
 
+// hasPrefix is strings.HasPrefix where a "*" segment of prefix matches any
+// one non-empty segment of path.
+func hasPrefix(path, prefix string) bool {
+	if !strings.Contains(prefix, "*") {
+		return strings.HasPrefix(path, prefix)
+	}
+	ps, xs := strings.Split(prefix, "/"), strings.Split(path, "/")
+	if len(xs) < len(ps) {
+		return false
+	}
+	for i, p := range ps {
+		if p == "*" {
+			if xs[i] == "" {
+				return false
+			}
+			continue
+		}
+		if i == len(ps)-1 {
+			if !strings.HasPrefix(xs[i], p) {
+				return false
+			}
+			continue
+		}
+		if xs[i] != p {
+			return false
+		}
+	}
+	return true
+}
+
 // Lookup returns the permission a management request needs. ok is false
 // for routes the table doesn't know, which callers must deny.
 func Lookup(method, path string) (Permission, bool) {
@@ -160,7 +199,7 @@ func Lookup(method, path string) (Permission, bool) {
 		if r.exact && path != r.prefix {
 			continue
 		}
-		if !r.exact && !strings.HasPrefix(path, r.prefix) {
+		if !r.exact && !hasPrefix(path, r.prefix) {
 			continue
 		}
 		if len(r.methods) > 0 && !slices.Contains(r.methods, method) {

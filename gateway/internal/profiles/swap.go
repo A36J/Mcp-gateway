@@ -61,6 +61,12 @@ func SwapGovernance(ctx context.Context, s *upstream.BifrostHTTPServer, logger s
 }
 
 func rebuildRouting(ctx context.Context, s *upstream.BifrostHTTPServer) error {
+	// Like governance, routing holds fixed-name live tables: the old
+	// instance lets go of them before the new one is built (its Cleanup
+	// runs once; the reload's own call is then a no-op).
+	if old, err := lib.FindPluginAs[*routing.RoutingPlugin](s.Config, routing.PluginName); err == nil && old != nil {
+		_ = old.Cleanup()
+	}
 	cs := s.Config.ConfigStore
 	if rec, err := cs.GetPlugin(ctx, routing.PluginName); err != nil || rec == nil {
 		row := &tables.TablePlugin{Name: routing.PluginName, Enabled: true, ConfigJSON: "{}",

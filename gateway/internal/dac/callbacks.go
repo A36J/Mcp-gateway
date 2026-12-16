@@ -16,6 +16,25 @@ var current atomic.Pointer[Resolver]
 // SetCurrent makes r the resolver store changes invalidate.
 func SetCurrent(r *Resolver) { current.Store(r) }
 
+// listeners are told of the same invalidations (e.g. the profile index).
+var listeners atomic.Pointer[[]func()]
+
+// OnInvalidate adds a function called whenever a write invalidates the
+// resolver.
+func OnInvalidate(f func()) {
+	for {
+		old := listeners.Load()
+		var next []func()
+		if old != nil {
+			next = append(next, *old...)
+		}
+		next = append(next, f)
+		if listeners.CompareAndSwap(old, &next) {
+			return
+		}
+	}
+}
+
 // invalidating are the tables whose writes change who sees what.
 var invalidating = map[string]bool{
 	"governance_teams": true, "governance_customers": true, "governance_virtual_keys": true,
@@ -40,6 +59,11 @@ func RegisterCallbacks(role storehooks.Role, db *gorm.DB) {
 		if tx.Error == nil && tx.Statement != nil && invalidating[tx.Statement.Table] {
 			if r := current.Load(); r != nil {
 				r.Bump()
+			}
+			if ls := listeners.Load(); ls != nil {
+				for _, f := range *ls {
+					f()
+				}
 			}
 		}
 	}
