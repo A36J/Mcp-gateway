@@ -60,6 +60,13 @@ func migrations() []*migrator.Migration {
 				return tx.AutoMigrate(&AuditEvent{}, &AuditSigningKey{}, &AuditState{})
 			},
 		},
+		{
+			ID: "gw_0007_access_profiles",
+			Migrate: func(tx *gorm.DB) error {
+				return tx.AutoMigrate(&AccessProfile{}, &AccessProfileVersion{}, &ProfileRoleAttachment{},
+					&ProfileAssignment{}, &GroupAccessProfile{}, &ProfileInstance{}, &InstanceLimit{}, &VirtualKeyRotation{})
+			},
+		},
 	}
 }
 
