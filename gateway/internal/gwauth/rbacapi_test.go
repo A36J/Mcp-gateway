@@ -115,8 +115,18 @@ func TestRoleAPIAndEscalationGuard(t *testing.T) {
 		t.Errorf("strip Admin role: %d", c)
 	}
 
-	// Assigning: a role-less user can get the helper role...
+	// Assigning works on users within the manager's data (team-data: their
+	// team). A role-less teammate can get the helper role...
 	newcomer, _ := e.userWithKey(t, 0)
+	outsider, _ := e.userWithKey(t, 0)
+	viewerUser, _ := e.userWithKey(t, e.viewerID)
+	for _, u := range []string{mgrID, newcomer, viewerUser} {
+		e.acc.DB.Create(&store.TeamMember{TeamID: "tm", UserID: u, Source: "manual"})
+	}
+	e.h.DAC.Bump() // direct writes skip the store callbacks that do this in production
+	if c, _ := status(t, e, "PUT", "/api/governance/users/"+outsider+"/role", mgr, fmt.Sprintf(`{"role_id":%d}`, helper)); c != 404 {
+		t.Errorf("assign to a user outside the manager's data: %d", c)
+	}
 	if c, body := status(t, e, "PUT", "/api/governance/users/"+newcomer+"/role", mgr, fmt.Sprintf(`{"role_id":%d}`, helper)); c != 200 {
 		t.Fatalf("assign: %d %s", c, body)
 	}
@@ -125,7 +135,6 @@ func TestRoleAPIAndEscalationGuard(t *testing.T) {
 	if c, _ := status(t, e, "PUT", "/api/governance/users/"+newcomer+"/role", mgr, fmt.Sprintf(`{"role_id":%d}`, e.adminID)); c != 403 {
 		t.Errorf("assign Admin: %d", c)
 	}
-	viewerUser, _ := e.userWithKey(t, e.viewerID)
 	if c, _ := status(t, e, "PUT", "/api/governance/users/"+viewerUser+"/role", mgr, fmt.Sprintf(`{"role_id":%d}`, helper)); c != 403 {
 		t.Errorf("re-role a user whose role is above the manager: %d", c)
 	}

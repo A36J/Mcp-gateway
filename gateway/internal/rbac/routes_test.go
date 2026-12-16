@@ -92,7 +92,7 @@ func TestLookupOperations(t *testing.T) {
 		{"GET", "/api/session/me", Self, "View"},
 		{"POST", "/api/gw/identity-providers", "UserProvisioning", "Create"},
 		{"GET", "/api/warp/conversations", "WarpSession", "View"},
-		{"GET", "/api/oauth2/sessions", "UserProvisioning", "View"}, // unfiltered upstream: admin-only until DAC
+		{"GET", "/api/oauth2/sessions", Self, "View"}, // DAC scopes it to the caller
 		{"PUT", "/api/warp/config", "Warp", "Update"},
 	}
 	for _, c := range cases {

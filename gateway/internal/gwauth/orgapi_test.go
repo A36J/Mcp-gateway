@@ -42,7 +42,14 @@ func TestOrgAPI(t *testing.T) {
 	if c, _ := status(t, e, "POST", "/api/governance/business-units/"+bu.ID+"/customers", admin, `{"customer_id":"c1"}`); c != 200 {
 		t.Errorf("link customer: %d", c)
 	}
-	c, body = status(t, e, "GET", "/api/governance/business-units?search=fin", viewer, "")
+	// An own-data Viewer sees only the business units they belong to: none.
+	if c, body := status(t, e, "GET", "/api/governance/business-units", viewer, ""); c != 200 || !strings.Contains(body, `"total_count":0`) {
+		t.Errorf("Viewer sees others' business units: %d %s", c, body)
+	}
+	if c, _ := status(t, e, "GET", "/api/governance/business-units/"+bu.ID, viewer, ""); c != 404 {
+		t.Errorf("Viewer reads a business unit outside their data: %d", c)
+	}
+	c, body = status(t, e, "GET", "/api/governance/business-units?search=fin", admin, "")
 	var list struct {
 		BusinessUnits []struct {
 			UserCount             int   `json:"user_count"`

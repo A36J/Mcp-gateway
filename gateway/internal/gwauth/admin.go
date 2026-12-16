@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/A36J/Mcp-gateway/gateway/internal/dac"
 	"github.com/A36J/Mcp-gateway/gateway/internal/identity"
 	"github.com/A36J/Mcp-gateway/gateway/internal/identity/oidc"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
@@ -414,9 +415,8 @@ func (h *Handler) replaceRules(ctx *fasthttp.RequestCtx, _ *Principal, params []
 	h.listRules(ctx, nil, params)
 }
 
-// listUsers lists users within the caller's data scope. Until the org
-// hierarchy lands, anything narrower than all-data shows only the caller.
-func (h *Handler) listUsers(ctx *fasthttp.RequestCtx, p *Principal, _ []string) {
+// listUsers lists users within the caller's data scope (DAC on Users).
+func (h *Handler) listUsers(ctx *fasthttp.RequestCtx, _ *Principal, _ []string) {
 	type row struct {
 		ID           string     `json:"id"`
 		Email        string     `json:"email"`
@@ -431,8 +431,8 @@ func (h *Handler) listUsers(ctx *fasthttp.RequestCtx, p *Principal, _ []string) 
 	q := h.db().Table("gw_users u").
 		Select("u.id, u.email, u.name, u.role_id, r.name AS role, u.status, u.is_local_admin, u.last_login_at").
 		Joins("LEFT JOIN gw_roles r ON r.id = u.role_id").Order("u.email")
-	if !p.IsLocalAdmin() && h.RBAC.Scope(p.RoleID, "Users") != store.DACAll {
-		q = q.Where("u.id = ?", p.User.ID)
+	if ids := visibleIDs(dacFrom(ctx), "Users", func(v *dac.Vis) []string { return v.Users }); ids != nil {
+		q = q.Where("u.id IN ?", append(ids, ""))
 	}
 	q.Scan(&rows)
 	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"users": rows, "count": len(rows)})

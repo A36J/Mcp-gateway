@@ -115,6 +115,24 @@ func (c *Checker) Scope(roleID uint, resource string) string {
 	return e.dac
 }
 
+// Unscoped reports whether a role sees all data on every resource (its
+// default scope and every override are all-data), so no row filter applies.
+func (c *Checker) Unscoped(roleID uint) bool {
+	if roleID == 0 {
+		return false
+	}
+	e, err := c.load(roleID)
+	if err != nil || e.dac != store.DACAll {
+		return false
+	}
+	for _, s := range e.entity {
+		if s != store.DACAll {
+			return false
+		}
+	}
+	return true
+}
+
 // Allowed reports whether a role may perform an operation on a resource.
 // Self permissions only need a role.
 func (c *Checker) Allowed(roleID uint, p Permission) bool {

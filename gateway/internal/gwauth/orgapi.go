@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/A36J/Mcp-gateway/gateway/internal/dac"
 	"github.com/A36J/Mcp-gateway/gateway/internal/org"
 	"github.com/valyala/fasthttp"
 )
@@ -83,9 +85,46 @@ func paging(ctx *fasthttp.RequestCtx) (limit, offset int) {
 
 func bg() context.Context { return context.Background() }
 
+// Visible-set helpers for the org API (DAC, decision 17): nil = all.
+func visibleTeams(ctx *fasthttp.RequestCtx) []string {
+	return visibleIDs(dacFrom(ctx), "Teams", func(v *dac.Vis) []string { return unionIDs(v.Teams, v.Org.Teams) })
+}
+
+func visibleBUs(ctx *fasthttp.RequestCtx) []string {
+	return visibleIDs(dacFrom(ctx), "BusinessUnits", func(v *dac.Vis) []string { return unionIDs(v.BUs, v.Org.BusinessUnits) })
+}
+
+func visibleCustomers(ctx *fasthttp.RequestCtx) []string {
+	return visibleIDs(dacFrom(ctx), "Customers", func(v *dac.Vis) []string { return v.Custs })
+}
+
+func visibleUsers(ctx *fasthttp.RequestCtx) []string {
+	return visibleIDs(dacFrom(ctx), "Users", func(v *dac.Vis) []string { return v.Users })
+}
+
+// within reports whether id is in a visible set (nil set = all-data). A
+// group outside the caller's data answers 404, as upstream's scoped stores do.
+func within(ctx *fasthttp.RequestCtx, set []string, id, what string) bool {
+	if set == nil || slices.Contains(set, id) {
+		return true
+	}
+	sendError(ctx, fasthttp.StatusNotFound, what+" not found")
+	return false
+}
+
+func unionIDs(a, b []string) []string {
+	out := append([]string{}, a...)
+	for _, x := range b {
+		if !slices.Contains(out, x) {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
 func (h *Handler) listBusinessUnits(ctx *fasthttp.RequestCtx, _ *Principal, _ []string) {
 	limit, offset := paging(ctx)
-	items, total, err := h.Org.ListBusinessUnits(bg(), string(ctx.QueryArgs().Peek("search")), nil, limit, offset)
+	items, total, err := h.Org.ListBusinessUnits(bg(), string(ctx.QueryArgs().Peek("search")), visibleBUs(ctx), limit, offset)
 	if err != nil {
 		orgError(ctx, err, "business unit")
 		return
@@ -101,6 +140,9 @@ func (h *Handler) listBusinessUnits(ctx *fasthttp.RequestCtx, _ *Principal, _ []
 }
 
 func (h *Handler) getBusinessUnit(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+	if !within(ctx, visibleBUs(ctx), params[0], "business unit") {
+		return
+	}
 	it, err := h.Org.BusinessUnit(bg(), params[0])
 	if err != nil {
 		orgError(ctx, err, "business unit")
@@ -131,6 +173,9 @@ func (h *Handler) createBusinessUnit(ctx *fasthttp.RequestCtx, p *Principal, _ [
 // updateBusinessUnit changes only the content-logging decision (tri-state:
 // absent leaves it, null clears it); renaming is refused, as upstream.
 func (h *Handler) updateBusinessUnit(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+	if !within(ctx, visibleBUs(ctx), params[0], "business unit") {
+		return
+	}
 	var raw map[string]json.RawMessage
 	if !readJSON(ctx, &raw) {
 		return
@@ -166,6 +211,9 @@ func (h *Handler) updateBusinessUnit(ctx *fasthttp.RequestCtx, _ *Principal, par
 }
 
 func (h *Handler) deleteBusinessUnit(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+	if !within(ctx, visibleBUs(ctx), params[0], "business unit") {
+		return
+	}
 	if err := h.Org.DeleteBusinessUnit(bg(), params[0]); err != nil {
 		orgError(ctx, err, "business unit")
 		return
@@ -174,6 +222,9 @@ func (h *Handler) deleteBusinessUnit(ctx *fasthttp.RequestCtx, _ *Principal, par
 }
 
 func (h *Handler) listBusinessUnitUsers(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+	if !within(ctx, visibleBUs(ctx), params[0], "business unit") {
+		return
+	}
 	limit, offset := paging(ctx)
 	members, total, err := h.Org.BusinessUnitMembers(bg(), params[0], limit, offset)
 	if err != nil {
@@ -200,6 +251,9 @@ func (h *Handler) addBusinessUnitUser(ctx *fasthttp.RequestCtx, p *Principal, pa
 		sendError(ctx, fasthttp.StatusBadRequest, "user_id is required")
 		return
 	}
+	if !within(ctx, visibleBUs(ctx), params[0], "business unit") || !within(ctx, visibleUsers(ctx), body.UserID, "user") {
+		return
+	}
 	if err := h.Org.AddBusinessUnitMember(bg(), params[0], body.UserID, "", p.User.ID); err != nil {
 		orgError(ctx, err, "business unit or user")
 		return
@@ -208,6 +262,9 @@ func (h *Handler) addBusinessUnitUser(ctx *fasthttp.RequestCtx, p *Principal, pa
 }
 
 func (h *Handler) removeBusinessUnitUser(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+	if !within(ctx, visibleBUs(ctx), params[0], "business unit") {
+		return
+	}
 	if err := h.Org.RemoveBusinessUnitMember(bg(), params[0], params[1]); err != nil {
 		orgError(ctx, err, "membership")
 		return
@@ -220,6 +277,9 @@ type customerIDBody struct {
 }
 
 func (h *Handler) listBusinessUnitCustomers(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+	if !within(ctx, visibleBUs(ctx), params[0], "business unit") {
+		return
+	}
 	refs, err := h.Org.BusinessUnitCustomers(bg(), params[0])
 	if err != nil {
 		orgError(ctx, err, "business unit")
@@ -233,6 +293,9 @@ func (h *Handler) linkBusinessUnitCustomer(ctx *fasthttp.RequestCtx, p *Principa
 	if !readJSON(ctx, &body) {
 		return
 	}
+	if !within(ctx, visibleBUs(ctx), params[0], "business unit") || !within(ctx, visibleCustomers(ctx), body.CustomerID, "customer") {
+		return
+	}
 	if err := h.Org.LinkBusinessUnitCustomer(bg(), params[0], body.CustomerID, p.User.ID); err != nil {
 		orgError(ctx, err, "business unit or customer")
 		return
@@ -241,6 +304,9 @@ func (h *Handler) linkBusinessUnitCustomer(ctx *fasthttp.RequestCtx, p *Principa
 }
 
 func (h *Handler) unlinkBusinessUnitCustomer(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+	if !within(ctx, visibleBUs(ctx), params[0], "business unit") || !within(ctx, visibleCustomers(ctx), params[1], "customer") {
+		return
+	}
 	if err := h.Org.UnlinkBusinessUnitCustomer(bg(), params[0], params[1]); err != nil {
 		orgError(ctx, err, "link")
 		return
@@ -249,6 +315,9 @@ func (h *Handler) unlinkBusinessUnitCustomer(ctx *fasthttp.RequestCtx, _ *Princi
 }
 
 func (h *Handler) listTeamCustomers(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+	if !within(ctx, visibleTeams(ctx), params[0], "team") {
+		return
+	}
 	refs, err := h.Org.TeamCustomers(bg(), params[0])
 	if err != nil {
 		orgError(ctx, err, "team")
@@ -262,6 +331,9 @@ func (h *Handler) linkTeamCustomer(ctx *fasthttp.RequestCtx, p *Principal, param
 	if !readJSON(ctx, &body) {
 		return
 	}
+	if !within(ctx, visibleTeams(ctx), params[0], "team") || !within(ctx, visibleCustomers(ctx), body.CustomerID, "customer") {
+		return
+	}
 	if err := h.Org.LinkTeamCustomer(bg(), params[0], body.CustomerID, p.User.ID); err != nil {
 		orgError(ctx, err, "team or customer")
 		return
@@ -270,6 +342,9 @@ func (h *Handler) linkTeamCustomer(ctx *fasthttp.RequestCtx, p *Principal, param
 }
 
 func (h *Handler) unlinkTeamCustomer(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+	if !within(ctx, visibleTeams(ctx), params[0], "team") || !within(ctx, visibleCustomers(ctx), params[1], "customer") {
+		return
+	}
 	if err := h.Org.UnlinkTeamCustomer(bg(), params[0], params[1]); err != nil {
 		orgError(ctx, err, "link")
 		return
@@ -278,6 +353,9 @@ func (h *Handler) unlinkTeamCustomer(ctx *fasthttp.RequestCtx, _ *Principal, par
 }
 
 func (h *Handler) listCustomerTeams(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+	if !within(ctx, visibleCustomers(ctx), params[0], "customer") {
+		return
+	}
 	refs, err := h.Org.CustomerTeams(bg(), params[0])
 	if err != nil {
 		orgError(ctx, err, "customer")
@@ -287,6 +365,9 @@ func (h *Handler) listCustomerTeams(ctx *fasthttp.RequestCtx, _ *Principal, para
 }
 
 func (h *Handler) listCustomerBusinessUnits(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+	if !within(ctx, visibleCustomers(ctx), params[0], "customer") {
+		return
+	}
 	refs, err := h.Org.CustomerBusinessUnits(bg(), params[0])
 	if err != nil {
 		orgError(ctx, err, "customer")
@@ -296,6 +377,9 @@ func (h *Handler) listCustomerBusinessUnits(ctx *fasthttp.RequestCtx, _ *Princip
 }
 
 func (h *Handler) listTeamMembers(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+	if !within(ctx, visibleTeams(ctx), params[0], "team") {
+		return
+	}
 	members, err := h.Org.TeamMembers(bg(), params[0])
 	if err != nil {
 		orgError(ctx, err, "team")
@@ -313,6 +397,9 @@ func (h *Handler) addTeamMember(ctx *fasthttp.RequestCtx, p *Principal, params [
 		sendError(ctx, fasthttp.StatusBadRequest, "user_id is required")
 		return
 	}
+	if !within(ctx, visibleTeams(ctx), params[0], "team") || !within(ctx, visibleUsers(ctx), body.UserID, "user") {
+		return
+	}
 	if err := h.Org.AddTeamMember(bg(), params[0], body.UserID, "", p.User.ID); err != nil {
 		orgError(ctx, err, "team or user")
 		return
@@ -321,6 +408,9 @@ func (h *Handler) addTeamMember(ctx *fasthttp.RequestCtx, p *Principal, params [
 }
 
 func (h *Handler) removeTeamMember(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+	if !within(ctx, visibleTeams(ctx), params[0], "team") {
+		return
+	}
 	if err := h.Org.RemoveTeamMember(bg(), params[0], params[1]); err != nil {
 		orgError(ctx, err, "membership")
 		return
@@ -329,6 +419,9 @@ func (h *Handler) removeTeamMember(ctx *fasthttp.RequestCtx, _ *Principal, param
 }
 
 func (h *Handler) getUserTeams(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+	if !within(ctx, visibleUsers(ctx), params[0], "user") {
+		return
+	}
 	teams, err := h.Org.UserTeams(bg(), params[0])
 	if err != nil {
 		orgError(ctx, err, "user")
@@ -347,6 +440,14 @@ func (h *Handler) setUserTeams(ctx *fasthttp.RequestCtx, p *Principal, params []
 	if body.TeamIDs == nil {
 		sendError(ctx, fasthttp.StatusBadRequest, "team_ids is required")
 		return
+	}
+	if !within(ctx, visibleUsers(ctx), params[0], "user") {
+		return
+	}
+	for _, t := range *body.TeamIDs {
+		if !within(ctx, visibleTeams(ctx), t, "team") {
+			return
+		}
 	}
 	if err := h.Org.SetUserTeams(bg(), params[0], *body.TeamIDs, p.User.ID); err != nil {
 		orgError(ctx, err, "user or team")

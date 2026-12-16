@@ -92,6 +92,8 @@ func main() {
 	// The dashboard's page shell carries the gateway's name and marks; it must
 	// be set before Bootstrap, which registers the UI routes with it.
 	server.ShellRewriter = brand.RewriteShell
+	// Hooks upstream copies during Bootstrap (store callbacks, resolvers).
+	gwauth.Prepare(server)
 
 	ctx := context.Background()
 	started := time.Now()

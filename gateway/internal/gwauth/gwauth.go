@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/A36J/Mcp-gateway/gateway/internal/accounts"
+	"github.com/A36J/Mcp-gateway/gateway/internal/dac"
 	"github.com/A36J/Mcp-gateway/gateway/internal/identity/oidc"
 	"github.com/A36J/Mcp-gateway/gateway/internal/org"
 	"github.com/A36J/Mcp-gateway/gateway/internal/rbac"
@@ -70,6 +71,8 @@ type Handler struct {
 	RBAC *rbac.Checker
 	// Org serves the org hierarchy API; nil leaves it unregistered.
 	Org *org.Service
+	// DAC scopes management requests to the caller's data.
+	DAC *dac.Resolver
 	// OnEscalation is told about refused privilege escalations (the audit
 	// log records them; nil ignores them).
 	OnEscalation func(p *Principal, action string, err *rbac.EscalationError)
@@ -86,7 +89,8 @@ type Handler struct {
 
 // NewHandler builds the auth layer and its endpoints.
 func NewHandler(acc *accounts.Service, providers Providers, settings func() Settings) *Handler {
-	h := &Handler{Accounts: acc, Providers: providers, Settings: settings, flows: newFlowStore(), RBAC: rbac.NewChecker(acc.DB), Org: org.New(acc.DB)}
+	h := &Handler{Accounts: acc, Providers: providers, Settings: settings, flows: newFlowStore(), RBAC: rbac.NewChecker(acc.DB), Org: org.New(acc.DB), DAC: dac.NewResolver(acc.DB)}
+	h.Org.OnChange = func(...string) { h.DAC.Bump() }
 	h.registerRoutes()
 	return h
 }
@@ -149,6 +153,9 @@ func (h *Handler) Wrap(next fasthttp.RequestHandler) fasthttp.RequestHandler {
 			}
 			stamp(ctx, p)
 			if !h.authorize(ctx, p, method, path) {
+				return
+			}
+			if !h.applyDAC(ctx, p, method, path) {
 				return
 			}
 			for _, hook := range h.Hooks {

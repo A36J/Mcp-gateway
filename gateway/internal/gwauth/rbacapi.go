@@ -516,8 +516,10 @@ func (h *Handler) assignRole(ctx *fasthttp.RequestCtx, p *Principal, params []st
 		return
 	}
 	var user store.User
-	if err := h.db().First(&user, "id = ?", params[0]).Error; err != nil {
-		sendError(ctx, fasthttp.StatusNotFound, "user not found")
+	if err := h.db().First(&user, "id = ?", params[0]).Error; err != nil || !within(ctx, visibleUsers(ctx), user.ID, "user") {
+		if err != nil {
+			sendError(ctx, fasthttp.StatusNotFound, "user not found")
+		}
 		return
 	}
 	if user.IsLocalAdmin {

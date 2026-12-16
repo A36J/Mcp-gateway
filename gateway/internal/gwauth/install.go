@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/A36J/Mcp-gateway/gateway/internal/accounts"
+	"github.com/A36J/Mcp-gateway/gateway/internal/dac"
 	"github.com/A36J/Mcp-gateway/gateway/internal/org"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -64,6 +65,8 @@ func Install(ctx context.Context, s *upstream.BifrostHTTPServer, logger schemas.
 	h := NewHandler(acc, registry, settings)
 	h.Org.Reload = upstreamReloader{s}
 	acc.Grants = org.NewGrants(h.Org)
+	dac.SetCurrent(h.DAC)
+	lateDB.Store(db)
 	h.Tickets = s.WSTicketStore
 	if s.WebSocketHandler != nil {
 		h.CloseWS = s.WebSocketHandler.CloseSessionClients
