@@ -163,14 +163,14 @@ func TestTeamMembershipsAndUserTeams(t *testing.T) {
 	}
 	// An IdP-owned membership survives a manual replace.
 	s.DB.Create(&store.TeamMember{TeamID: "t2", UserID: "alice", Source: store.SourceClaims})
-	if err := s.SetUserTeams(ctx, "alice", []string{}, ""); err != nil {
+	if err := s.SetUserTeams(ctx, "alice", []string{}, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	teams, _ := s.UserTeams(ctx, "alice")
 	if len(teams) != 1 || teams[0].ID != "t2" || teams[0].Source != store.SourceClaims {
 		t.Fatalf("teams after replace: %+v", teams)
 	}
-	if err := s.SetUserTeams(ctx, "alice", []string{"t1", "nope"}, ""); !errors.Is(err, ErrNotFound) {
+	if err := s.SetUserTeams(ctx, "alice", []string{"t1", "nope"}, "", nil); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unknown team: %v", err)
 	}
 	members, _ := s.TeamMembers(ctx, "t2")

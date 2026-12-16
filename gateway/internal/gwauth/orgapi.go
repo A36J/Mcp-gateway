@@ -259,7 +259,7 @@ func (h *Handler) addBusinessUnitUser(ctx *fasthttp.RequestCtx, p *Principal, pa
 		sendError(ctx, fasthttp.StatusBadRequest, "user_id is required")
 		return
 	}
-	if !within(ctx, visibleBUs(ctx), params[0], "business unit") || !within(ctx, visibleUsers(ctx), body.UserID, "user") {
+	if refuseSelfMembership(ctx, p, body.UserID) || !within(ctx, visibleBUs(ctx), params[0], "business unit") || !within(ctx, visibleUsers(ctx), body.UserID, "user") {
 		return
 	}
 	if err := h.Org.AddBusinessUnitMember(bg(), params[0], body.UserID, "", p.User.ID); err != nil {
@@ -411,7 +411,7 @@ func (h *Handler) addTeamMember(ctx *fasthttp.RequestCtx, p *Principal, params [
 		sendError(ctx, fasthttp.StatusBadRequest, "user_id is required")
 		return
 	}
-	if !within(ctx, visibleTeams(ctx), params[0], "team") || !within(ctx, visibleUsers(ctx), body.UserID, "user") {
+	if refuseSelfMembership(ctx, p, body.UserID) || !within(ctx, visibleTeams(ctx), params[0], "team") || !within(ctx, visibleUsers(ctx), body.UserID, "user") {
 		return
 	}
 	if err := h.Org.AddTeamMember(bg(), params[0], body.UserID, "", p.User.ID); err != nil {
@@ -457,7 +457,7 @@ func (h *Handler) setUserTeams(ctx *fasthttp.RequestCtx, p *Principal, params []
 		sendError(ctx, fasthttp.StatusBadRequest, "team_ids is required")
 		return
 	}
-	if !within(ctx, visibleUsers(ctx), params[0], "user") {
+	if refuseSelfMembership(ctx, p, params[0]) || !within(ctx, visibleUsers(ctx), params[0], "user") {
 		return
 	}
 	for _, t := range *body.TeamIDs {
@@ -465,7 +465,7 @@ func (h *Handler) setUserTeams(ctx *fasthttp.RequestCtx, p *Principal, params []
 			return
 		}
 	}
-	if err := h.Org.SetUserTeams(bg(), params[0], *body.TeamIDs, p.User.ID); err != nil {
+	if err := h.Org.SetUserTeams(bg(), params[0], *body.TeamIDs, p.User.ID, visibleTeams(ctx)); err != nil {
 		orgError(ctx, err, "user or team")
 		return
 	}
@@ -485,6 +485,9 @@ func (h *Handler) afterUpstream(ctx *fasthttp.RequestCtx, method, path string) {
 		h.Org.TeamDeleted(bg(), segs[3])
 	case len(segs) == 4 && segs[1] == "governance" && segs[2] == "teams" && method == "PUT":
 		h.Org.TeamSaved(bg(), segs[3])
+		if prev, ok := ctx.UserValue(prevTeamCustomerKey).(string); ok {
+			h.Org.TeamCustomerReplaced(bg(), segs[3], prev)
+		}
 	case len(segs) == 3 && segs[1] == "governance" && segs[2] == "teams" && method == "POST":
 		var created struct {
 			ID   string `json:"id"`
@@ -498,4 +501,26 @@ func (h *Handler) afterUpstream(ctx *fasthttp.RequestCtx, method, path string) {
 	case len(segs) == 4 && segs[1] == "governance" && segs[2] == "customers" && method == "DELETE":
 		h.Org.CustomerDeleted(bg(), segs[3])
 	}
+}
+
+const prevTeamCustomerKey = "gw-prev-team-customer"
+
+// beforeUpstream notes what afterUpstream needs to compare: a team's
+// customer before upstream's update may move it.
+func (h *Handler) beforeUpstream(ctx *fasthttp.RequestCtx, method, path string) {
+	if h.Org == nil || method != "PUT" || !isOneBelow(path, "/api/governance/teams/") {
+		return
+	}
+	ctx.SetUserValue(prevTeamCustomerKey, h.Org.TeamCustomer(bg(), path[len("/api/governance/teams/"):]))
+}
+
+// refuseSelfMembership stops a caller changing their own memberships, which
+// would widen their own data access (P2a review R3). The break-glass admin
+// may.
+func refuseSelfMembership(ctx *fasthttp.RequestCtx, p *Principal, userID string) bool {
+	if userID != p.User.ID || p.IsLocalAdmin() {
+		return false
+	}
+	sendError(ctx, fasthttp.StatusForbidden, "you can't change your own memberships; ask another administrator")
+	return true
 }

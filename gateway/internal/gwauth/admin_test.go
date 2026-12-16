@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
+	"github.com/valyala/fasthttp"
 )
 
 func bearer(k string) map[string]string {
@@ -170,7 +171,8 @@ func TestRBACOnUpstreamRoutes(t *testing.T) {
 			t.Errorf("role-less %s: %d", uri, ctx.Response.StatusCode())
 		}
 	}
-	// The break-glass admin is unrestricted, even on unclassified routes.
+	// The break-glass admin's password session is unrestricted, even on
+	// unclassified routes; its API keys are ordinary credentials (review R4).
 	admin, err := e.acc.EnsureLocalAdmin(context.Background(), "root@local", "long-enough-password")
 	if err != nil {
 		t.Fatal(err)
@@ -179,7 +181,16 @@ func TestRBACOnUpstreamRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if e.do("GET", "/api/brand-new-upstream-thing", bearer(raw), nil, ""); e.reached == nil {
-		t.Fatal("break-glass admin refused")
+	if ctx := e.do("GET", "/api/brand-new-upstream-thing", bearer(raw), nil, ""); e.reached != nil || ctx.Response.StatusCode() != 403 {
+		t.Fatalf("break-glass API key bypassed RBAC: %d", ctx.Response.StatusCode())
+	}
+	login := e.do("POST", "/api/session/login", map[string]string{"Origin": "http://" + host, "Content-Type": "application/json"}, nil,
+		`{"username":"root@local","password":"long-enough-password"}`)
+	cookie := map[string]string{SessionCookie: string(login.Response.Header.PeekCookie(SessionCookie))}
+	var c fasthttp.Cookie
+	_ = c.ParseBytes(login.Response.Header.PeekCookie(SessionCookie))
+	cookie[SessionCookie] = string(c.Value())
+	if e.do("GET", "/api/brand-new-upstream-thing", nil, cookie, ""); e.reached == nil {
+		t.Fatal("break-glass password session refused")
 	}
 }

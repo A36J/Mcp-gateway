@@ -35,7 +35,11 @@ type Principal struct {
 }
 
 // IsLocalAdmin reports whether this is the break-glass admin.
-func (p *Principal) IsLocalAdmin() bool { return p != nil && p.User.IsLocalAdmin }
+// Only its password session is unrestricted: the break-glass account's API
+// keys are ordinary credentials of its (Admin) role.
+func (p *Principal) IsLocalAdmin() bool {
+	return p != nil && p.User.IsLocalAdmin && p.Kind == CredLocalAdmin
+}
 
 // principalKey is where the principal lives on the request (fasthttp user
 // value). Gateway handlers read it with FromRequest.

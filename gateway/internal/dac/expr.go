@@ -23,7 +23,7 @@ type Request struct {
 	// RouteResource is rbac.Lookup's resource for the route (log-family
 	// tables follow it when it is a log or analytics resource).
 	RouteResource string
-	// Self routes see only the subject's own rows (unless all-data).
+	// Self routes see only the subject's own rows.
 	Self bool
 
 	mu  sync.Mutex
@@ -33,7 +33,7 @@ type Request struct {
 // VisFor returns the visible sets for a resource; nil means all-data.
 func (q *Request) VisFor(resource string) *Vis {
 	scope := q.Scope(resource)
-	if q.Self && scope != store.DACAll {
+	if q.Self {
 		scope = store.DACOwn
 	}
 	if scope == store.DACAll {

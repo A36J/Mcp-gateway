@@ -72,8 +72,8 @@ func TestRoleAPIAndEscalationGuard(t *testing.T) {
 	if c, _ := status(t, e, "POST", "/api/governance/rbac/roles", mgr, `{"name":"Bad Name"}`); c != 400 {
 		t.Errorf("bad name: %d", c)
 	}
-	// Default scope is all-data, wider than the manager's: refused.
-	c, body := status(t, e, "POST", "/api/governance/rbac/roles", mgr, `{"name":"helper"}`)
+	// All-data is wider than the manager's team-data: refused.
+	c, body := status(t, e, "POST", "/api/governance/rbac/roles", mgr, `{"name":"helper","dac":"all-data"}`)
 	if c != 403 || !strings.Contains(body, "privilege_escalation") || !strings.Contains(body, "wider_scope") {
 		t.Fatalf("all-data role by a team-scoped manager: %d %s", c, body)
 	}

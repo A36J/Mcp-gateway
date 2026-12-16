@@ -2,6 +2,7 @@ package gwauth
 
 import (
 	"context"
+	"slices"
 
 	"github.com/A36J/Mcp-gateway/gateway/internal/accounts"
 	"github.com/A36J/Mcp-gateway/gateway/internal/rbac"
@@ -100,6 +101,18 @@ func (h *Handler) viewAsAllows(ctx *fasthttp.RequestCtx, p *Principal, perm rbac
 	if !isSafeMethod(ctx) {
 		sendError(ctx, fasthttp.StatusForbidden, "read-only while viewing as another user")
 		return false
+	}
+	// The right to view as this user is re-checked on every request: losing
+	// Users:ViewAs, or the user leaving the caller's data, ends the view.
+	if !p.IsLocalAdmin() {
+		if !h.RBAC.Allowed(p.RoleID, rbac.Permission{Resource: "Users", Operation: store.OpViewAs}) {
+			sendError(ctx, fasthttp.StatusForbidden, "you can no longer view as another user; stop viewing to continue")
+			return false
+		}
+		if v := h.DAC.Vis(context.Background(), p.User.ID, h.RBAC.Scope(p.RoleID, "Users")); v != nil && !slices.Contains(v.Users, p.ViewAs.ID) {
+			sendError(ctx, fasthttp.StatusForbidden, "that user is no longer within your data; stop viewing to continue")
+			return false
+		}
 	}
 	if !h.RBAC.Allowed(viewedRole(p), perm) {
 		sendError(ctx, fasthttp.StatusForbidden, "the user you are viewing as can't open this")

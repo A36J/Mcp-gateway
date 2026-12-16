@@ -19,7 +19,8 @@ func TestOrgAPI(t *testing.T) {
 		}
 	}
 	adminID, admin := e.userWithKey(t, e.adminID)
-	_, viewer := e.userWithKey(t, e.viewerID)
+	viewerID, viewer := e.userWithKey(t, e.viewerID)
+	_, outsider := e.userWithKey(t, e.viewerID)
 
 	c, body := status(t, e, "POST", "/api/governance/business-units", admin, `{"name":"Finance"}`)
 	var bu struct{ ID, Name string }
@@ -36,17 +37,21 @@ func TestOrgAPI(t *testing.T) {
 	if c, _ := status(t, e, "PUT", "/api/governance/business-units/"+bu.ID, admin, `{"name":"Finance","disable_content_logging":true}`); c != 200 {
 		t.Errorf("content logging: %d", c)
 	}
-	if c, _ := status(t, e, "POST", "/api/governance/business-units/"+bu.ID+"/users", admin, `{"user_id":"`+adminID+`"}`); c != 200 {
+	// Nobody adds themselves (review R3); the admin adds the viewer.
+	if c, _ := status(t, e, "POST", "/api/governance/business-units/"+bu.ID+"/users", admin, `{"user_id":"`+adminID+`"}`); c != 403 {
+		t.Errorf("self-membership: %d", c)
+	}
+	if c, _ := status(t, e, "POST", "/api/governance/business-units/"+bu.ID+"/users", admin, `{"user_id":"`+viewerID+`"}`); c != 200 {
 		t.Errorf("add member: %d", c)
 	}
 	if c, _ := status(t, e, "POST", "/api/governance/business-units/"+bu.ID+"/customers", admin, `{"customer_id":"c1"}`); c != 200 {
 		t.Errorf("link customer: %d", c)
 	}
 	// An own-data Viewer sees only the business units they belong to: none.
-	if c, body := status(t, e, "GET", "/api/governance/business-units", viewer, ""); c != 200 || !strings.Contains(body, `"total_count":0`) {
+	if c, body := status(t, e, "GET", "/api/governance/business-units", outsider, ""); c != 200 || !strings.Contains(body, `"total_count":0`) {
 		t.Errorf("Viewer sees others' business units: %d %s", c, body)
 	}
-	if c, _ := status(t, e, "GET", "/api/governance/business-units/"+bu.ID, viewer, ""); c != 404 {
+	if c, _ := status(t, e, "GET", "/api/governance/business-units/"+bu.ID, outsider, ""); c != 404 {
 		t.Errorf("Viewer reads a business unit outside their data: %d", c)
 	}
 	c, body = status(t, e, "GET", "/api/governance/business-units?search=fin", admin, "")
@@ -65,7 +70,7 @@ func TestOrgAPI(t *testing.T) {
 	}
 
 	// Team members and customer links, and the legacy alias.
-	if c, _ := status(t, e, "POST", "/api/governance/teams/t1/members", admin, `{"user_id":"`+adminID+`"}`); c != 200 {
+	if c, _ := status(t, e, "POST", "/api/governance/teams/t1/members", admin, `{"user_id":"`+viewerID+`"}`); c != 200 {
 		t.Errorf("add team member: %d", c)
 	}
 	if c, body := status(t, e, "GET", "/api/teams/t1/members", admin, ""); c != 200 || !json.Valid([]byte(body)) {
@@ -77,7 +82,7 @@ func TestOrgAPI(t *testing.T) {
 	if c, body := status(t, e, "GET", "/api/governance/customers/c1/teams", admin, ""); c != 200 || !strings.Contains(body, "Platform") {
 		t.Errorf("customer teams: %d %s", c, body)
 	}
-	if c, body := status(t, e, "GET", "/api/governance/users/"+adminID+"/teams", admin, ""); c != 200 || !strings.Contains(body, "t1") {
+	if c, body := status(t, e, "GET", "/api/governance/users/"+viewerID+"/teams", admin, ""); c != 200 || !strings.Contains(body, "t1") {
 		t.Errorf("user teams: %d %s", c, body)
 	}
 	if c, _ := status(t, e, "DELETE", "/api/governance/teams/t1/members/nobody", admin, ""); c != 404 {

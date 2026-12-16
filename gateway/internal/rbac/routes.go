@@ -5,6 +5,7 @@
 package rbac
 
 import (
+	"slices"
 	"strings"
 )
 
@@ -28,21 +29,23 @@ type rule struct {
 	op      string
 }
 
+var readMethods = []string{"GET", "HEAD"}
+
 // The table is ordered: the first matching rule wins, so specific prefixes
 // come before general ones.
 var table = []rule{
 	// The caller's own things.
-	{prefix: "/api/session/me", exact: true, res: Self, op: "View"},
+	{prefix: "/api/session/me", exact: true, res: Self, op: "View", methods: readMethods},
 	{prefix: "/api/session/ws-ticket", exact: true, res: Self, op: "View"},
-	{prefix: "/api/governance/users/me/", res: Self, op: "View"},
-	{prefix: "/api/governance/users/me", exact: true, res: Self, op: "View"},
+	{prefix: "/api/governance/users/me/", res: Self, op: "View", methods: readMethods},
+	{prefix: "/api/governance/users/me", exact: true, res: Self, op: "View", methods: readMethods},
 	{prefix: "/api/oauth/per-user/", res: Self},
 	{prefix: "/api/oauth2/consent", res: Self},
 	// Upstream doesn't filter OAuth2 grants by caller; DAC limits Self
 	// routes to the caller's own rows (all-data callers see everyone's).
 	{prefix: "/api/oauth2/sessions", res: Self},
-	{prefix: "/api/gw/me", exact: true, res: Self, op: "View"},
-	{prefix: "/api/users/me/", res: Self, op: "View"}, // legacy alias of /api/governance/users/me/
+	{prefix: "/api/gw/me", exact: true, res: Self, op: "View", methods: readMethods},
+	{prefix: "/api/users/me/", res: Self, op: "View", methods: readMethods}, // legacy alias of /api/governance/users/me/
 	{prefix: "/api/gw/api-keys", res: Self},
 
 	// The MCP server endpoint: tool use, like inference.
@@ -73,6 +76,8 @@ var table = []rule{
 	{prefix: "/api/governance/business-units", res: "BusinessUnits"},
 	{prefix: "/api/governance/users", res: "Users"},
 	{prefix: "/api/governance/rbac", res: "RBAC"},
+	{prefix: "/api/governance/audit-logs", res: "AuditLogs"},
+	{prefix: "/api/audit-logs", res: "AuditLogs"},
 	{prefix: "/api/governance/", res: "Governance"}, // budgets, rate limits, model configs, pricing overrides, provider governance
 	{prefix: "/api/mcp/virtual-mcps", res: "VirtualMCPs"},
 	{prefix: "/api/mcp/", res: "MCPGateway"},
@@ -105,8 +110,33 @@ var table = []rule{
 	{prefix: "/api/permissions", exact: true, res: "RBAC"},
 }
 
-// readSuffixes are query endpoints that use POST but only read.
-var readSegments = []string{"/histogram", "/stats", "/filterdata", "/search", "/rankings", "/dashboard", "/top-endpoints", "/inspect", "/usage-preview", "/openapi-spec"}
+// readPosts are the upstream POST routes that only read (previews and
+// inspections). Matched exactly: a name chosen by a user (an agent called
+// "search-bot") must never turn a write into a read.
+var readPosts = map[string]bool{
+	"/api/agents/inspect":       true,
+	"/api/mcp/openapi/preview":  true,
+	"/api/relays/openapi-spec":  true,
+	"/api/relays/usage-preview": true,
+}
+
+func isReadPost(path string) bool {
+	if readPosts[path] {
+		return true
+	}
+	// /api/agents/{name}/inspect
+	segs := strings.Split(strings.Trim(path, "/"), "/")
+	return len(segs) == 4 && segs[0] == "api" && segs[1] == "agents" && segs[3] == "inspect"
+}
+
+// isDownload reports GET routes that export or download data.
+func isDownload(path string) bool {
+	last := path[strings.LastIndex(path, "/")+1:]
+	return last == "export" || last == "download" || strings.HasPrefix(last, "download.")
+}
+
+// MethodOperation is the operation an HTTP method implies.
+func MethodOperation(method string) string { return methodOperation(method) }
 
 // methodOperation is the operation an HTTP method implies.
 func methodOperation(method string) string {
@@ -133,16 +163,16 @@ func Lookup(method, path string) (Permission, bool) {
 		if !r.exact && !strings.HasPrefix(path, r.prefix) {
 			continue
 		}
+		if len(r.methods) > 0 && !slices.Contains(r.methods, method) {
+			continue
+		}
 		op := r.op
 		if op == "" {
 			op = methodOperation(method)
-			for _, seg := range readSegments {
-				if strings.Contains(path, seg) {
-					op = "View"
-					break
-				}
-			}
-			if strings.HasSuffix(path, "/export") || strings.Contains(path, "/download") {
+			switch {
+			case method == "POST" && isReadPost(path):
+				op = "View"
+			case (method == "GET" || method == "HEAD") && isDownload(path):
 				op = "Download"
 			}
 		}

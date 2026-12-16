@@ -9,7 +9,6 @@ import (
 	"github.com/A36J/Mcp-gateway/gateway/internal/rbac"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/maximhq/bifrost/core/schemas"
-	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/valyala/fasthttp"
 )
 
@@ -28,20 +27,39 @@ func dacFrom(ctx *fasthttp.RequestCtx) *dac.Request {
 func (h *Handler) applyDAC(ctx *fasthttp.RequestCtx, p *Principal, method, path string) bool {
 	// Under view-as, the data is the viewed user's, at their role's scopes.
 	subject, role := p.User.ID, p.RoleID
+	scope := func(res string) string { return h.RBAC.Scope(role, res) }
 	if p.ViewAs != nil {
 		subject, role = p.ViewAs.ID, viewedRole(p)
+		// The viewed user's scope, but never wider than the viewer's own: a
+		// view can only narrow what the viewer could see anyway.
+		scope = func(res string) string {
+			viewed := h.RBAC.Scope(role, res)
+			if p.IsLocalAdmin() {
+				return viewed
+			}
+			if mine := h.RBAC.Scope(p.RoleID, res); !rbac.ScopeWithin(mine, viewed) {
+				return store.DACOwn
+			}
+			return viewed
+		}
 	} else if p.IsLocalAdmin() {
 		return true
 	}
-	if h.DAC == nil || h.RBAC.Unscoped(role) {
+	perm, _ := rbac.Lookup(method, path)
+	// Self routes (the caller's own OAuth grants, consents, per-user MCP
+	// sessions) show other users' rows only to holders of the MCPGateway
+	// permission for the method, whatever their data scope.
+	selfOnly := perm.Resource == rbac.Self &&
+		!h.RBAC.Allowed(role, rbac.Permission{Resource: "MCPGateway", Operation: rbac.MethodOperation(method)})
+	viewerUnscoped := p.ViewAs == nil || p.IsLocalAdmin() || h.RBAC.Unscoped(p.RoleID)
+	if h.DAC == nil || (h.RBAC.Unscoped(role) && viewerUnscoped && !selfOnly) {
 		return true
 	}
-	perm, _ := rbac.Lookup(method, path)
 	req := &dac.Request{
 		Ctx: context.Background(), Resolver: h.DAC, Subject: subject,
-		Scope:         func(res string) string { return h.RBAC.Scope(role, res) },
+		Scope:         scope,
 		RouteResource: perm.Resource,
-		Self:          perm.Resource == rbac.Self,
+		Self:          selfOnly,
 	}
 	ctx.SetUserValue(dacKey, req)
 
@@ -89,6 +107,15 @@ func (h *Handler) dacGuards(ctx *fasthttp.RequestCtx, req *dac.Request, method, 
 		_ = json.Unmarshal(ctx.PostBody(), &body)
 		if !ownerAllowed(req.VisFor("VirtualKeys"), body.TeamID, body.BusinessUnitID, body.CustomerID) {
 			return refuse("you can only give keys to teams, business units and customers within your data access")
+		}
+	case (method == "POST" && path == "/api/governance/model-configs") || (method == "PUT" && isOneBelow(path, "/api/governance/model-configs/")):
+		var body struct {
+			Scope   string  `json:"scope"`
+			ScopeID *string `json:"scope_id"`
+		}
+		_ = json.Unmarshal(ctx.PostBody(), &body)
+		if !h.modelConfigTargetAllowed(req, body.Scope, body.ScopeID) {
+			return refuse("you can only set model limits on keys, teams, business units, customers and users within your data access")
 		}
 	case (method == "POST" && path == "/api/governance/teams") || (method == "PUT" && isOneBelow(path, "/api/governance/teams/")):
 		var body struct {
@@ -151,5 +178,53 @@ func visibleIDs(req *dac.Request, resource string, pick func(v *dac.Vis) []strin
 	return []string{}
 }
 
-var _ = store.DACAll
-var _ queryscope.QueryScope
+// modelConfigTargetAllowed checks a model config's target (09 §7.4): the
+// entity it limits must be within the caller's data; global configs need
+// all-data on Governance.
+func (h *Handler) modelConfigTargetAllowed(req *dac.Request, scope string, id *string) bool {
+	target := ""
+	if id != nil {
+		target = *id
+	}
+	has := func(set []string) bool { return slices.Contains(set, target) }
+	switch scope {
+	case "", "global":
+		return req.VisFor("Governance") == nil
+	case "team":
+		v := req.VisFor("Teams")
+		return v == nil || has(v.Teams) || has(v.Org.Teams)
+	case "business_unit":
+		v := req.VisFor("BusinessUnits")
+		return v == nil || has(v.BUs) || has(v.Org.BusinessUnits)
+	case "customer":
+		v := req.VisFor("Customers")
+		return v == nil || has(v.Custs)
+	case "user":
+		v := req.VisFor("Users")
+		return v == nil || has(v.Users)
+	case "virtual_key":
+		v := req.VisFor("VirtualKeys")
+		if v == nil || has(v.Keys) {
+			return true
+		}
+		var row struct{ TeamID, BusinessUnitID, CustomerID, CreatedByUserID *string }
+		if h.db().Table("governance_virtual_keys").Select("team_id, business_unit_id, customer_id, created_by_user_id").
+			Where("id = ?", target).Scan(&row).Error != nil {
+			return false
+		}
+		in := func(p *string, sets ...[]string) bool {
+			if p == nil || *p == "" {
+				return false
+			}
+			for _, s := range sets {
+				if slices.Contains(s, *p) {
+					return true
+				}
+			}
+			return false
+		}
+		return in(row.TeamID, v.Teams, v.Org.Teams) || in(row.BusinessUnitID, v.BUs, v.Org.BusinessUnits) ||
+			in(row.CustomerID, v.Custs) || in(row.CreatedByUserID, v.Users)
+	}
+	return req.VisFor("Governance") == nil // unknown scope kinds: all-data only
+}

@@ -216,8 +216,10 @@ func (h *Handler) createRole(ctx *fasthttp.RequestCtx, p *Principal, _ []string)
 		sendError(ctx, fasthttp.StatusBadRequest, "role name must match ^[a-z][a-z0-9_.]*$ (at most 255 characters)")
 		return
 	}
+	// A new role sees its holders' own data until widened (upstream defaults
+	// to all-data; narrower is the safe default, and the guard allows it).
 	if body.DAC == "" {
-		body.DAC = store.DACAll
+		body.DAC = store.DACOwn
 	}
 	if !store.ValidDAC(body.DAC) {
 		sendError(ctx, fasthttp.StatusBadRequest, "invalid data access scope: "+body.DAC)
@@ -314,6 +316,12 @@ func (h *Handler) updateRole(ctx *fasthttp.RequestCtx, p *Principal, params []st
 		if err := tx.Save(role).Error; err != nil {
 			return err
 		}
+		if before.Name != role.Name { // mapping rules name roles: keep them pointing here
+			if err := tx.Model(&store.MappingRule{}).Where("kind = ? AND LOWER(target) = LOWER(?)", "role", before.Name).
+				Update("target", role.Name).Error; err != nil {
+				return err
+			}
+		}
 		if body.EntityDAC != nil {
 			return replaceOverrides(tx, role.ID, *body.EntityDAC)
 		}
@@ -358,7 +366,7 @@ func (h *Handler) deleteRole(ctx *fasthttp.RequestCtx, p *Principal, params []st
 			}
 		}
 		// Identity mapping rules naming the role stop matching; remove them.
-		if err := tx.Where("kind = ? AND target = ?", "role", role.Name).Delete(&store.MappingRule{}).Error; err != nil {
+		if err := tx.Where("kind = ? AND LOWER(target) = LOWER(?)", "role", role.Name).Delete(&store.MappingRule{}).Error; err != nil {
 			return err
 		}
 		return tx.Delete(role).Error

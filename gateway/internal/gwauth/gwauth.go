@@ -170,6 +170,7 @@ func (h *Handler) Wrap(next fasthttp.RequestHandler) fasthttp.RequestHandler {
 			if h.serveGW(ctx, p, method, path) {
 				return
 			}
+			h.beforeUpstream(ctx, method, path)
 			next(ctx)
 			h.afterUpstream(ctx, method, path)
 		case isManagement(path):

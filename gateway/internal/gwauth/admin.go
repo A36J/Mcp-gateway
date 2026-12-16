@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -13,8 +14,10 @@ import (
 	"github.com/A36J/Mcp-gateway/gateway/internal/dac"
 	"github.com/A36J/Mcp-gateway/gateway/internal/identity"
 	"github.com/A36J/Mcp-gateway/gateway/internal/identity/oidc"
+	"github.com/A36J/Mcp-gateway/gateway/internal/rbac"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/google/uuid"
+	"github.com/maximhq/bifrost/framework/queryscope"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
@@ -370,7 +373,7 @@ func (h *Handler) listRules(ctx *fasthttp.RequestCtx, _ *Principal, params []str
 
 // replaceRules replaces a provider's mapping rules; list order is position.
 // Role rules must name a role that exists.
-func (h *Handler) replaceRules(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+func (h *Handler) replaceRules(ctx *fasthttp.RequestCtx, p *Principal, params []string) {
 	var r store.IdentityProvider
 	if h.db().First(&r, "id = ?", params[0]).Error != nil {
 		sendError(ctx, fasthttp.StatusNotFound, "provider not found")
@@ -399,10 +402,18 @@ func (h *Handler) replaceRules(ctx *fasthttp.RequestCtx, _ *Principal, params []
 			return
 		}
 		if kind == identity.KindRole {
-			var n int64
-			h.db().Model(&store.Role{}).Where("LOWER(name) = ?", strings.ToLower(in.Target)).Count(&n)
-			if n == 0 {
+			var role store.Role
+			if h.db().Where("LOWER(name) = ?", strings.ToLower(strings.TrimSpace(in.Target))).First(&role).Error != nil {
 				sendError(ctx, fasthttp.StatusBadRequest, "rule "+strconv.Itoa(i)+": role "+in.Target+" does not exist")
+				return
+			}
+			// A rule hands its role to whoever signs in matching it: the
+			// caller must hold everything that role grants (G-6).
+			g, err := roleGrant(h.db(), role.ID)
+			if err != nil || h.refuseEscalation(ctx, p, "identity_provider.rules", rbac.CheckGrant(h.caller(p), g)) {
+				if err != nil {
+					sendError(ctx, fasthttp.StatusInternalServerError, "could not read the role")
+				}
 				return
 			}
 		}
@@ -444,7 +455,8 @@ func (h *Handler) listUsers(ctx *fasthttp.RequestCtx, _ *Principal, _ []string) 
 		Select("u.id, u.email, u.name, u.role_id, r.name AS role, u.status, u.is_local_admin, u.last_login_at").
 		Joins("LEFT JOIN gw_roles r ON r.id = u.role_id").Order("u.email")
 	if ids := visibleIDs(dacFrom(ctx), "Users", func(v *dac.Vis) []string { return v.Users }); ids != nil {
-		q = q.Where("u.id IN ?", append(ids, ""))
+		frag, arg := queryscope.InStrings(q, "u.id", ids)
+		q = q.Where(frag, arg)
 	}
 	q.Scan(&rows)
 	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"users": rows, "count": len(rows)})
@@ -464,8 +476,16 @@ type apiKeyView struct {
 // listAPIKeys lists the caller's keys; an admin sees every key.
 func (h *Handler) listAPIKeys(ctx *fasthttp.RequestCtx, p *Principal, _ []string) {
 	q := h.db().Order("created_at DESC")
-	if !h.can(p, "APIKeys", store.OpView) {
+	switch {
+	case p.ViewAs != nil:
+		q = q.Where("owner_user_id = ?", p.ViewAs.ID)
+	case !h.can(p, "APIKeys", store.OpView):
 		q = q.Where("owner_user_id = ?", p.User.ID)
+	default:
+		if ids := visibleIDs(dacFrom(ctx), "APIKeys", func(v *dac.Vis) []string { return v.Users }); ids != nil {
+			frag, arg := queryscope.InStrings(q, "owner_user_id", ids)
+			q = q.Where(frag, arg)
+		}
 	}
 	var rows []store.APIKey
 	q.Find(&rows)
@@ -506,7 +526,16 @@ func (h *Handler) createAPIKey(ctx *fasthttp.RequestCtx, p *Principal, _ []strin
 
 func (h *Handler) revokeAPIKey(ctx *fasthttp.RequestCtx, p *Principal, params []string) {
 	var key store.APIKey
-	if h.db().First(&key, "id = ?", params[0]).Error != nil || (key.OwnerUserID != p.User.ID && !h.can(p, "APIKeys", store.OpDelete)) {
+	others := func() bool { // someone else's key: needs APIKeys:Delete and the owner within the caller's data
+		if !h.can(p, "APIKeys", store.OpDelete) {
+			return false
+		}
+		ids := visibleIDs(dacFrom(ctx), "APIKeys", func(v *dac.Vis) []string { return v.Users })
+		var owner store.User
+		h.db().First(&owner, "id = ?", key.OwnerUserID)
+		return (ids == nil || slices.Contains(ids, key.OwnerUserID)) && (!owner.IsLocalAdmin || p.IsLocalAdmin())
+	}
+	if h.db().First(&key, "id = ?", params[0]).Error != nil || (key.OwnerUserID != p.User.ID && !others()) {
 		sendError(ctx, fasthttp.StatusNotFound, "key not found")
 		return
 	}

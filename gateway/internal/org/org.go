@@ -101,7 +101,7 @@ func (s *Service) ListBusinessUnits(ctx context.Context, search string, ids []st
 		q = q.Where("LOWER(name) LIKE ?", "%"+strings.ToLower(search)+"%")
 	}
 	if ids != nil {
-		q = q.Where("id IN ?", append(ids, ""))
+		q = q.Where("id IN ?", append([]string{""}, ids...))
 	}
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
@@ -333,8 +333,8 @@ func (s *Service) UserTeams(ctx context.Context, userID string) ([]Group, error)
 }
 
 // SetUserTeams replaces a user's manual team memberships; IdP-owned ones
-// are kept.
-func (s *Service) SetUserTeams(ctx context.Context, userID string, teamIDs []string, createdBy string) error {
+// are kept, and so are memberships of teams outside visible (nil = all).
+func (s *Service) SetUserTeams(ctx context.Context, userID string, teamIDs []string, createdBy string, visible []string) error {
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if !s.userExists(tx, userID) {
 			return ErrNotFound
@@ -344,7 +344,11 @@ func (s *Service) SetUserTeams(ctx context.Context, userID string, teamIDs []str
 				return ErrNotFound
 			}
 		}
-		if err := tx.Where("user_id = ? AND source = ?", userID, store.SourceManual).Delete(&store.TeamMember{}).Error; err != nil {
+		del := tx.Where("user_id = ? AND source = ?", userID, store.SourceManual)
+		if visible != nil {
+			del = del.Where("team_id IN ?", append([]string{""}, visible...))
+		}
+		if err := del.Delete(&store.TeamMember{}).Error; err != nil {
 			return err
 		}
 		for _, id := range teamIDs {
@@ -584,4 +588,27 @@ func firstNonEmpty(a, b string) string {
 		return a
 	}
 	return b
+}
+
+// TeamCustomerReplaced drops a team's link to the customer upstream moved
+// it away from (its customer_id changed through upstream's own route).
+func (s *Service) TeamCustomerReplaced(ctx context.Context, teamID, oldCustomer string) {
+	var row struct{ CustomerID *string }
+	s.DB.WithContext(ctx).Table(teamsTable).Select("customer_id").Where("id = ?", teamID).Scan(&row)
+	if oldCustomer == "" || (row.CustomerID != nil && *row.CustomerID == oldCustomer) {
+		return
+	}
+	if s.DB.WithContext(ctx).Where("team_id = ? AND customer_id = ?", teamID, oldCustomer).Delete(&store.TeamCustomer{}).RowsAffected > 0 {
+		s.changedAll()
+	}
+}
+
+// TeamCustomer returns upstream's customer_id of a team ("" for none).
+func (s *Service) TeamCustomer(ctx context.Context, teamID string) string {
+	var row struct{ CustomerID *string }
+	s.DB.WithContext(ctx).Table(teamsTable).Select("customer_id").Where("id = ?", teamID).Scan(&row)
+	if row.CustomerID == nil {
+		return ""
+	}
+	return *row.CustomerID
 }
