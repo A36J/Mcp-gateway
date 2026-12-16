@@ -18,9 +18,9 @@ import (
 	"gorm.io/gorm"
 )
 
-// adminRoute is an authenticated gateway endpoint. Until RBAC (P2a) replaces
-// the check, only the Admin role and the break-glass admin may use the
-// identity endpoints; API keys are per user.
+// adminRoute is an authenticated gateway endpoint. The RBAC route table
+// has already checked the caller (identity providers: UserProvisioning;
+// users: Users; API keys: the caller's own, or APIKeys for everyone's).
 type adminRoute func(ctx *fasthttp.RequestCtx, p *Principal, params []string)
 
 // gwRoutes match "METHOD /api/gw/..." patterns where "{}" is one path
@@ -28,26 +28,25 @@ type adminRoute func(ctx *fasthttp.RequestCtx, p *Principal, params []string)
 type gwRoute struct {
 	method  string
 	pattern []string
-	admin   bool
 	fn      adminRoute
 }
 
 func (h *Handler) gwRoutes() []gwRoute {
-	r := func(method, path string, admin bool, fn adminRoute) gwRoute {
-		return gwRoute{method: method, pattern: strings.Split(strings.Trim(path, "/"), "/"), admin: admin, fn: fn}
+	r := func(method, path string, fn adminRoute) gwRoute {
+		return gwRoute{method: method, pattern: strings.Split(strings.Trim(path, "/"), "/"), fn: fn}
 	}
 	return []gwRoute{
-		r("GET", "/api/gw/identity-providers", true, h.listProviders),
-		r("POST", "/api/gw/identity-providers", true, h.createProvider),
-		r("PUT", "/api/gw/identity-providers/{}", true, h.updateProvider),
-		r("DELETE", "/api/gw/identity-providers/{}", true, h.deleteProvider),
-		r("POST", "/api/gw/identity-providers/{}/verify", true, h.verifyProvider),
-		r("GET", "/api/gw/identity-providers/{}/rules", true, h.listRules),
-		r("PUT", "/api/gw/identity-providers/{}/rules", true, h.replaceRules),
-		r("GET", "/api/gw/users", true, h.listUsers),
-		r("GET", "/api/gw/api-keys", false, h.listAPIKeys),
-		r("POST", "/api/gw/api-keys", false, h.createAPIKey),
-		r("DELETE", "/api/gw/api-keys/{}", false, h.revokeAPIKey),
+		r("GET", "/api/gw/identity-providers", h.listProviders),
+		r("POST", "/api/gw/identity-providers", h.createProvider),
+		r("PUT", "/api/gw/identity-providers/{}", h.updateProvider),
+		r("DELETE", "/api/gw/identity-providers/{}", h.deleteProvider),
+		r("POST", "/api/gw/identity-providers/{}/verify", h.verifyProvider),
+		r("GET", "/api/gw/identity-providers/{}/rules", h.listRules),
+		r("PUT", "/api/gw/identity-providers/{}/rules", h.replaceRules),
+		r("GET", "/api/gw/users", h.listUsers),
+		r("GET", "/api/gw/api-keys", h.listAPIKeys),
+		r("POST", "/api/gw/api-keys", h.createAPIKey),
+		r("DELETE", "/api/gw/api-keys/{}", h.revokeAPIKey),
 	}
 }
 
@@ -62,10 +61,6 @@ func (h *Handler) serveGW(ctx *fasthttp.RequestCtx, p *Principal, method, path s
 		params, ok := matchRoute(rt.pattern, segs)
 		if !ok || rt.method != method {
 			continue
-		}
-		if rt.admin && !h.isAdmin(p) {
-			sendError(ctx, fasthttp.StatusForbidden, "this needs the Admin role")
-			return true
 		}
 		rt.fn(ctx, p, params)
 		return true
@@ -94,14 +89,6 @@ func matchRoute(pattern, segs []string) ([]string, bool) {
 		}
 	}
 	return params, true
-}
-
-func (h *Handler) isAdmin(p *Principal) bool {
-	if p.IsLocalAdmin() {
-		return true
-	}
-	var role store.Role
-	return p.RoleID != 0 && h.Accounts.DB.First(&role, "id = ? AND name = ? AND is_system = ?", p.RoleID, store.RoleAdmin, true).Error == nil
 }
 
 func (h *Handler) db() *gorm.DB { return h.Accounts.DB }
@@ -424,7 +411,9 @@ func (h *Handler) replaceRules(ctx *fasthttp.RequestCtx, _ *Principal, params []
 	h.listRules(ctx, nil, params)
 }
 
-func (h *Handler) listUsers(ctx *fasthttp.RequestCtx, _ *Principal, _ []string) {
+// listUsers lists users within the caller's data scope. Until the org
+// hierarchy lands, anything narrower than all-data shows only the caller.
+func (h *Handler) listUsers(ctx *fasthttp.RequestCtx, p *Principal, _ []string) {
 	type row struct {
 		ID           string     `json:"id"`
 		Email        string     `json:"email"`
@@ -436,9 +425,13 @@ func (h *Handler) listUsers(ctx *fasthttp.RequestCtx, _ *Principal, _ []string) 
 		LastLoginAt  *time.Time `json:"last_login_at"`
 	}
 	var rows []row
-	h.db().Table("gw_users u").
+	q := h.db().Table("gw_users u").
 		Select("u.id, u.email, u.name, u.role_id, r.name AS role, u.status, u.is_local_admin, u.last_login_at").
-		Joins("LEFT JOIN gw_roles r ON r.id = u.role_id").Order("u.email").Scan(&rows)
+		Joins("LEFT JOIN gw_roles r ON r.id = u.role_id").Order("u.email")
+	if !p.IsLocalAdmin() && h.RBAC.Scope(p.RoleID, "Users") != store.DACAll {
+		q = q.Where("u.id = ?", p.User.ID)
+	}
+	q.Scan(&rows)
 	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"users": rows, "count": len(rows)})
 }
 
@@ -456,7 +449,7 @@ type apiKeyView struct {
 // listAPIKeys lists the caller's keys; an admin sees every key.
 func (h *Handler) listAPIKeys(ctx *fasthttp.RequestCtx, p *Principal, _ []string) {
 	q := h.db().Order("created_at DESC")
-	if !h.isAdmin(p) {
+	if !h.can(p, "APIKeys", store.OpView) {
 		q = q.Where("owner_user_id = ?", p.User.ID)
 	}
 	var rows []store.APIKey
@@ -496,7 +489,7 @@ func (h *Handler) createAPIKey(ctx *fasthttp.RequestCtx, p *Principal, _ []strin
 
 func (h *Handler) revokeAPIKey(ctx *fasthttp.RequestCtx, p *Principal, params []string) {
 	var key store.APIKey
-	if h.db().First(&key, "id = ?", params[0]).Error != nil || (key.OwnerUserID != p.User.ID && !h.isAdmin(p)) {
+	if h.db().First(&key, "id = ?", params[0]).Error != nil || (key.OwnerUserID != p.User.ID && !h.can(p, "APIKeys", store.OpDelete)) {
 		sendError(ctx, fasthttp.StatusNotFound, "key not found")
 		return
 	}

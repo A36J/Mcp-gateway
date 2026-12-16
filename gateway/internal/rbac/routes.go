@@ -42,6 +42,9 @@ var table = []rule{
 	{prefix: "/api/gw/me", exact: true, res: Self, op: "View"},
 	{prefix: "/api/gw/api-keys", res: Self},
 
+	// The MCP server endpoint: tool use, like inference.
+	{prefix: "/v1/mcp", res: "Inference", op: "View"},
+
 	// Gateway identity administration.
 	{prefix: "/api/gw/identity-providers", res: "UserProvisioning"},
 	{prefix: "/api/gw/users", res: "Users"},

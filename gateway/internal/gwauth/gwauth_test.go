@@ -258,8 +258,11 @@ func TestSSOSignInSessionAndCSRF(t *testing.T) {
 	if ctx := e.do("POST", "/api/providers", map[string]string{"Origin": "https://evil.example"}, jar, "{}"); ctx.Response.StatusCode() != 403 {
 		t.Fatal("cross-site write accepted")
 	}
-	if e.do("POST", "/api/providers", map[string]string{"Origin": "http://" + host}, jar, "{}"); e.reached == nil {
-		t.Fatal("same-origin write refused")
+	// A same-origin write passes the origin check and reaches RBAC, which
+	// refuses it: a Viewer can't create providers.
+	if ctx := e.do("POST", "/api/providers", map[string]string{"Origin": "http://" + host}, jar, "{}"); e.reached != nil ||
+		ctx.Response.StatusCode() != 403 || !strings.Contains(string(ctx.Response.Body()), "missing permission ModelProvider:Create") {
+		t.Fatalf("same-origin Viewer write: %d %s", ctx.Response.StatusCode(), ctx.Response.Body())
 	}
 
 	auth := e.do("GET", "/api/session/is-auth-enabled", nil, jar, "")

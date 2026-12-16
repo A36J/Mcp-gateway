@@ -1,6 +1,7 @@
 package gwauth
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -19,14 +20,24 @@ func TestIdentityEndpointsNeedAdmin(t *testing.T) {
 		{"GET", "/api/gw/identity-providers"},
 		{"POST", "/api/gw/identity-providers"},
 		{"PUT", "/api/gw/identity-providers/kc/rules"},
-		{"GET", "/api/gw/users"},
 	} {
 		if ctx := e.do(c.method, c.uri, bearer(viewer), nil, "{}"); ctx.Response.StatusCode() != 403 {
 			t.Errorf("%s %s as Viewer: %d", c.method, c.uri, ctx.Response.StatusCode())
 		}
 	}
-	if ctx := e.do("GET", "/api/gw/nope", bearer(viewer), nil, ""); ctx.Response.StatusCode() != 404 {
+	// Routes RBAC doesn't know are refused before any handler.
+	if ctx := e.do("GET", "/api/gw/nope", bearer(viewer), nil, ""); ctx.Response.StatusCode() != 403 {
 		t.Errorf("unknown gw route: %d", ctx.Response.StatusCode())
+	}
+	if ctx := e.do("GET", "/api/brand-new-upstream-thing", bearer(viewer), nil, ""); ctx.Response.StatusCode() != 403 || e.reached != nil {
+		t.Errorf("unclassified upstream route: %d", ctx.Response.StatusCode())
+	}
+	// Viewer may list users but, without all-data scope, sees only itself.
+	ctx := e.do("GET", "/api/gw/users", bearer(viewer), nil, "")
+	var list struct{ Count int }
+	_ = json.Unmarshal(ctx.Response.Body(), &list)
+	if ctx.Response.StatusCode() != 200 || list.Count != 1 {
+		t.Errorf("Viewer user list: %d %s", ctx.Response.StatusCode(), ctx.Response.Body())
 	}
 	if ctx := e.do("GET", "/api/gw/users", nil, nil, ""); ctx.Response.StatusCode() != 401 {
 		t.Errorf("unauthenticated: %d", ctx.Response.StatusCode())
@@ -137,5 +148,38 @@ func TestAPIKeyEndpoints(t *testing.T) {
 	}
 	if ctx := e.do("GET", "/api/providers", bearer(created.Key), nil, ""); ctx.Response.StatusCode() != 401 {
 		t.Fatal("revoked key still works")
+	}
+}
+
+func TestRBACOnUpstreamRoutes(t *testing.T) {
+	e := newEnv(t)
+	viewer := bearer(e.apiKey(t, e.viewerID))
+	if e.do("GET", "/api/providers", viewer, nil, ""); e.reached == nil {
+		t.Fatal("Viewer read refused")
+	}
+	if ctx := e.do("DELETE", "/api/providers/openai", viewer, nil, ""); ctx.Response.StatusCode() != 403 || e.reached != nil {
+		t.Fatalf("Viewer delete: %d", ctx.Response.StatusCode())
+	}
+	if e.do("DELETE", "/api/providers/openai", bearer(e.apiKey(t, e.adminID)), nil, ""); e.reached == nil {
+		t.Fatal("Admin delete refused")
+	}
+	// A user with no role (removed at sign-in) can do nothing, not even Self.
+	none := bearer(e.apiKey(t, 0))
+	for _, uri := range []string{"/api/providers", "/api/governance/users/me"} {
+		if ctx := e.do("GET", uri, none, nil, ""); ctx.Response.StatusCode() != 403 || e.reached != nil {
+			t.Errorf("role-less %s: %d", uri, ctx.Response.StatusCode())
+		}
+	}
+	// The break-glass admin is unrestricted, even on unclassified routes.
+	admin, err := e.acc.EnsureLocalAdmin(context.Background(), "root@local", "long-enough-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _, err := e.acc.CreateAPIKey(context.Background(), admin.ID, "k", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.do("GET", "/api/brand-new-upstream-thing", bearer(raw), nil, ""); e.reached == nil {
+		t.Fatal("break-glass admin refused")
 	}
 }

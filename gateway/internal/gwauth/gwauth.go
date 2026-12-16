@@ -10,6 +10,7 @@ import (
 
 	"github.com/A36J/Mcp-gateway/gateway/internal/accounts"
 	"github.com/A36J/Mcp-gateway/gateway/internal/identity/oidc"
+	"github.com/A36J/Mcp-gateway/gateway/internal/rbac"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/encrypt"
@@ -45,7 +46,7 @@ type TempTokens interface {
 	Validate(ctx context.Context, plaintext, method, path string) (*temptoken.ValidatedToken, error)
 }
 
-// Hook runs after a management request is authenticated (RBAC, DAC: P2a).
+// Hook runs after a management request is authenticated and authorized.
 // Returning false means the hook has written a response.
 type Hook func(ctx *fasthttp.RequestCtx, p *Principal) bool
 
@@ -63,7 +64,10 @@ type Handler struct {
 	Inference *Classifier
 	// TempTokens validates upstream temp tokens; nil disables them.
 	TempTokens TempTokens
-	Hooks      []Hook
+	// RBAC checks every authenticated management request against the
+	// route table (always set; NewHandler builds it).
+	RBAC  *rbac.Checker
+	Hooks []Hook
 
 	routes map[string]fasthttp.RequestHandler
 	flows  *flowStore
@@ -72,7 +76,7 @@ type Handler struct {
 
 // NewHandler builds the auth layer and its endpoints.
 func NewHandler(acc *accounts.Service, providers Providers, settings func() Settings) *Handler {
-	h := &Handler{Accounts: acc, Providers: providers, Settings: settings, flows: newFlowStore()}
+	h := &Handler{Accounts: acc, Providers: providers, Settings: settings, flows: newFlowStore(), RBAC: rbac.NewChecker(acc.DB)}
 	h.registerRoutes()
 	return h
 }
@@ -134,6 +138,9 @@ func (h *Handler) Wrap(next fasthttp.RequestHandler) fasthttp.RequestHandler {
 				return
 			}
 			stamp(ctx, p)
+			if !h.authorize(ctx, p, method, path) {
+				return
+			}
 			for _, hook := range h.Hooks {
 				if !hook(ctx, p) {
 					return
@@ -149,6 +156,34 @@ func (h *Handler) Wrap(next fasthttp.RequestHandler) fasthttp.RequestHandler {
 			h.serveOther(ctx, method, path, next)
 		}
 	}
+}
+
+// authorize checks the caller's role against the route table. Routes the
+// table doesn't know are refused, so a new upstream route stays closed until
+// it is classified. The break-glass admin is unrestricted.
+func (h *Handler) authorize(ctx *fasthttp.RequestCtx, p *Principal, method, path string) bool {
+	if p.IsLocalAdmin() {
+		return true
+	}
+	perm, ok := rbac.Lookup(method, path)
+	switch {
+	case !ok:
+		sendError(ctx, fasthttp.StatusForbidden, "this route is not available")
+		return false
+	case p.RoleID == 0:
+		sendError(ctx, fasthttp.StatusForbidden, "your account has no role; ask an administrator for access")
+		return false
+	case !h.RBAC.Allowed(p.RoleID, perm):
+		sendError(ctx, fasthttp.StatusForbidden, "missing permission "+perm.Resource+":"+perm.Operation)
+		return false
+	}
+	return true
+}
+
+// can reports whether the principal holds a permission (handlers use it
+// for finer checks than the route table's).
+func (h *Handler) can(p *Principal, resource, op string) bool {
+	return p.IsLocalAdmin() || h.RBAC.Allowed(p.RoleID, rbac.Permission{Resource: resource, Operation: op})
 }
 
 // tryTempToken accepts an upstream scoped temp token on a request that
