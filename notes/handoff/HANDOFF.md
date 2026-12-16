@@ -4,6 +4,43 @@ Newest entry first. Each agent adds an entry before it stops.
 
 ---
 
+## 2026-12-16: agent session 1, update 11 (DAC, view-as and P2a views done; P2a review running)
+
+**On `claude/gateway-fork`, `586285c78`.**
+
+- **DAC is live.** `internal/dac` builds a per-table predicate when gorm
+  renders the SQL. The auth layer stamps upstream's typed `QueryScope` and
+  `DimensionScope` for every caller who isn't all-data.
+  - Guards cover what upstream leaves unscoped: `from_memory` is stripped;
+    budget and rate-limit lists, log deletes and cost recalculation need
+    all-data; key and team owners must be within the caller's data.
+  - Team and customer creation run unscoped, with the body checked.
+  - A store callback stamps `created_by_user_id` on new keys and bumps the
+    DAC epoch on org changes. It is registered by `gwauth.Prepare` before
+    Bootstrap, together with the late-bound assignee and BU-name resolvers.
+- **Live on Postgres with Keycloak:**
+  - Alice (Viewer, own-data) sees no keys (`from_memory` included) and only
+    her IdP team, and gets 404 on Bob's.
+  - A VirtualKeys team-data override shows exactly her team's key.
+  - Log, stats, histogram, filterdata and rankings queries all run under
+    the scope, and no unknown tables were logged.
+- **Attribution:** user-credential inference (API key, IdP token) carries the
+  caller's teams, BUs and customers in the governance keys.
+- **View-as:**
+  - `POST/DELETE /api/gw/view-as` makes the session read-only, with the
+    permission intersection and the viewed user's data.
+  - The dashboard banner and dialog are real.
+- **Dashboard views:** Users (role picker), Business units (create, delete,
+  members) and Roles (scope plus permission matrix).
+- **Note:** the `contains` operator is list membership, as in LiteLLM, not
+  substring. A rule like `email contains "@acme.io"` never matches.
+  Document this in the UI later.
+
+**Running:** the P2a review subagent (decision 14). Next: fix its findings,
+add the DAC census test, then P2b (access profiles).
+
+---
+
 ## 2026-12-16: agent session 1, update 10 (role API, org hierarchy, dashboard RBAC; DAC designed)
 
 **On `claude/gateway-fork`, `9b64dfc89`.**

@@ -21,9 +21,12 @@ ask a fresh Opus subagent and follow it (decision 13).
   - [x] route table (`8cc055b4d`), checker + G-6 guard + DAC overrides (`f144e0f54`), RBAC enforced on every authenticated `/api` request (`5882b3c03`)
   - [x] role/permission endpoints with the guard (`8f87d5b56`)
   - [x] org tables + upstream-compatible routes (`27f9664b0`); `GrantSink` for IdP team/BU mappings (`dd55274c8`); dashboard RbacProvider + barrel fix (`9b64dfc89`)
-  - [ ] DAC per `research/09-dac-integration.md` §10 (steps 1–6)
-  - [ ] view-as
-  - [ ] UI (RbacProvider, users/teams/BU views); DAC matrix test; Playwright Admin vs Viewer; review subagent
+  - [x] DAC per `research/09-dac-integration.md` §10: core (`f50ee20d5`), enforcement + guards + late-bound resolvers + store callbacks (`9d9076c7a`), attribution (`246df3529`)
+  - [x] view-as (`76ca4539d`)
+  - [x] UI: users, business units, roles views (`586285c78`)
+  - [ ] DAC census test (09 §9.1: every ScopedDB table is in the predicate map); tailor the setup checklist
+  - [x] DAC matrix test (store level, SQLite + Postgres); Playwright Admin vs Viewer, live DAC on Postgres
+  - [ ] P2a review subagent: findings fixed
 - [ ] P2b access profiles (steps 1–4 + verify)
 - [ ] P3 audit (steps 1–4 + verify)
 - [ ] P4 regex guardrails (steps 1–4 + verify; plugin built on the `Evaluator` interface, see 07 §9)
