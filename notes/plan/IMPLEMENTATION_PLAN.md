@@ -19,8 +19,10 @@ ask a fresh Opus subagent and follow it (decision 13).
 - [ ] P1 follow-ups: CSP `connect-src` for the dashboard's outbound calls (getbifrost.ai, jsdelivr); tailor the setup checklist (dashboard auth, SCIM items); IdP end-session on logout
 - [ ] P2a org hierarchy, RBAC, DAC (steps 1–6 + verify)
   - [x] route table (`8cc055b4d`), checker + G-6 guard + DAC overrides (`f144e0f54`), RBAC enforced on every authenticated `/api` request (`5882b3c03`)
-  - [ ] role/permission endpoints with the guard (`/api/governance/rbac/*`, `/api/governance/users/me/permissions`)
-  - [ ] org tables + upstream-compatible routes; DAC via `queryscope`; `GrantSink` for IdP team/BU mappings; view-as
+  - [x] role/permission endpoints with the guard (`8f87d5b56`)
+  - [x] org tables + upstream-compatible routes (`27f9664b0`); `GrantSink` for IdP team/BU mappings (`dd55274c8`); dashboard RbacProvider + barrel fix (`9b64dfc89`)
+  - [ ] DAC per `research/09-dac-integration.md` §10 (steps 1–6)
+  - [ ] view-as
   - [ ] UI (RbacProvider, users/teams/BU views); DAC matrix test; Playwright Admin vs Viewer; review subagent
 - [ ] P2b access profiles (steps 1–4 + verify)
 - [ ] P3 audit (steps 1–4 + verify)

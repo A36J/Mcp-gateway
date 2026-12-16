@@ -4,6 +4,58 @@ Newest entry first. Each agent adds an entry before it stops.
 
 ---
 
+## 2026-12-16: agent session 1, update 10 (role API, org hierarchy, dashboard RBAC; DAC designed)
+
+**On `claude/gateway-fork`, `9b64dfc89`.**
+
+- **`8f87d5b56`:** the role and permission API.
+  - `/api/governance/rbac/*`, `/api/governance/users/me/permissions` and
+    `/users/{id}/role`, plus their legacy aliases.
+  - Every change goes through the G-6 guard: no granting beyond yourself,
+    no editing roles above you, no re-roling users above you, no changing
+    your own role.
+  - Roles support `entity_dac` overrides.
+- **`27f9664b0`:** the org hierarchy.
+  - Tables `gw_business_units`, `gw_team_customers`,
+    `gw_business_unit_customers`, `gw_team_members`,
+    `gw_business_unit_members`, `gw_virtual_key_users` (migration
+    `gw_0005`).
+  - Upstream-compatible routes for business units, memberships, customer
+    links and user teams.
+  - A team's first customer link is mirrored into
+    `governance_teams.customer_id`.
+  - Upstream team and customer deletes clean up our rows.
+  - The smoke test covers it on Postgres.
+- **`dd55274c8`:** IdP team and business-unit mapping rules apply at
+  sign-in: missing targets are auto-created, IdP-granted memberships taken
+  over, manual ones untouched.
+- **`9b64dfc89`:**
+  - The dashboard's `RbacProvider` is real.
+  - **Fixed a P1-era bug:** barrel stubs (`lib/index.ts`, …) re-exported
+    upstream's fallback barrel, so `@enterprise/lib` gave the allow-all RBAC
+    and the no-op token manager. `ui-stubs.mjs` now copies barrels verbatim,
+    and `--check` catches drift.
+  - `/api/oauth2/sessions` is admin-only until DAC scopes it (it listed
+    every grant).
+- **Browser end to end with Keycloak:** Alice (Viewer, IdP team "Readers")
+  gets a disabled create button and 403s on writes and the role API. Bob
+  (Admin) has full access. The break-glass login still works.
+
+**DAC designed (decision 17, `research/09-dac-integration.md`).** Next is
+its §10 implementer steps:
+
+1. Late-bound resolvers and `storehooks` in `main.go`.
+2. The `internal/dac` package (resolver, cache with epoch, predicate
+   expression, dimension scope, writable sets).
+3. The gwauth DAC hook and route guards.
+4. Our handlers use `Vis`.
+5. Attribution stamps.
+6. The matrix and census tests.
+
+Then view-as, the UI views, and the P2a review.
+
+---
+
 ## 2026-12-16: agent session 1, update 9 (P1 reviewed and fixed; RBAC enforced)
 
 **On `claude/gateway-fork`, `c0bdd7e11`.** Resumed by the scheduled wake-up.
