@@ -290,3 +290,76 @@ type VirtualKeyUser struct {
 }
 
 func (VirtualKeyUser) TableName() string { return "gw_virtual_key_users" }
+
+// AuditEvent is one audit log row (06 §6; columns follow upstream's
+// published list). seq, prev_hash and row_hash chain every row to the one
+// before it, so a deleted row is detectable, not just an edited one.
+type AuditEvent struct {
+	ID                       string    `gorm:"primaryKey;type:varchar(64)"`
+	Seq                      int64     `gorm:"not null;uniqueIndex:idx_gw_audit_seq"`
+	TypeURI                  string    `gorm:"type:varchar(128);not null"`
+	EventType                string    `gorm:"type:varchar(16);not null"`
+	EventTime                time.Time `gorm:"not null;index:idx_gw_audit_time;index:idx_gw_audit_name_time,priority:2;index:idx_gw_audit_initiator_time,priority:2"`
+	EventName                string    `gorm:"type:varchar(128);not null;index:idx_gw_audit_name_time,priority:1"`
+	Action                   string    `gorm:"type:varchar(32);not null"`
+	Outcome                  string    `gorm:"type:varchar(16);not null"`
+	Severity                 string    `gorm:"type:varchar(8);not null"`
+	InitiatorID              string    `gorm:"type:varchar(128);index:idx_gw_audit_initiator_time,priority:1"`
+	InitiatorType            string    `gorm:"type:varchar(64)"`
+	InitiatorName            string    `gorm:"type:varchar(255)"`
+	InitiatorHost            string    `gorm:"type:varchar(64)"`
+	TargetID                 string    `gorm:"type:varchar(255);index:idx_gw_audit_target,priority:2"`
+	TargetType               string    `gorm:"type:varchar(64);index:idx_gw_audit_target,priority:1"`
+	TargetName               string    `gorm:"type:varchar(255)"`
+	ObserverID               string    `gorm:"type:varchar(64)"`
+	ObserverName             string    `gorm:"type:varchar(128)"`
+	ReasonCode               string    `gorm:"type:varchar(64)"`
+	ReasonType               string    `gorm:"type:varchar(64)"`
+	ReasonMessage            string    `gorm:"type:text"`
+	Attachments              string    `gorm:"type:text"` // JSON
+	Changes                  string    `gorm:"type:text"` // JSON change set
+	Tags                     string    `gorm:"type:text"` // JSON array
+	RequestMethod            string    `gorm:"type:varchar(16)"`
+	RequestPath              string    `gorm:"type:varchar(1024)"`
+	RequestIP                string    `gorm:"type:varchar(64)"`
+	UserAgent                string    `gorm:"type:varchar(512)"`
+	RequestID                string    `gorm:"type:varchar(128)"`
+	SessionID                string    `gorm:"type:varchar(128)"`
+	AuthMethod               string    `gorm:"type:varchar(32)"`
+	OnBehalfOfID             string    `gorm:"type:varchar(128)"`
+	Duration                 int64
+	InitiatorTeamIDs         string `gorm:"type:text"` // JSON, for DAC
+	InitiatorBusinessUnitIDs string `gorm:"type:text"` // JSON, for DAC
+	Signature                string `gorm:"type:varchar(160);not null"`
+	PrevHash                 string `gorm:"type:varchar(64);not null"`
+	RowHash                  string `gorm:"type:varchar(64);not null"`
+	CreatedAt                time.Time
+}
+
+func (AuditEvent) TableName() string { return "gw_audit_events" }
+
+// AuditSigningKey records a signing key: a generated key (encrypted), or a
+// configured key's fingerprint only, so rotation history is kept.
+type AuditSigningKey struct {
+	KeyID       string `gorm:"primaryKey;type:varchar(32)"`
+	KeyEnc      string `gorm:"type:text"`                 // generated keys only
+	Source      string `gorm:"type:varchar(16);not null"` // config | generated
+	Fingerprint string `gorm:"type:varchar(64);not null"`
+	Active      bool   `gorm:"not null;default:false"`
+	RetiredAt   *time.Time
+	CreatedAt   time.Time
+}
+
+func (AuditSigningKey) TableName() string { return "gw_audit_signing_keys" }
+
+// AuditState is the audit log's single bookkeeping row.
+type AuditState struct {
+	ID                         int    `gorm:"primaryKey"`
+	LastBootSettings           string `gorm:"type:text"`
+	LoggingDisabledRecorded    bool   `gorm:"not null;default:false"`
+	ChainHeadSeq               int64  `gorm:"not null;default:0"`
+	ChainHeadHash              string `gorm:"type:varchar(64);not null;default:''"`
+	LastRetentionCheckpointSeq int64  `gorm:"not null;default:0"`
+}
+
+func (AuditState) TableName() string { return "gw_audit_state" }

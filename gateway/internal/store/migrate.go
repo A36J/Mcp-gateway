@@ -54,6 +54,12 @@ func migrations() []*migrator.Migration {
 					&TeamMember{}, &BusinessUnitMember{}, &VirtualKeyUser{})
 			},
 		},
+		{
+			ID: "gw_0006_audit",
+			Migrate: func(tx *gorm.DB) error {
+				return tx.AutoMigrate(&AuditEvent{}, &AuditSigningKey{}, &AuditState{})
+			},
+		},
 	}
 }
 
