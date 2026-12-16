@@ -1,0 +1,232 @@
+package profiles
+
+import (
+	"context"
+	"sort"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/A36J/Mcp-gateway/gateway/internal/store"
+	"gorm.io/gorm"
+)
+
+// Snapshot is the in-memory index the request path reads: who holds which
+// copy, what each copy grants, and the group links charging needs. It is
+// rebuilt after any write to the tables it reads (Bump), and at most every
+// snapshotTTL otherwise.
+type Snapshot struct {
+	Profiles  map[uint]*ProfileInfo
+	Instances map[uint]*Instance
+	byUser    map[string][]uint
+	byGroup   map[string]uint // kind + ":" + id
+	VKUser    map[string]string
+	// Group links: customers linked to a team (links and the team's own
+	// customer_id) or to a business unit.
+	TeamCustomers map[string][]string
+	BUCustomers   map[string][]string
+	// Business units' own (legacy) limits.
+	BUBudgets   map[string][]string
+	BURateLimit map[string]string
+	// Model config ID -> the instance line it materialises.
+	Lines map[string]LineRef
+	Built time.Time
+}
+
+// ProfileInfo is what the request path needs of a profile.
+type ProfileInfo struct {
+	ID                uint
+	Name              string
+	Active            bool
+	AllowAllProviders bool
+}
+
+// Instance is one holder's copy.
+type Instance struct {
+	ID         uint
+	ProfileID  uint
+	HolderKind string
+	HolderID   string
+	Active     bool
+	ExpiresAt  *time.Time
+	Spec       Spec
+}
+
+// LineRef locates a materialised model config.
+type LineRef struct {
+	InstanceID uint
+	Line       string
+}
+
+// UserInstances lists a user's copies, lowest profile ID first.
+func (s *Snapshot) UserInstances(userID string) []*Instance {
+	var out []*Instance
+	for _, id := range s.byUser[userID] {
+		if in := s.Instances[id]; in != nil {
+			out = append(out, in)
+		}
+	}
+	return out
+}
+
+// GroupInstance is the copy a group holds, nil when none.
+func (s *Snapshot) GroupInstance(kind, id string) *Instance {
+	if iid, ok := s.byGroup[kind+":"+id]; ok {
+		return s.Instances[iid]
+	}
+	return nil
+}
+
+// Usable reports whether a copy currently grants anything.
+func (s *Snapshot) Usable(in *Instance, now time.Time) bool {
+	p := s.Profiles[in.ProfileID]
+	return p != nil && p.Active && in.Active && (in.ExpiresAt == nil || in.ExpiresAt.After(now))
+}
+
+const snapshotTTL = 30 * time.Second
+
+// Index builds and caches snapshots.
+type Index struct {
+	DB *gorm.DB
+
+	epoch atomic.Uint64
+	mu    sync.Mutex
+	cur   atomic.Pointer[indexed]
+}
+
+type indexed struct {
+	snap  *Snapshot
+	epoch uint64
+}
+
+// Bump marks the snapshot stale.
+func (x *Index) Bump() { x.epoch.Add(1) }
+
+// Get returns a current snapshot, rebuilding a stale one. A rebuild that
+// fails keeps serving the previous snapshot.
+func (x *Index) Get(ctx context.Context) *Snapshot {
+	ep := x.epoch.Load()
+	if c := x.cur.Load(); c != nil && c.epoch == ep && time.Since(c.snap.Built) < snapshotTTL {
+		return c.snap
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	ep = x.epoch.Load()
+	if c := x.cur.Load(); c != nil && c.epoch == ep && time.Since(c.snap.Built) < snapshotTTL {
+		return c.snap
+	}
+	s, err := Build(ctx, x.DB)
+	if err != nil {
+		if c := x.cur.Load(); c != nil {
+			return c.snap
+		}
+		return emptySnapshot()
+	}
+	x.cur.Store(&indexed{snap: s, epoch: ep})
+	return s
+}
+
+func emptySnapshot() *Snapshot {
+	return &Snapshot{Profiles: map[uint]*ProfileInfo{}, Instances: map[uint]*Instance{}, byUser: map[string][]uint{},
+		byGroup: map[string]uint{}, VKUser: map[string]string{}, TeamCustomers: map[string][]string{},
+		BUCustomers: map[string][]string{}, BUBudgets: map[string][]string{}, BURateLimit: map[string]string{},
+		Lines: map[string]LineRef{}, Built: time.Now()}
+}
+
+// Build reads a snapshot from the database.
+func Build(ctx context.Context, db *gorm.DB) (*Snapshot, error) {
+	db = db.WithContext(ctx).Session(&gorm.Session{NewDB: true})
+	s := emptySnapshot()
+	var profiles []store.AccessProfile
+	if err := db.Select("id", "name", "is_active", "allow_all_providers").Find(&profiles).Error; err != nil {
+		return nil, err
+	}
+	for _, p := range profiles {
+		s.Profiles[p.ID] = &ProfileInfo{ID: p.ID, Name: p.Name, Active: p.IsActive, AllowAllProviders: p.AllowAllProviders}
+	}
+	var insts []store.ProfileInstance
+	if err := db.Find(&insts).Error; err != nil {
+		return nil, err
+	}
+	for _, r := range insts {
+		spec, err := ParseSpec(r.Spec)
+		if err != nil {
+			continue
+		}
+		in := &Instance{ID: r.ID, ProfileID: r.ProfileID, HolderKind: r.HolderKind, HolderID: r.HolderID,
+			Active: r.IsActive, ExpiresAt: r.ExpiresAt, Spec: spec}
+		s.Instances[r.ID] = in
+		if r.HolderKind == store.HolderUser {
+			s.byUser[r.HolderID] = append(s.byUser[r.HolderID], r.ID)
+		} else {
+			s.byGroup[r.HolderKind+":"+r.HolderID] = r.ID
+		}
+	}
+	for u := range s.byUser {
+		ids := s.byUser[u]
+		sort.Slice(ids, func(i, j int) bool {
+			a, b := s.Instances[ids[i]], s.Instances[ids[j]]
+			if a.ProfileID != b.ProfileID {
+				return a.ProfileID < b.ProfileID
+			}
+			return a.ID < b.ID
+		})
+	}
+	var vku []store.VirtualKeyUser
+	if err := db.Find(&vku).Error; err != nil {
+		return nil, err
+	}
+	for _, v := range vku {
+		s.VKUser[v.VirtualKeyID] = v.UserID
+	}
+	var tcs []store.TeamCustomer
+	db.Find(&tcs)
+	for _, l := range tcs {
+		s.TeamCustomers[l.TeamID] = appendOnce(s.TeamCustomers[l.TeamID], l.CustomerID)
+	}
+	if db.Migrator().HasTable("governance_teams") {
+		var rows []struct{ ID, CustomerID string }
+		db.Table("governance_teams").Select("id, customer_id").Where("customer_id IS NOT NULL AND customer_id <> ''").Scan(&rows)
+		for _, r := range rows {
+			s.TeamCustomers[r.ID] = appendOnce(s.TeamCustomers[r.ID], r.CustomerID)
+		}
+	}
+	var bcs []store.BusinessUnitCustomer
+	db.Find(&bcs)
+	for _, l := range bcs {
+		s.BUCustomers[l.BusinessUnitID] = appendOnce(s.BUCustomers[l.BusinessUnitID], l.CustomerID)
+	}
+	var bus []store.BusinessUnit
+	db.Select("id", "rate_limit_id").Find(&bus)
+	for _, b := range bus {
+		if b.RateLimitID != nil && *b.RateLimitID != "" {
+			s.BURateLimit[b.ID] = *b.RateLimitID
+		}
+	}
+	if db.Migrator().HasTable("governance_budgets") && db.Migrator().HasColumn("governance_budgets", "business_unit_id") {
+		var rows []struct{ ID, BusinessUnitID string }
+		db.Table("governance_budgets").Select("id, business_unit_id").Where("business_unit_id IS NOT NULL AND business_unit_id <> ''").Scan(&rows)
+		for _, r := range rows {
+			s.BUBudgets[r.BusinessUnitID] = append(s.BUBudgets[r.BusinessUnitID], r.ID)
+		}
+	}
+	var lines []store.InstanceLimit
+	db.Find(&lines)
+	for _, l := range lines {
+		s.Lines[l.ModelConfigID] = LineRef{InstanceID: l.InstanceID, Line: l.Line}
+	}
+	s.Built = time.Now()
+	return s, nil
+}
+
+func appendOnce(list []string, v string) []string {
+	for _, x := range list {
+		if x == v {
+			return list
+		}
+	}
+	return append(list, v)
+}
+
+func idString(id uint) string { return strconv.FormatUint(uint64(id), 10) }
