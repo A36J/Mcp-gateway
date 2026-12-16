@@ -10,6 +10,7 @@ import (
 
 	"github.com/A36J/Mcp-gateway/gateway/internal/dac"
 	"github.com/A36J/Mcp-gateway/gateway/internal/org"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
 
@@ -167,6 +168,7 @@ func (h *Handler) createBusinessUnit(ctx *fasthttp.RequestCtx, p *Principal, _ [
 		orgError(ctx, err, "business unit")
 		return
 	}
+	lib.RecordAuditChange(ctx, "business_unit.created", "business_unit", bu.ID, bu.Name, nil, bu)
 	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"id": bu.ID, "name": bu.Name})
 }
 
@@ -202,10 +204,12 @@ func (h *Handler) updateBusinessUnit(ctx *fasthttp.RequestCtx, _ *Principal, par
 			}
 			value = &b
 		}
-		if _, err := h.Org.SetBusinessUnitContentLogging(bg(), params[0], value); err != nil {
+		after, err := h.Org.SetBusinessUnitContentLogging(bg(), params[0], value)
+		if err != nil {
 			orgError(ctx, err, "business unit")
 			return
 		}
+		lib.RecordAuditChange(ctx, "business_unit.updated", "business_unit", cur.ID, cur.Name, cur.BusinessUnit, after)
 	}
 	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"id": cur.ID, "name": cur.Name})
 }
@@ -214,9 +218,13 @@ func (h *Handler) deleteBusinessUnit(ctx *fasthttp.RequestCtx, _ *Principal, par
 	if !within(ctx, visibleBUs(ctx), params[0], "business unit") {
 		return
 	}
+	old, _ := h.Org.BusinessUnit(bg(), params[0])
 	if err := h.Org.DeleteBusinessUnit(bg(), params[0]); err != nil {
 		orgError(ctx, err, "business unit")
 		return
+	}
+	if old != nil {
+		lib.RecordAuditChange(ctx, "business_unit.deleted", "business_unit", old.ID, old.Name, old.BusinessUnit, nil)
 	}
 	writeJSON(ctx, fasthttp.StatusOK, map[string]string{"message": "Business unit deleted"})
 }
@@ -258,6 +266,7 @@ func (h *Handler) addBusinessUnitUser(ctx *fasthttp.RequestCtx, p *Principal, pa
 		orgError(ctx, err, "business unit or user")
 		return
 	}
+	lib.RecordAuditChange(ctx, "business_unit.member_added", "business_unit", params[0], "", nil, map[string]string{"user_id": body.UserID})
 	writeJSON(ctx, fasthttp.StatusOK, map[string]string{"message": "User assigned to business unit"})
 }
 
@@ -269,6 +278,7 @@ func (h *Handler) removeBusinessUnitUser(ctx *fasthttp.RequestCtx, _ *Principal,
 		orgError(ctx, err, "membership")
 		return
 	}
+	lib.RecordAuditChange(ctx, "business_unit.member_removed", "business_unit", params[0], "", map[string]string{"user_id": params[1]}, nil)
 	writeJSON(ctx, fasthttp.StatusOK, map[string]string{"message": "User removed from business unit"})
 }
 
@@ -300,6 +310,7 @@ func (h *Handler) linkBusinessUnitCustomer(ctx *fasthttp.RequestCtx, p *Principa
 		orgError(ctx, err, "business unit or customer")
 		return
 	}
+	lib.RecordAuditChange(ctx, "business_unit.customer_attached", "business_unit", params[0], "", nil, map[string]string{"customer_id": body.CustomerID})
 	writeJSON(ctx, fasthttp.StatusOK, map[string]string{"message": "Customer attached"})
 }
 
@@ -311,6 +322,7 @@ func (h *Handler) unlinkBusinessUnitCustomer(ctx *fasthttp.RequestCtx, _ *Princi
 		orgError(ctx, err, "link")
 		return
 	}
+	lib.RecordAuditChange(ctx, "business_unit.customer_detached", "business_unit", params[0], "", map[string]string{"customer_id": params[1]}, nil)
 	writeJSON(ctx, fasthttp.StatusOK, map[string]string{"message": "Customer detached"})
 }
 
@@ -338,6 +350,7 @@ func (h *Handler) linkTeamCustomer(ctx *fasthttp.RequestCtx, p *Principal, param
 		orgError(ctx, err, "team or customer")
 		return
 	}
+	lib.RecordAuditChange(ctx, "team.customer_attached", "team", params[0], "", nil, map[string]string{"customer_id": body.CustomerID})
 	writeJSON(ctx, fasthttp.StatusOK, map[string]string{"message": "Customer attached"})
 }
 
@@ -349,6 +362,7 @@ func (h *Handler) unlinkTeamCustomer(ctx *fasthttp.RequestCtx, _ *Principal, par
 		orgError(ctx, err, "link")
 		return
 	}
+	lib.RecordAuditChange(ctx, "team.customer_detached", "team", params[0], "", map[string]string{"customer_id": params[1]}, nil)
 	writeJSON(ctx, fasthttp.StatusOK, map[string]string{"message": "Customer detached"})
 }
 
@@ -404,6 +418,7 @@ func (h *Handler) addTeamMember(ctx *fasthttp.RequestCtx, p *Principal, params [
 		orgError(ctx, err, "team or user")
 		return
 	}
+	lib.RecordAuditChange(ctx, "team.member_added", "team", params[0], "", nil, map[string]string{"user_id": body.UserID})
 	writeJSON(ctx, fasthttp.StatusOK, map[string]string{"message": "Member added"})
 }
 
@@ -415,6 +430,7 @@ func (h *Handler) removeTeamMember(ctx *fasthttp.RequestCtx, _ *Principal, param
 		orgError(ctx, err, "membership")
 		return
 	}
+	lib.RecordAuditChange(ctx, "team.member_removed", "team", params[0], "", map[string]string{"user_id": params[1]}, nil)
 	writeJSON(ctx, fasthttp.StatusOK, map[string]string{"message": "Member removed"})
 }
 
@@ -453,6 +469,7 @@ func (h *Handler) setUserTeams(ctx *fasthttp.RequestCtx, p *Principal, params []
 		orgError(ctx, err, "user or team")
 		return
 	}
+	lib.RecordAuditChange(ctx, "user.teams_updated", "user", params[0], "", nil, map[string]any{"team_ids": *body.TeamIDs})
 	writeJSON(ctx, fasthttp.StatusOK, map[string]string{"message": "Teams updated"})
 }
 

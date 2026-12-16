@@ -7,6 +7,7 @@ import (
 	"github.com/A36J/Mcp-gateway/gateway/internal/rbac"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 )
 
@@ -66,6 +67,7 @@ func (h *Handler) startViewAs(ctx *fasthttp.RequestCtx, p *Principal, _ []string
 		sendError(ctx, fasthttp.StatusInternalServerError, "could not start view-as")
 		return
 	}
+	lib.RecordAuditChange(ctx, "view_as.started", "user", target.ID, firstNonEmpty(target.Name, target.Email), nil, map[string]string{"viewed_user_id": target.ID})
 	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"view_as": map[string]string{"id": target.ID, "email": target.Email, "name": target.Name}})
 }
 
@@ -77,12 +79,15 @@ func (h *Handler) stopViewAs(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	raw := string(ctx.Request.Header.Cookie(SessionCookie))
-	sess, _, state, err := h.Accounts.ValidateSession(context.Background(), raw)
+	sess, user, state, err := h.Accounts.ValidateSession(context.Background(), raw)
 	if err != nil || sess == nil || state == accounts.SessionInvalid {
 		sendError(ctx, fasthttp.StatusUnauthorized, "authentication required")
 		return
 	}
 	h.db().Model(&store.Session{}).Where("id = ?", sess.ID).Update("view_as_user_id", nil)
+	if sess.ViewAsUserID != nil {
+		h.recordAuth(ctx, "view_as.stopped", user, "success", "stopped viewing as "+*sess.ViewAsUserID, "sso_session")
+	}
 	writeJSON(ctx, fasthttp.StatusOK, map[string]string{"message": "Stopped viewing as another user"})
 }
 

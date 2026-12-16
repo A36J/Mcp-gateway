@@ -15,6 +15,7 @@ import (
 	"github.com/A36J/Mcp-gateway/gateway/internal/identity/oidc"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/google/uuid"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
 )
@@ -266,6 +267,7 @@ func (h *Handler) createProvider(ctx *fasthttp.RequestCtx, p *Principal, _ []str
 		return
 	}
 	h.invalidateProviders()
+	lib.RecordAuditChange(ctx, "identity_provider.created", "identity_provider", r.ID, r.Name, nil, h.view(ctx, r))
 	writeJSON(ctx, fasthttp.StatusCreated, h.view(ctx, r))
 }
 
@@ -275,6 +277,7 @@ func (h *Handler) updateProvider(ctx *fasthttp.RequestCtx, _ *Principal, params 
 		sendError(ctx, fasthttp.StatusNotFound, "provider not found")
 		return
 	}
+	before := h.view(ctx, r)
 	var in providerInput
 	if !readJSON(ctx, &in) {
 		return
@@ -294,10 +297,13 @@ func (h *Handler) updateProvider(ctx *fasthttp.RequestCtx, _ *Principal, params 
 		return
 	}
 	h.invalidateProviders()
+	lib.RecordAuditChange(ctx, "identity_provider.updated", "identity_provider", r.ID, r.Name, before, h.view(ctx, r))
 	writeJSON(ctx, fasthttp.StatusOK, h.view(ctx, r))
 }
 
 func (h *Handler) deleteProvider(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+	var old store.IdentityProvider
+	h.db().First(&old, "id = ?", params[0])
 	err := h.db().Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("provider_id = ?", params[0]).Delete(&store.MappingRule{}).Error; err != nil {
 			return err
@@ -313,6 +319,7 @@ func (h *Handler) deleteProvider(ctx *fasthttp.RequestCtx, _ *Principal, params 
 		return
 	}
 	h.invalidateProviders()
+	lib.RecordAuditChange(ctx, "identity_provider.deleted", "identity_provider", old.ID, old.Name, h.view(ctx, old), nil)
 	ctx.SetStatusCode(fasthttp.StatusNoContent)
 }
 
@@ -369,6 +376,8 @@ func (h *Handler) replaceRules(ctx *fasthttp.RequestCtx, _ *Principal, params []
 		sendError(ctx, fasthttp.StatusNotFound, "provider not found")
 		return
 	}
+	var beforeRules []store.MappingRule
+	h.db().Where("provider_id = ?", r.ID).Order("position").Find(&beforeRules)
 	var body struct {
 		Rules []ruleView `json:"rules"`
 	}
@@ -413,6 +422,8 @@ func (h *Handler) replaceRules(ctx *fasthttp.RequestCtx, _ *Principal, params []
 		sendError(ctx, fasthttp.StatusInternalServerError, "could not save the rules")
 		return
 	}
+	lib.RecordAuditChange(ctx, "identity_provider.rules_updated", "identity_provider", r.ID, r.Name,
+		map[string]any{"rules": beforeRules}, map[string]any{"rules": rows})
 	h.listRules(ctx, nil, params)
 }
 
@@ -488,6 +499,8 @@ func (h *Handler) createAPIKey(ctx *fasthttp.RequestCtx, p *Principal, _ []strin
 		sendError(ctx, fasthttp.StatusInternalServerError, "could not create the key")
 		return
 	}
+	lib.RecordAuditChange(ctx, "api_key.created", "api_key", key.ID, key.Name, nil,
+		map[string]any{"name": key.Name, "prefix": key.KeyPrefix, "owner_user_id": key.OwnerUserID, "expires_at": key.ExpiresAt})
 	writeJSON(ctx, fasthttp.StatusCreated, map[string]any{"id": key.ID, "name": key.Name, "key": raw, "expires_at": key.ExpiresAt})
 }
 
@@ -501,5 +514,7 @@ func (h *Handler) revokeAPIKey(ctx *fasthttp.RequestCtx, p *Principal, params []
 		sendError(ctx, fasthttp.StatusInternalServerError, "could not revoke the key")
 		return
 	}
+	lib.RecordAuditChange(ctx, "api_key.revoked", "api_key", key.ID, key.Name,
+		map[string]any{"name": key.Name, "prefix": key.KeyPrefix, "owner_user_id": key.OwnerUserID}, nil)
 	ctx.SetStatusCode(fasthttp.StatusNoContent)
 }

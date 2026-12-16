@@ -9,11 +9,13 @@ import (
 	"time"
 
 	"github.com/A36J/Mcp-gateway/gateway/internal/accounts"
+	"github.com/A36J/Mcp-gateway/gateway/internal/audit"
 	"github.com/A36J/Mcp-gateway/gateway/internal/dac"
 	"github.com/A36J/Mcp-gateway/gateway/internal/org"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	upstream "github.com/maximhq/bifrost/transports/v2/bifrost-http/server"
 	"github.com/valyala/fasthttp"
 )
@@ -75,6 +77,24 @@ func Install(ctx context.Context, s *upstream.BifrostHTTPServer, logger schemas.
 	if s.TempTokens != nil {
 		h.TempTokens = s.TempTokens
 	}
+
+	// The audit log: config.json's audit_logs section; a misconfigured key
+	// refuses startup (01 §8.3).
+	auditCfg, err := audit.LoadConfig(upstream.GetDefaultConfigDir(s.AppDir))
+	if err != nil {
+		return nil, fmt.Errorf("audit_logs: %w", err)
+	}
+	if h.Audit, err = audit.New(db, auditCfg); err != nil {
+		return nil, fmt.Errorf("audit_logs: %w", err)
+	}
+	var applied []audit.AppliedChange
+	for _, c := range lib.DrainStartupAuditChanges() {
+		applied = append(applied, audit.AppliedChange{EventName: c.EventName, TargetType: c.TargetType, TargetID: c.TargetID})
+	}
+	if err := h.Audit.Boot(ctx, applied); err != nil {
+		return nil, fmt.Errorf("audit log: %w", err)
+	}
+	go h.Audit.RunRetention(ctx)
 
 	// Our layer runs inside upstream's root handler (body limits, base path,
 	// security headers, CORS preflight, recovery), directly before the router.

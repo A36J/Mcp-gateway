@@ -9,6 +9,7 @@ import (
 
 	"github.com/A36J/Mcp-gateway/gateway/internal/rbac"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
 )
@@ -117,6 +118,7 @@ func (h *Handler) refuseEscalation(ctx *fasthttp.RequestCtx, p *Principal, actio
 	if !errors.As(err, &esc) {
 		return false
 	}
+	ctx.SetUserValue(escalationKey, action)
 	if h.OnEscalation != nil {
 		h.OnEscalation(p, action, esc)
 	}
@@ -245,6 +247,7 @@ func (h *Handler) createRole(ctx *fasthttp.RequestCtx, p *Principal, _ []string)
 		sendError(ctx, fasthttp.StatusInternalServerError, "could not create the role")
 		return
 	}
+	lib.RecordAuditChange(ctx, "role.created", "role", strconv.FormatUint(uint64(role.ID), 10), role.Name, nil, h.roleView(h.db(), role))
 	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"role": h.roleView(h.db(), role)})
 }
 
@@ -253,6 +256,7 @@ func (h *Handler) updateRole(ctx *fasthttp.RequestCtx, p *Principal, params []st
 	if !ok {
 		return
 	}
+	before := h.roleView(h.db(), *role)
 	var body struct {
 		Name        *string            `json:"name"`
 		Description *string            `json:"description"`
@@ -320,6 +324,7 @@ func (h *Handler) updateRole(ctx *fasthttp.RequestCtx, p *Principal, params []st
 		return
 	}
 	h.RBAC.Invalidate(role.ID)
+	lib.RecordAuditChange(ctx, "role.updated", "role", strconv.FormatUint(uint64(role.ID), 10), role.Name, before, h.roleView(h.db(), *role))
 	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"role": h.roleView(h.db(), *role)})
 }
 
@@ -363,6 +368,7 @@ func (h *Handler) deleteRole(ctx *fasthttp.RequestCtx, p *Principal, params []st
 		return
 	}
 	h.RBAC.Invalidate(role.ID)
+	lib.RecordAuditChange(ctx, "role.deleted", "role", strconv.FormatUint(uint64(role.ID), 10), role.Name, h.roleView(h.db(), *role), nil)
 	writeJSON(ctx, fasthttp.StatusOK, map[string]string{"message": "Role deleted"})
 }
 
@@ -411,6 +417,10 @@ func (h *Handler) setRolePermissions(ctx *fasthttp.RequestCtx, p *Principal, par
 		sendError(ctx, fasthttp.StatusBadRequest, "unknown permission id")
 		return
 	}
+	var beforePerms []string
+	h.db().Table("gw_permissions p").Select("p.resource || ':' || p.operation").
+		Joins("JOIN gw_role_permissions rp ON rp.permission_id = p.id").Where("rp.role_id = ?", role.ID).
+		Order("p.id").Scan(&beforePerms)
 	g, err := roleGrant(h.db(), role.ID)
 	if err != nil {
 		sendError(ctx, fasthttp.StatusInternalServerError, "could not read the role")
@@ -447,6 +457,12 @@ func (h *Handler) setRolePermissions(ctx *fasthttp.RequestCtx, p *Principal, par
 		return
 	}
 	h.RBAC.Invalidate(role.ID)
+	after := make([]string, 0, len(perms))
+	for _, pm := range perms {
+		after = append(after, pm.Resource+":"+pm.Operation)
+	}
+	lib.RecordAuditChange(ctx, "role.permissions_updated", "role", strconv.FormatUint(uint64(role.ID), 10), role.Name,
+		map[string]any{"permissions": beforePerms}, map[string]any{"permissions": after})
 	writeJSON(ctx, fasthttp.StatusOK, map[string]string{"message": "Permissions updated"})
 }
 
@@ -555,9 +571,15 @@ func (h *Handler) assignRole(ctx *fasthttp.RequestCtx, p *Principal, params []st
 		}
 	}
 	role := body.RoleID
+	var beforeRole any
+	if user.RoleID != nil {
+		beforeRole = *user.RoleID
+	}
 	if err := h.db().Model(&user).Updates(map[string]any{"role_id": role, "role_source": "manual"}).Error; err != nil {
 		sendError(ctx, fasthttp.StatusInternalServerError, "could not assign the role")
 		return
 	}
+	lib.RecordAuditChange(ctx, "user.role_assigned", "user", user.ID, firstNonEmpty(user.Name, user.Email),
+		map[string]any{"role_id": beforeRole}, map[string]any{"role_id": role})
 	writeJSON(ctx, fasthttp.StatusOK, map[string]string{"message": "Role assigned"})
 }

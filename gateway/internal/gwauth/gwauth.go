@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/A36J/Mcp-gateway/gateway/internal/accounts"
+	"github.com/A36J/Mcp-gateway/gateway/internal/audit"
 	"github.com/A36J/Mcp-gateway/gateway/internal/dac"
 	"github.com/A36J/Mcp-gateway/gateway/internal/identity/oidc"
 	"github.com/A36J/Mcp-gateway/gateway/internal/org"
@@ -77,6 +78,8 @@ type Handler struct {
 	// log records them; nil ignores them).
 	OnEscalation func(p *Principal, action string, err *rbac.EscalationError)
 	Hooks        []Hook
+	// Audit records management changes and sign-ins; nil records nothing.
+	Audit *audit.Recorder
 
 	routes map[string]fasthttp.RequestHandler
 	flows  *flowStore
@@ -152,6 +155,7 @@ func (h *Handler) Wrap(next fasthttp.RequestHandler) fasthttp.RequestHandler {
 				return
 			}
 			stamp(ctx, p)
+			defer h.auditRequest(ctx, p, method, path, time.Now())
 			if !h.authorize(ctx, p, method, path) {
 				return
 			}

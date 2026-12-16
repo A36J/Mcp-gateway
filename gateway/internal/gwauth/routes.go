@@ -125,6 +125,7 @@ func (h *Handler) localLogin(ctx *fasthttp.RequestCtx) {
 	user, err := h.Accounts.LocalAdminLogin(reqCtx, body.Username, body.Password)
 	if err != nil {
 		h.logins.fail(limitKey)
+		h.recordAuth(ctx, "auth.login", nil, "failure", "invalid username or password", "")
 		sendError(ctx, fasthttp.StatusUnauthorized, "invalid username or password")
 		return
 	}
@@ -138,6 +139,7 @@ func (h *Handler) localLogin(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	h.setSessionCookie(ctx, raw)
+	h.recordAuth(ctx, "auth.login", user, "success", "break-glass administrator", "")
 	writeJSON(ctx, fasthttp.StatusOK, map[string]string{"message": "Login successful"})
 }
 
@@ -149,8 +151,9 @@ func (h *Handler) logout(ctx *fasthttp.RequestCtx) {
 	raw := string(ctx.Request.Header.Cookie(SessionCookie))
 	if raw != "" {
 		reqCtx := context.Background()
-		if sess, _, _, err := h.Accounts.ValidateSession(reqCtx, raw); err == nil && sess != nil {
+		if sess, user, _, err := h.Accounts.ValidateSession(reqCtx, raw); err == nil && sess != nil {
 			_ = h.Accounts.RevokeSession(reqCtx, sess.ID)
+			h.recordAuth(ctx, "auth.logout", user, "success", "", "sso_session")
 			if h.CloseWS != nil {
 				h.CloseWS(sess.ID)
 			}
@@ -215,6 +218,7 @@ func (h *Handler) ssoCallback(ctx *fasthttp.RequestCtx) {
 	user, err := h.Accounts.SignIn(reqCtx, accounts.Identity{ProviderID: p.Row.ID, Subject: tok.Subject, Claims: tok.Claims})
 	var refused *accounts.RefusedError
 	if errors.As(err, &refused) {
+		h.recordAuth(ctx, "auth.login", h.userBySubject(p.Row.ID, tok.Subject), "failure", refused.Reason, "sso_login")
 		h.loginError(ctx, "access_denied:"+refused.Reason)
 		return
 	}
@@ -232,6 +236,7 @@ func (h *Handler) ssoCallback(ctx *fasthttp.RequestCtx) {
 		return
 	}
 	h.setSessionCookie(ctx, raw)
+	h.recordAuth(ctx, "auth.login", user, "success", "", "sso_login")
 	ctx.Redirect(h.basePath()+f.returnTo, fasthttp.StatusFound)
 }
 
