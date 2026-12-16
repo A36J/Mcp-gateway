@@ -41,6 +41,12 @@ func migrations() []*migrator.Migration {
 				return migrator.AddColumnIfNotExists(tx, nil, &User{}, "PasswordHash")
 			},
 		},
+		{
+			ID: "gw_0004_role_dac_overrides",
+			Migrate: func(tx *gorm.DB) error {
+				return tx.AutoMigrate(&RoleDACOverride{})
+			},
+		},
 	}
 }
 

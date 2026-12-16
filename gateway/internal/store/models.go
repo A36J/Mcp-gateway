@@ -180,3 +180,31 @@ type RolePermission struct {
 }
 
 func (RolePermission) TableName() string { return "gw_role_permissions" }
+
+// Data access scopes (upstream's exact values).
+const (
+	DACOwn          = "own-data"
+	DACTeam         = "team-data"
+	DACBusinessUnit = "business-unit-data"
+	DACCustomer     = "customer-data"
+	DACAll          = "all-data"
+)
+
+// ValidDAC reports whether s is a data access scope.
+func ValidDAC(s string) bool {
+	switch s {
+	case DACOwn, DACTeam, DACBusinessUnit, DACCustomer, DACAll:
+		return true
+	}
+	return false
+}
+
+// RoleDACOverride sets a role's data access scope for one resource.
+type RoleDACOverride struct {
+	RoleID   uint   `gorm:"primaryKey;autoIncrement:false"`
+	Resource string `gorm:"primaryKey;type:varchar(64)"`
+	DAC      string `gorm:"type:varchar(32);not null"`
+}
+
+func (RoleDACOverride) TableName() string { return "gw_role_dac_overrides" }
+
