@@ -38,6 +38,12 @@ func (h *Handler) installProfiles(ctx context.Context, s *upstream.BifrostHTTPSe
 	}
 	mat.Reset = usageResetter{local}
 	lateProfiles.Store(h.Profiles)
+	lateGov.Store(h.GovStore)
+	if s.GovernanceHandler != nil {
+		s.GovernanceHandler.SetExternalGovernanceBatchResolver(batchResolver)
+		s.GovernanceHandler.SetExternalEntityGovernanceResolver(entityResolver)
+	}
+	h.Hooks = append(h.Hooks, h.profileGuard)
 	return nil
 }
 

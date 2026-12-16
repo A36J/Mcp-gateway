@@ -123,3 +123,51 @@ func legacyLimitGuardFor(e *env, kind, id string) (string, error) {
 var gormSession = gorm.Session{}
 
 func t0ctx() context.Context { return context.Background() }
+
+func TestProfileGuardsAndQuota(t *testing.T) {
+	e := newEnv(t)
+	e.withProfiles(t)
+	db := e.acc.DB
+	db.Exec("CREATE TABLE IF NOT EXISTS governance_virtual_keys (id TEXT PRIMARY KEY, name TEXT, team_id TEXT, customer_id TEXT, business_unit_id TEXT)")
+	e.h.Hooks = append(e.h.Hooks, e.h.profileGuard)
+	lateProfiles.Store(e.h.Profiles)
+	lateDB.Store(db)
+	t.Cleanup(func() { lateProfiles.Store(nil) })
+	_, admin := e.userWithKey(t, e.adminID)
+	ownerID, _ := e.userWithKey(t, 0)
+
+	_, body := status(t, e, "POST", "/api/governance/access-profiles", admin,
+		`{"name":"Dev","budgets":[{"max_limit":10,"reset_duration":"1d"}],"provider_configs":[{"provider_name":"openai","allowed_models":["*"]}]}`)
+	var created struct {
+		AccessProfile profiles.Profile `json:"access_profile"`
+	}
+	json.Unmarshal([]byte(body), &created)
+	db.Exec("INSERT INTO governance_virtual_keys (id, name) VALUES ('vk1','k')")
+	db.Create(&store.VirtualKeyUser{VirtualKeyID: "vk1", UserID: ownerID})
+	status(t, e, "POST", "/api/governance/users/"+ownerID+"/access-profiles", admin, `{"profile_id":`+itoa(int(created.AccessProfile.ID))+`}`)
+
+	// The copy's model config can't be edited directly.
+	var mc tables.TableModelConfig
+	if db.Where("scope = ?", "access_profile").Take(&mc).Error != nil {
+		t.Fatal("no materialised model config")
+	}
+	if c, _ := status(t, e, "PUT", "/api/governance/model-configs/"+mc.ID, admin, `{"model_name":"*"}`); c != 409 {
+		t.Errorf("edited a profile's model config: %d", c)
+	}
+	// The managed key's governance fields are locked; its name isn't.
+	if c, _ := status(t, e, "PUT", "/api/governance/virtual-keys/vk1", admin, `{"provider_configs":[]}`); c != 409 {
+		t.Errorf("changed a managed key's providers: %d", c)
+	}
+	if c, _ := status(t, e, "PUT", "/api/governance/virtual-keys/vk1", admin, `{"name":"renamed"}`); c == 409 {
+		t.Error("renaming a managed key was refused")
+	}
+	// The quota resolver reports the key as managed, with the profile's budget.
+	vk := &tables.TableVirtualKey{ID: "vk1"}
+	res, err := quotaResolver(context.Background(), vk)
+	if err != nil || res == nil || !res.Managed || len(res.Budgets) != 1 || res.Budgets[0].SourceName != "Dev" || res.Budgets[0].MaxLimit != 10 {
+		t.Fatalf("quota: %+v %v", res, err)
+	}
+	if r, _ := quotaResolver(context.Background(), &tables.TableVirtualKey{ID: "other"}); r != nil {
+		t.Errorf("an unowned key is governed: %+v", r)
+	}
+}

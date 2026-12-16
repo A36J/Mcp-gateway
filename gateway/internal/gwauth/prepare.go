@@ -8,6 +8,7 @@ import (
 	"github.com/A36J/Mcp-gateway/gateway/internal/profiles"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
+	"github.com/maximhq/bifrost/framework/grant"
 	"github.com/maximhq/bifrost/framework/storehooks"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
@@ -39,6 +40,19 @@ func Prepare(s *upstream.BifrostHTTPServer) {
 		}
 	})
 	governance.RegisterLegacyLimitGuard(legacyLimitGuard)
+	s.ExternalQuotaBudgetResolver = quotaResolver
+	registerProfileResolvers()
+	governance.RegisterExtraScopedIDsResolver(func(ctx context.Context, vkID, userID string) []governance.ScopedID {
+		svc := lateProfiles.Load()
+		if svc == nil {
+			return nil
+		}
+		var out []governance.ScopedID
+		for _, r := range svc.ScopedIDs(ctx, vkID, userID) {
+			out = append(out, governance.ScopedID{Scope: r.Scope, ScopeID: r.ID, Kind: grant.LimitHolderUserAccessProfileModelConfig})
+		}
+		return out
+	})
 	s.VirtualKeyAssigneeResolver = func(ctx context.Context, vkIDs []string) (map[string]*tables.AssignedUser, error) {
 		db := lateDB.Load()
 		out := map[string]*tables.AssignedUser{}
