@@ -4,6 +4,61 @@ Newest entry first. Each agent adds an entry before it stops.
 
 ---
 
+## 2026-12-16: agent session 1, update 13 (P3 done; P2b started)
+
+**On `claude/gateway-fork`, `c48092d21`.**
+
+- **P3 is done.**
+  - `d101cfc04`: the audit-log API (list with the published filters,
+    filterdata, export as JSON/JSONL/syslog, detail, per-row verify,
+    whole-chain verify for all-data callers, legacy aliases) and the
+    dashboard view. Checked in the browser: Bob sees events, verifies a
+    signature and downloads an export; Alice has no AuditLogs permission
+    and gets the no-access page.
+  - `c48092d21`: the review fixes. Chain verify now pages by seq (it gave
+    false gaps over 500 rows). The chain head is signed (`gw_0008`).
+    Purge runs by seq in one transaction, and a full purge still
+    verifies. Fields are sanitised and cut to their column width, because
+    a long User-Agent used to drop the event on Postgres. Temp-token
+    writes and IdP-driven account and role changes are now recorded. The
+    response carries `X-Request-ID`. A configured key id can't change its
+    secret, and "generated" is reserved.
+- **P3 open items, accepted:**
+  - A few `initiator_type`/`target_type` values fall outside the
+    published enums: `anonymous`, `temp_token`, `identity_provider`,
+    `business_unit`, `audit_log`.
+  - Export builds up to 100k rows in memory instead of streaming.
+  - The export event doesn't record which filters were used.
+  - A customer-data scope with more than about 65k visible users would
+    exceed Postgres's parameter limit.
+  - Someone with DB access can still delete every row and reset the
+    state to empty without detection. This needs an external anchor,
+    such as exporting the head.
+- **P2b:**
+  - `4fd06c48c`: tables (`gw_0007`), `profiles.Spec`, and the
+    `Materializer`. Instance limits are upstream model-config, budget and
+    rate-limit rows, updated in place so usage is kept. Tested on SQLite
+    and Postgres.
+  - **Drafted, not committed:** `profiles/snapshot.go` and
+    `profiles/govstore.go`, the wrapper store from note 10 §3.
+    - Permit IDs are instance IDs, so upstream's `PermitModelLimits` and
+      routing find each copy's rows.
+    - Group copies come in as level-1 permits.
+    - `GatherLimits` charges the deployment, then the key's own limits,
+      then one personal copy (the payer rule), then every group once,
+      each through its copy or its legacy limits.
+    - `CheckProviderCandidateExclusion` is not overridden. Routing
+      therefore checks the provider lines of every personal copy that
+      allows the model, not just the payer's. Accepted for v1.
+  - Profiles have no per-model lines: the API has only total and
+    per-provider budgets.
+
+**Next:** test the wrapper store against a real `LocalGovernanceStore`,
+then the plugin swap (step 5), resolvers (6), API (7–12), UI (13), and
+review.
+
+---
+
 ## 2026-12-16: agent session 1, update 12 (P2a reviewed and done; P3 collector in; P2b designed)
 
 **On `claude/gateway-fork`, `f8f4eda99`.** This resumed after the second

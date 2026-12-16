@@ -28,9 +28,11 @@ ask a fresh Opus subagent and follow it (decision 13).
   - [x] DAC matrix test (store level, SQLite + Postgres); Playwright Admin vs Viewer, live DAC on Postgres
   - [x] P2a review subagent: findings fixed (`f8f4eda99`); open items in handoff update 12
 - [ ] P2b access profiles (steps 1–4 + verify): design `research/10-access-profiles-integration.md` (decision 18), 14-step list there
-- [ ] P3 audit (steps 1–4 + verify)
+  - [x] step 1 tables, step 3 materializer (`4fd06c48c`)
+  - [ ] steps 2/4 snapshot + wrapper store (drafted, uncommitted), 5–14
+- [x] P3 audit (steps 1–4 + verify). Reviewed; fixes in `c48092d21`
   - [x] recorder, keys, chain, diff (`16fe3c809`); collector, auth events, our change records (`03f0a049c`)
-  - [ ] API (list, filterdata, export, detail, verify, chain verify), DAC on initiator, omit_ip, UI view, review
+  - [x] API (list, filterdata, export, detail, verify, chain verify), DAC on initiator, omit_ip, UI view (`d101cfc04`), review fixes (`c48092d21`)
 - [ ] P4 regex guardrails (steps 1–4 + verify; plugin built on the `Evaluator` interface, see 07 §9)
 - [ ] P4b custom code guardrails: `webhook` profiles + `guardrail.v1` (`research/07-custom-guardrails.md` §9)
 
