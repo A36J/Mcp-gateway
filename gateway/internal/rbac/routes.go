@@ -40,6 +40,7 @@ var table = []rule{
 	{prefix: "/api/oauth2/consent", res: Self},
 	{prefix: "/api/oauth2/sessions", res: Self},
 	{prefix: "/api/gw/me", exact: true, res: Self, op: "View"},
+	{prefix: "/api/users/me/", res: Self, op: "View"}, // legacy alias of /api/governance/users/me/
 	{prefix: "/api/gw/api-keys", res: Self},
 
 	// The MCP server endpoint: tool use, like inference.
@@ -90,6 +91,13 @@ var table = []rule{
 	{prefix: "/api/rss", res: "Settings"},
 	{prefix: "/api/webhooks", res: "Settings"},
 	{prefix: "/api/branding", res: "Settings"},
+
+	// Legacy aliases of the enterprise user and RBAC API.
+	{prefix: "/api/users", res: "Users"},
+	{prefix: "/api/roles", res: "RBAC"},
+	{prefix: "/api/resources", exact: true, res: "RBAC"},
+	{prefix: "/api/operations", exact: true, res: "RBAC"},
+	{prefix: "/api/permissions", exact: true, res: "RBAC"},
 }
 
 // readSuffixes are query endpoints that use POST but only read.

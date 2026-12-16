@@ -35,7 +35,7 @@ func (h *Handler) gwRoutes() []gwRoute {
 	r := func(method, path string, fn adminRoute) gwRoute {
 		return gwRoute{method: method, pattern: strings.Split(strings.Trim(path, "/"), "/"), fn: fn}
 	}
-	return []gwRoute{
+	routes := []gwRoute{
 		r("GET", "/api/gw/identity-providers", h.listProviders),
 		r("POST", "/api/gw/identity-providers", h.createProvider),
 		r("PUT", "/api/gw/identity-providers/{}", h.updateProvider),
@@ -48,14 +48,13 @@ func (h *Handler) gwRoutes() []gwRoute {
 		r("POST", "/api/gw/api-keys", h.createAPIKey),
 		r("DELETE", "/api/gw/api-keys/{}", h.revokeAPIKey),
 	}
+	return append(routes, h.rbacRoutes(r)...)
 }
 
-// serveGW dispatches /api/gw/* routes after authentication. It reports
-// whether the path belongs to one of them.
+// serveGW dispatches the routes the gateway serves itself (/api/gw/* and
+// the enterprise API upstream leaves unregistered) after authentication and
+// RBAC. It reports whether it handled the request.
 func (h *Handler) serveGW(ctx *fasthttp.RequestCtx, p *Principal, method, path string) bool {
-	if !strings.HasPrefix(path, "/api/gw/") {
-		return false
-	}
 	segs := strings.Split(strings.Trim(path, "/"), "/")
 	for _, rt := range h.gwRoutes() {
 		params, ok := matchRoute(rt.pattern, segs)
@@ -64,6 +63,9 @@ func (h *Handler) serveGW(ctx *fasthttp.RequestCtx, p *Principal, method, path s
 		}
 		rt.fn(ctx, p, params)
 		return true
+	}
+	if !strings.HasPrefix(path, "/api/gw/") {
+		return false // upstream's
 	}
 	sendError(ctx, fasthttp.StatusNotFound, "not found")
 	return true

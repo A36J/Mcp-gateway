@@ -66,8 +66,11 @@ type Handler struct {
 	TempTokens TempTokens
 	// RBAC checks every authenticated management request against the
 	// route table (always set; NewHandler builds it).
-	RBAC  *rbac.Checker
-	Hooks []Hook
+	RBAC *rbac.Checker
+	// OnEscalation is told about refused privilege escalations (the audit
+	// log records them; nil ignores them).
+	OnEscalation func(p *Principal, action string, err *rbac.EscalationError)
+	Hooks        []Hook
 
 	routes map[string]fasthttp.RequestHandler
 	flows  *flowStore
