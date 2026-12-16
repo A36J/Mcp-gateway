@@ -48,6 +48,7 @@ func (h *Handler) gwRoutes() []gwRoute {
 		r("GET", "/api/gw/api-keys", h.listAPIKeys),
 		r("POST", "/api/gw/api-keys", h.createAPIKey),
 		r("DELETE", "/api/gw/api-keys/{}", h.revokeAPIKey),
+		r("POST", viewAsPath, h.startViewAs),
 	}
 	routes = append(routes, h.rbacRoutes(r)...)
 	return append(routes, h.orgRoutes(r)...)

@@ -51,6 +51,7 @@ var table = []rule{
 	// Gateway identity administration.
 	{prefix: "/api/gw/identity-providers", res: "UserProvisioning"},
 	{prefix: "/api/gw/users", res: "Users"},
+	{prefix: "/api/gw/view-as", exact: true, res: "Users", op: "ViewAs"},
 	{prefix: "/api/gw/roles", res: "RBAC"},
 
 	// Logs (reads are often POSTs with a query body).

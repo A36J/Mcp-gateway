@@ -45,6 +45,7 @@ func (h *Handler) registerRoutes() {
 		"POST /api/scim/oauth/refresh": h.refresh,
 		"POST /api/scim/oauth/logout":  h.logout,
 		"GET /api/gw/me":               h.me,
+		"DELETE " + viewAsPath:         h.stopViewAs,
 	}
 }
 
@@ -312,11 +313,15 @@ func (h *Handler) me(ctx *fasthttp.RequestCtx) {
 	if p.RoleID != 0 && h.Accounts.DB.First(&role, "id = ?", p.RoleID).Error == nil {
 		roleName = role.Name
 	}
-	writeJSON(ctx, fasthttp.StatusOK, map[string]any{
+	out := map[string]any{
 		"id": p.User.ID, "email": p.User.Email, "name": p.User.Name,
 		"role_id": p.RoleID, "role": roleName,
 		"is_local_admin": p.User.IsLocalAdmin, "auth_method": string(p.Kind),
-	})
+	}
+	if p.ViewAs != nil {
+		out["view_as"] = map[string]string{"id": p.ViewAs.ID, "email": p.ViewAs.Email, "name": p.ViewAs.Name}
+	}
+	writeJSON(ctx, fasthttp.StatusOK, out)
 }
 
 func (h *Handler) loginError(ctx *fasthttp.RequestCtx, code string) {

@@ -180,10 +180,16 @@ func (h *Handler) Wrap(next fasthttp.RequestHandler) fasthttp.RequestHandler {
 // table doesn't know are refused, so a new upstream route stays closed until
 // it is classified. The break-glass admin is unrestricted.
 func (h *Handler) authorize(ctx *fasthttp.RequestCtx, p *Principal, method, path string) bool {
+	perm, ok := rbac.Lookup(method, path)
+	if p.ViewAs != nil && (!ok || !h.viewAsAllows(ctx, p, perm)) {
+		if !ok {
+			sendError(ctx, fasthttp.StatusForbidden, "this route is not available")
+		}
+		return false
+	}
 	if p.IsLocalAdmin() {
 		return true
 	}
-	perm, ok := rbac.Lookup(method, path)
 	switch {
 	case !ok:
 		sendError(ctx, fasthttp.StatusForbidden, "this route is not available")
@@ -302,14 +308,14 @@ func (h *Handler) sessionPrincipal(ctx *fasthttp.RequestCtx, reqCtx context.Cont
 	}
 	switch state {
 	case accounts.SessionValid:
-		return principalFor(user, CredSession, sess.ID, ""), nil
+		return h.withViewAs(principalFor(user, CredSession, sess.ID, ""), sess), nil
 	case accounts.SessionExpired:
 		user, err = h.refreshExpired(reqCtx, sess.ID)
 		if err != nil {
 			clearSessionCookie(ctx, h.Settings())
 			return nil, err
 		}
-		return principalFor(user, CredSession, sess.ID, ""), nil
+		return h.withViewAs(principalFor(user, CredSession, sess.ID, ""), sess), nil
 	}
 	return nil, accounts.ErrInvalidCredentials
 }

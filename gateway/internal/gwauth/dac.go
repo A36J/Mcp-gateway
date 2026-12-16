@@ -26,13 +26,20 @@ func dacFrom(ctx *fasthttp.RequestCtx) *dac.Request {
 // notes/research/09-dac-integration.md §7.2) and runs the guards for paths
 // upstream doesn't scope. It reports whether the request may continue.
 func (h *Handler) applyDAC(ctx *fasthttp.RequestCtx, p *Principal, method, path string) bool {
-	if p.IsLocalAdmin() || h.DAC == nil || h.RBAC.Unscoped(p.RoleID) {
+	// Under view-as, the data is the viewed user's, at their role's scopes.
+	subject, role := p.User.ID, p.RoleID
+	if p.ViewAs != nil {
+		subject, role = p.ViewAs.ID, viewedRole(p)
+	} else if p.IsLocalAdmin() {
+		return true
+	}
+	if h.DAC == nil || h.RBAC.Unscoped(role) {
 		return true
 	}
 	perm, _ := rbac.Lookup(method, path)
 	req := &dac.Request{
-		Ctx: context.Background(), Resolver: h.DAC, Subject: p.User.ID,
-		Scope:         func(res string) string { return h.RBAC.Scope(p.RoleID, res) },
+		Ctx: context.Background(), Resolver: h.DAC, Subject: subject,
+		Scope:         func(res string) string { return h.RBAC.Scope(role, res) },
 		RouteResource: perm.Resource,
 		Self:          perm.Resource == rbac.Self,
 	}

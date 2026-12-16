@@ -492,11 +492,20 @@ func (h *Handler) myPermissions(ctx *fasthttp.RequestCtx, p *Principal, _ []stri
 	if !p.IsLocalAdmin() {
 		set = h.RBAC.Permissions(p.RoleID)
 	}
+	// Under view-as: what both users may do, and nothing that writes.
+	var viewed rbac.Set
+	if p.ViewAs != nil {
+		viewed = h.RBAC.Permissions(viewedRole(p))
+	}
 	for _, pp := range store.Catalogue() {
 		if out[pp.Resource] == nil {
 			out[pp.Resource] = map[string]bool{}
 		}
-		out[pp.Resource][pp.Operation] = p.IsLocalAdmin() || set.Has(pp.Resource, pp.Operation)
+		ok := p.IsLocalAdmin() || set.Has(pp.Resource, pp.Operation)
+		if p.ViewAs != nil {
+			ok = ok && viewed.Has(pp.Resource, pp.Operation) && pp.Operation == store.OpView
+		}
+		out[pp.Resource][pp.Operation] = ok
 	}
 	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"permissions": out})
 }
