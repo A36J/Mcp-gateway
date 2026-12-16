@@ -334,7 +334,9 @@ func (h *Handler) serveOther(ctx *fasthttp.RequestCtx, method, path string, next
 			sendError(ctx, fasthttp.StatusUnauthorized, "invalid API key")
 			return
 		}
-		stamp(ctx, principalFor(user, CredAPIKey, "", key.ID))
+		ap := principalFor(user, CredAPIKey, "", key.ID)
+		stamp(ctx, ap)
+		h.stampOrg(ctx, ap)
 	case tok != "" && !hasVKPrefix(tok) && oidc.LooksLikeJWT(tok) && h.isProviderToken(tok):
 		p, err := h.authenticateIDPToken(context.Background(), tok)
 		if err != nil {
@@ -357,6 +359,7 @@ func (h *Handler) serveOther(ctx *fasthttp.RequestCtx, method, path string, next
 			}
 		}
 		stamp(ctx, p)
+		h.stampOrg(ctx, p)
 	case settings.EnforceInferenceAuth && tok == "" && !hasVK:
 		sendError(ctx, fasthttp.StatusUnauthorized, "authentication required")
 		return

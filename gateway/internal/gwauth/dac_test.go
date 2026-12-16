@@ -65,3 +65,23 @@ func TestDACGuardsAndScopeStamp(t *testing.T) {
 		t.Fatal("team create should reach upstream without a row scope")
 	}
 }
+
+func TestUserCredentialInferenceCarriesOrg(t *testing.T) {
+	e := newEnv(t)
+	e.acc.DB.Exec("CREATE TABLE governance_teams (id TEXT PRIMARY KEY, name TEXT, customer_id TEXT)")
+	e.acc.DB.Exec("INSERT INTO governance_teams VALUES ('t1','Platform',NULL)")
+	uid, key := e.userWithKey(t, e.viewerID)
+	e.acc.DB.Create(&store.TeamMember{TeamID: "t1", UserID: uid, Source: "manual"})
+	e.h.DAC.Bump()
+	e.do("POST", "/v1/chat/completions", key, nil, "{}")
+	if e.reached == nil {
+		t.Fatal("inference refused")
+	}
+	if e.reached.UserValue(schemas.BifrostContextKeyGovernanceTeamID) != "t1" ||
+		e.reached.UserValue(schemas.BifrostContextKeyGovernanceTeamName) != "Platform" {
+		t.Fatalf("team not stamped: %v %v", e.reached.UserValue(schemas.BifrostContextKeyGovernanceTeamID), e.reached.UserValue(schemas.BifrostContextKeyGovernanceTeamName))
+	}
+	if e.reached.UserValue(schemas.BifrostContextKeyGovernanceBusinessUnitID) != nil {
+		t.Fatal("business unit stamped for a user in none")
+	}
+}

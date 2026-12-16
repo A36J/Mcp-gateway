@@ -196,3 +196,24 @@ func union(lists ...[]string) []string {
 }
 
 func clean(ids []string) []string { return union(ids) }
+
+// Names returns the names of ids in table, in the order of ids ("" for an
+// id that no longer exists).
+func (r *Resolver) Names(ctx context.Context, table string, ids []string) []string {
+	if len(ids) == 0 || !r.DB.Migrator().HasTable(table) {
+		return nil
+	}
+	var rows []struct{ ID, Name string }
+	db := r.db(ctx)
+	frag, arg := queryscope.InStrings(db, "id", ids)
+	db.Table(table).Select("id, name").Where(frag, arg).Scan(&rows)
+	byID := map[string]string{}
+	for _, row := range rows {
+		byID[row.ID] = row.Name
+	}
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = byID[id]
+	}
+	return out
+}
