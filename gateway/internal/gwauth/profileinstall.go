@@ -45,7 +45,8 @@ func (h *Handler) installProfiles(ctx context.Context, s *upstream.BifrostHTTPSe
 		s.GovernanceHandler.SetExternalGovernanceBatchResolver(batchResolver)
 		s.GovernanceHandler.SetExternalEntityGovernanceResolver(entityResolver)
 	}
-	h.Hooks = append(h.Hooks, h.profileGuard)
+	h.Hooks = append(h.Hooks, h.profileGuard, h.standaloneGuard)
+	h.Profiles.Keys = keyMinter{s}
 	// Sign-in: IdP mapping rules grant profiles too, and a role the IdP
 	// sets brings its default profile.
 	h.Accounts.Grants = chainGrants{h.Accounts.Grants, profiles.NewGrants(h.Profiles)}

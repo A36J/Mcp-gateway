@@ -476,6 +476,9 @@ func (h *Handler) setUserTeams(ctx *fasthttp.RequestCtx, p *Principal, params []
 // afterUpstream keeps our org rows in step with changes made through
 // upstream's own team and customer routes.
 func (h *Handler) afterUpstream(ctx *fasthttp.RequestCtx, method, path string) {
+	if h.Profiles != nil {
+		h.profileAfterUpstream(ctx)
+	}
 	if h.Org == nil || ctx.Response.StatusCode() >= 300 {
 		return
 	}

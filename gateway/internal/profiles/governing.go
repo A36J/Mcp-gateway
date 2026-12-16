@@ -133,3 +133,16 @@ func (s *Service) ScopedIDs(ctx context.Context, vkID, userID string) []ScopedRe
 
 // ScopedRef is a model-config scope and scope ID.
 type ScopedRef struct{ Scope, ID string }
+
+// KeyGovernedUser reports whether a user holds a usable copy (their keys
+// are then managed).
+func (s *Service) KeyGovernedUser(ctx context.Context, userID string) bool {
+	snap := s.Index.Get(ctx)
+	now := s.now()
+	for _, in := range snap.UserInstances(userID) {
+		if snap.Usable(in, now) {
+			return true
+		}
+	}
+	return false
+}

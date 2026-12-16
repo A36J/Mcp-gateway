@@ -49,6 +49,10 @@ func (h *Handler) profileRoutes(r func(method, path string, fn adminRoute) gwRou
 			r("POST", base+"/users/{}/access-profiles", h.assignUserProfile),
 			r("DELETE", base+"/users/{}/access-profiles/{}", h.detachUserProfile),
 			r("GET", base+"/users/{}/limits", h.userLimits),
+			r("GET", base+"/users/{}/virtual-keys", h.userKeys),
+			r("POST", base+"/users/{}/virtual-keys", h.mintUserKey),
+			r("POST", base+"/users/{}/access-profiles/{}/virtual-keys", h.mintUserKey),
+			r("DELETE", base+"/users/{}/access-profiles/virtual-keys/{}", h.deleteUserKey),
 		)
 	}
 	out = append(out, r("GET", "/api/governance/users/me/vk-creation-policy", h.vkCreationPolicy))
@@ -561,17 +565,28 @@ func (h *Handler) detachUserProfile(ctx *fasthttp.RequestCtx, p *Principal, para
 			return
 		}
 	}
-	removed := false
+	var keysBefore []struct{ ID, Name string }
+	h.db().Table("gw_virtual_key_users k").Select("k.virtual_key_id AS id, COALESCE(v.name, k.virtual_key_id) AS name").
+		Joins("LEFT JOIN governance_virtual_keys v ON v.id = k.virtual_key_id").Where("k.user_id = ?", uid).Scan(&keysBefore)
+	var names []string
 	for _, a := range as {
-		r, err := h.Profiles.Unassign(context.Background(), uid, pid, a.Source)
-		if err != nil {
+		if _, err := h.Profiles.Unassign(context.Background(), uid, pid, a.Source); err != nil {
 			h.profileErr(ctx, err)
 			return
 		}
-		removed = removed || r
+	}
+	var keysAfter []string
+	h.db().Model(&store.VirtualKeyUser{}).Where("user_id = ?", uid).Pluck("virtual_key_id", &keysAfter)
+	for _, k := range keysBefore {
+		if !slices.Contains(keysAfter, k.ID) {
+			names = append(names, k.Name)
+		}
+	}
+	if names == nil {
+		names = []string{}
 	}
 	lib.RecordAuditChange(ctx, "user.access_profile_detached", "user", uid, uid, map[string]any{"profile_id": pid}, nil)
-	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"message": "Access profile detached", "deleted_vk_names": []string{}, "deleted_vk_count": 0, "removed": removed})
+	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"message": "Access profile detached", "deleted_vk_names": names, "deleted_vk_count": len(names)})
 }
 
 // userLimits reports a user's profiles with their budgets and rate

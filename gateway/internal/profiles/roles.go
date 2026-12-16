@@ -24,6 +24,7 @@ func (s *Service) AttachRoles(ctx context.Context, profileID uint, roleIDs []uin
 	}
 	applied := 0
 	var chs []*Changed
+	var touched []string
 	err = s.db(ctx).Transaction(func(tx *gorm.DB) error {
 		for _, rid := range roleIDs {
 			var n int64
@@ -52,6 +53,7 @@ func (s *Service) AttachRoles(ctx context.Context, profileID uint, roleIDs []uin
 			var users []string
 			tx.Model(&store.User{}).Where("role_id = ? AND status = ?", rid, "active").Pluck("id", &users)
 			for _, u := range users {
+				touched = append(touched, u)
 				_, ch, err := s.AssignTx(tx, u, p, store.AssignRole, strconv.Itoa(int(rid)), nil)
 				if err != nil {
 					return err
@@ -65,13 +67,22 @@ func (s *Service) AttachRoles(ctx context.Context, profileID uint, roleIDs []uin
 	if err != nil {
 		return 0, err
 	}
-	return applied, s.commit(ctx, chs...)
+	err = s.commit(ctx, chs...)
+	s.syncAll(ctx, touched)
+	return applied, err
+}
+
+func (s *Service) syncAll(ctx context.Context, users []string) {
+	for _, u := range users {
+		_, _ = s.SyncKeys(ctx, u)
+	}
 }
 
 // DetachRole unlinks a profile from a role and takes back what the role
 // gave.
 func (s *Service) DetachRole(ctx context.Context, profileID, roleID uint) error {
 	var chs []*Changed
+	var users []string
 	err := s.db(ctx).Transaction(func(tx *gorm.DB) error {
 		res := tx.Where("profile_id = ? AND role_id = ?", profileID, roleID).Delete(&store.ProfileRoleAttachment{})
 		if res.Error != nil {
@@ -80,7 +91,6 @@ func (s *Service) DetachRole(ctx context.Context, profileID, roleID uint) error 
 		if res.RowsAffected == 0 {
 			return ErrNotFound
 		}
-		var users []string
 		tx.Model(&store.ProfileAssignment{}).Where("profile_id = ? AND source = ? AND source_ref = ?", profileID, store.AssignRole, strconv.Itoa(int(roleID))).Pluck("user_id", &users)
 		for _, u := range users {
 			ch, err := s.UnassignTx(tx, u, profileID, store.AssignRole)
@@ -94,7 +104,9 @@ func (s *Service) DetachRole(ctx context.Context, profileID, roleID uint) error 
 	if err != nil {
 		return err
 	}
-	return s.commit(ctx, chs...)
+	err = s.commit(ctx, chs...)
+	s.syncAll(ctx, users)
+	return err
 }
 
 // RoleChanged moves a user's role-given profiles from the old role's
@@ -140,7 +152,9 @@ func (s *Service) RoleChanged(ctx context.Context, userID string, oldRole, newRo
 	if err != nil {
 		return err
 	}
-	return s.commit(ctx, chs...)
+	err = s.commit(ctx, chs...)
+	s.syncAll(ctx, []string{userID})
+	return err
 }
 
 // Grants is the sign-in sink for the profiles an identity provider's
@@ -200,4 +214,5 @@ func (g *Grants) Committed(ctx context.Context, userID string) {
 	delete(g.pending, userID)
 	g.mu.Unlock()
 	_ = g.Svc.Commit(ctx, chs...)
+	g.Svc.syncAll(ctx, []string{userID})
 }

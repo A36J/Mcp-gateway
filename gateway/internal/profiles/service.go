@@ -38,6 +38,8 @@ type Service struct {
 	// LegacyLimits reports whether a group has budgets or a rate limit of
 	// its own, which a profile may not be attached alongside.
 	LegacyLimits func(ctx context.Context, kind, id string) bool
+	// Keys mints and deletes users' managed keys; nil: none are managed.
+	Keys KeyMinter
 }
 
 func (s *Service) now() time.Time {
@@ -519,7 +521,11 @@ func (s *Service) Assign(ctx context.Context, userID string, profileID uint, sou
 	if err != nil {
 		return nil, false, err
 	}
-	return inst, ch != nil, s.commit(ctx, ch)
+	err = s.commit(ctx, ch)
+	if _, kerr := s.SyncKeys(ctx, userID); kerr != nil && err == nil {
+		err = kerr
+	}
+	return inst, ch != nil, err
 }
 
 // AssignTx is Assign inside tx; commit the returned change after tx.
@@ -549,7 +555,11 @@ func (s *Service) Unassign(ctx context.Context, userID string, profileID uint, s
 	if err != nil {
 		return false, err
 	}
-	return ch != nil, s.commit(ctx, ch)
+	err = s.commit(ctx, ch)
+	if _, kerr := s.SyncKeys(ctx, userID); kerr != nil && err == nil {
+		err = kerr
+	}
+	return ch != nil, err
 }
 
 // UnassignTx is Unassign inside tx: a non-nil change means the copy went.
