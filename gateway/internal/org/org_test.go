@@ -31,11 +31,11 @@ func setup(t *testing.T) (*Service, *reloads, *[]string) {
 	// Minimal stand-ins for upstream's tables.
 	for _, q := range []string{
 		"CREATE TABLE governance_customers (id TEXT PRIMARY KEY, name TEXT)",
-		"CREATE TABLE governance_teams (id TEXT PRIMARY KEY, name TEXT, customer_id TEXT)",
+		"CREATE TABLE governance_teams (id TEXT PRIMARY KEY, name TEXT UNIQUE, customer_id TEXT, calendar_aligned BOOLEAN, created_at DATETIME, updated_at DATETIME)",
 		"CREATE TABLE governance_virtual_keys (id TEXT PRIMARY KEY, business_unit_id TEXT)",
 		"CREATE TABLE governance_budgets (id TEXT PRIMARY KEY, business_unit_id TEXT)",
 		"INSERT INTO governance_customers VALUES ('c1','Acme'),('c2','Globex')",
-		"INSERT INTO governance_teams VALUES ('t1','Platform',NULL),('t2','Data','c2')",
+		"INSERT INTO governance_teams (id, name, customer_id) VALUES ('t1','Platform',NULL),('t2','Data','c2')",
 	} {
 		if err := db.Exec(q).Error; err != nil {
 			t.Fatal(err)

@@ -46,6 +46,12 @@ type noGrants struct{}
 
 func (noGrants) ApplyGrants(context.Context, *gorm.DB, string, identity.Decision) error { return nil }
 
+// GrantCommitter is optionally implemented by a GrantSink that has work to
+// do once the sign-in has committed (telling caches about the change).
+type GrantCommitter interface {
+	Committed(ctx context.Context, userID string)
+}
+
 // Service is the accounts service over the config store's database.
 type Service struct {
 	DB     *gorm.DB
@@ -71,6 +77,7 @@ type Identity struct {
 func (s *Service) SignIn(ctx context.Context, in Identity) (*store.User, error) {
 	var out *store.User
 	var refused *RefusedError
+	grantsApplied := "" // the user whose grants were applied
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		var provider store.IdentityProvider
 		if err := tx.First(&provider, "id = ?", in.ProviderID).Error; err != nil {
@@ -172,6 +179,7 @@ func (s *Service) SignIn(ctx context.Context, in Identity) (*store.User, error) 
 		if err := s.Grants.ApplyGrants(ctx, tx, user.ID, d); err != nil {
 			return err
 		}
+		grantsApplied = user.ID
 		if d.Outcome == identity.Refused {
 			// The IdP removed this user's role. The changes above are kept
 			// (committed); the sign-in itself is refused.
@@ -181,6 +189,11 @@ func (s *Service) SignIn(ctx context.Context, in Identity) (*store.User, error) 
 		out = user
 		return nil
 	})
+	// Also after a rollback, so the sink drops what it noted for this
+	// sign-in (reloading a team that was rolled back is harmless).
+	if c, ok := s.Grants.(GrantCommitter); ok && grantsApplied != "" {
+		c.Committed(ctx, grantsApplied)
+	}
 	if err != nil {
 		return nil, err
 	}
