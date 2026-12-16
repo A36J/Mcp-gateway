@@ -47,6 +47,13 @@ func migrations() []*migrator.Migration {
 				return tx.AutoMigrate(&RoleDACOverride{})
 			},
 		},
+		{
+			ID: "gw_0005_org_hierarchy",
+			Migrate: func(tx *gorm.DB) error {
+				return tx.AutoMigrate(&BusinessUnit{}, &TeamCustomer{}, &BusinessUnitCustomer{},
+					&TeamMember{}, &BusinessUnitMember{}, &VirtualKeyUser{})
+			},
+		},
 	}
 }
 

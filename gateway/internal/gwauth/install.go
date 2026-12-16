@@ -61,6 +61,7 @@ func Install(ctx context.Context, s *upstream.BifrostHTTPServer, logger schemas.
 	}
 	registry := &Registry{DB: db}
 	h := NewHandler(acc, registry, settings)
+	h.Org.Reload = upstreamReloader{s}
 	h.Tickets = s.WSTicketStore
 	if s.WebSocketHandler != nil {
 		h.CloseWS = s.WebSocketHandler.CloseSessionClients
@@ -81,6 +82,18 @@ func Install(ctx context.Context, s *upstream.BifrostHTTPServer, logger schemas.
 	}
 	logger.Info("gateway: auth layer installed")
 	return h, nil
+}
+
+// upstreamReloader refreshes upstream's in-memory teams and customers after
+// the org layer changes rows they cache.
+type upstreamReloader struct{ s *upstream.BifrostHTTPServer }
+
+func (r upstreamReloader) ReloadTeam(ctx context.Context, id string) error {
+	return r.s.ReloadTeam(ctx, id)
+}
+
+func (r upstreamReloader) ReloadCustomer(ctx context.Context, id string) error {
+	return r.s.ReloadCustomer(ctx, id)
 }
 
 // swapMCPExecutor points upstream's internal MCP tool execution at the new

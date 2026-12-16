@@ -207,3 +207,86 @@ type RoleDACOverride struct {
 }
 
 func (RoleDACOverride) TableName() string { return "gw_role_dac_overrides" }
+
+// Org hierarchy (06-data-model.md §2): teams and customers are upstream's
+// governance_teams and governance_customers; business units, the
+// many-to-many customer links and the memberships are ours.
+
+// Membership and link sources.
+const (
+	SourceManual = "manual" // an admin or config.json; claims never clear it
+	SourceClaims = "claims" // granted by identity-provider mapping rules
+	SourceConfig = "config"
+)
+
+// BusinessUnit is a group of users that can own keys and hold a profile.
+// Its name is unique and can't change.
+type BusinessUnit struct {
+	ID                    string    `gorm:"primaryKey;type:varchar(64)" json:"id"`
+	Name                  string    `gorm:"type:varchar(255);not null;uniqueIndex:idx_gw_business_units_name" json:"name"`
+	RateLimitID           *string   `gorm:"type:varchar(255)" json:"rate_limit_id,omitempty"`
+	CalendarAligned       bool      `gorm:"not null;default:false" json:"calendar_aligned"`
+	DisableContentLogging *bool     `json:"disable_content_logging"`
+	Source                string    `gorm:"type:varchar(16);not null;default:'manual'" json:"source"`
+	ConfigHash            string    `gorm:"type:varchar(128)" json:"config_hash,omitempty"`
+	CreatedBy             *string   `gorm:"type:varchar(64)" json:"created_by_user_id,omitempty"`
+	CreatedAt             time.Time `json:"created_at"`
+	UpdatedAt             time.Time `json:"updated_at"`
+}
+
+func (BusinessUnit) TableName() string { return "gw_business_units" }
+
+// TeamCustomer links a team to a customer (many-to-many).
+type TeamCustomer struct {
+	TeamID     string  `gorm:"primaryKey;type:varchar(255)"`
+	CustomerID string  `gorm:"primaryKey;type:varchar(255);index"`
+	CreatedBy  *string `gorm:"type:varchar(64)"`
+	CreatedAt  time.Time
+}
+
+func (TeamCustomer) TableName() string { return "gw_team_customers" }
+
+// BusinessUnitCustomer links a business unit to a customer.
+type BusinessUnitCustomer struct {
+	BusinessUnitID string  `gorm:"primaryKey;type:varchar(64)"`
+	CustomerID     string  `gorm:"primaryKey;type:varchar(255);index"`
+	CreatedBy      *string `gorm:"type:varchar(64)"`
+	CreatedAt      time.Time
+}
+
+func (BusinessUnitCustomer) TableName() string { return "gw_business_unit_customers" }
+
+// TeamMember is a user's membership of a team.
+type TeamMember struct {
+	TeamID        string  `gorm:"primaryKey;type:varchar(255)"`
+	UserID        string  `gorm:"primaryKey;type:varchar(64);index"`
+	Source        string  `gorm:"type:varchar(16);not null;default:'manual'"`
+	MappingRuleID *string `gorm:"type:varchar(64)"`
+	CreatedBy     *string `gorm:"type:varchar(64)"`
+	CreatedAt     time.Time
+}
+
+func (TeamMember) TableName() string { return "gw_team_members" }
+
+// BusinessUnitMember is a user's membership of a business unit.
+type BusinessUnitMember struct {
+	BusinessUnitID string  `gorm:"primaryKey;type:varchar(64)"`
+	UserID         string  `gorm:"primaryKey;type:varchar(64);index"`
+	Source         string  `gorm:"type:varchar(16);not null;default:'manual'"`
+	MappingRuleID  *string `gorm:"type:varchar(64)"`
+	CreatedBy      *string `gorm:"type:varchar(64)"`
+	CreatedAt      time.Time
+}
+
+func (BusinessUnitMember) TableName() string { return "gw_business_unit_members" }
+
+// VirtualKeyUser makes a user the owner of a virtual key. Team, business
+// unit and customer owners use upstream's own columns on the key; a key has
+// at most one owner.
+type VirtualKeyUser struct {
+	VirtualKeyID string `gorm:"primaryKey;type:varchar(255)"`
+	UserID       string `gorm:"type:varchar(64);not null;index"`
+	CreatedAt    time.Time
+}
+
+func (VirtualKeyUser) TableName() string { return "gw_virtual_key_users" }

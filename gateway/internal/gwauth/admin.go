@@ -48,7 +48,8 @@ func (h *Handler) gwRoutes() []gwRoute {
 		r("POST", "/api/gw/api-keys", h.createAPIKey),
 		r("DELETE", "/api/gw/api-keys/{}", h.revokeAPIKey),
 	}
-	return append(routes, h.rbacRoutes(r)...)
+	routes = append(routes, h.rbacRoutes(r)...)
+	return append(routes, h.orgRoutes(r)...)
 }
 
 // serveGW dispatches the routes the gateway serves itself (/api/gw/* and

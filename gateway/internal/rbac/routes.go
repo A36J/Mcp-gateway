@@ -92,8 +92,10 @@ var table = []rule{
 	{prefix: "/api/webhooks", res: "Settings"},
 	{prefix: "/api/branding", res: "Settings"},
 
-	// Legacy aliases of the enterprise user and RBAC API.
+	// Legacy aliases of the enterprise user, team and RBAC API.
 	{prefix: "/api/users", res: "Users"},
+	{prefix: "/api/teams", res: "Teams"},
+	{prefix: "/api/customers", res: "Customers"},
 	{prefix: "/api/roles", res: "RBAC"},
 	{prefix: "/api/resources", exact: true, res: "RBAC"},
 	{prefix: "/api/operations", exact: true, res: "RBAC"},

@@ -155,6 +155,21 @@ compare() { # mode
 	expect "signed-in /api/config" 200 "$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" "$base/api/config")"
 	expect "signed-in governance routes exist" 200 "$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" "$base/api/governance/virtual-keys")"
 	expect "cookie write without Origin refused" 403 "$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" -X POST -H 'Content-Type: application/json' -d '{}' "$base/api/governance/teams")"
+	# Org hierarchy on upstream's real tables: a team linked to a customer
+	# through the gateway shows up under the customer, and deleting the team
+	# through upstream's route removes the gateway's link.
+	local w=(-s -b "$jar" -H "Origin: $base" -H 'Content-Type: application/json')
+	local cid tid buid
+	cid="$(curl "${w[@]}" -d '{"name":"smoke-customer"}' "$base/api/governance/customers" | jq -r '.customer.id // .id')"
+	tid="$(curl "${w[@]}" -d '{"name":"smoke-team"}' "$base/api/governance/teams" | jq -r '.team.id // .id')"
+	buid="$(curl "${w[@]}" -d '{"name":"smoke-unit"}' "$base/api/governance/business-units" | jq -r '.id')"
+	expect "link team to customer" 200 "$(curl "${w[@]}" -o /dev/null -w '%{http_code}' -d "{\"customer_id\":\"$cid\"}" "$base/api/governance/teams/$tid/customers")"
+	expect "link business unit to customer" 200 "$(curl "${w[@]}" -o /dev/null -w '%{http_code}' -d "{\"customer_id\":\"$cid\"}" "$base/api/governance/business-units/$buid/customers")"
+	expect "customer lists the team" 1 "$(curl "${w[@]}" "$base/api/governance/customers/$cid/teams" | jq '.teams | length')"
+	expect "upstream team carries the first customer" "$cid" "$(curl "${w[@]}" "$base/api/governance/teams/$tid" | jq -r '.team.customer_id')"
+	expect "delete team through upstream" 200 "$(curl "${w[@]}" -o /dev/null -w '%{http_code}' -X DELETE "$base/api/governance/teams/$tid")"
+	expect "team link removed with the team" 0 "$(curl "${w[@]}" "$base/api/governance/customers/$cid/teams" | jq '.teams | length')"
+	expect "customer still lists the business unit" 1 "$(curl "${w[@]}" "$base/api/governance/customers/$cid/business-units" | jq '.business_units | length')"
 	expect "inference without credential (enforced by default)" 401 "$(curl -s -o /dev/null -w '%{http_code}' "$base/v1/models")"
 	expect "logout" 200 "$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" -H "Origin: $base" -X POST "$base/api/session/logout")"
 	expect "session gone after logout" 401 "$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" "$base/api/config")"
