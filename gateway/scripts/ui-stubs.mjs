@@ -12,12 +12,30 @@
 //
 // Files that are already implemented are never overwritten. Stubs are marked
 // with STUB_MARKER, so "stub vs implemented" can be listed with grep.
+//
+// Barrels (modules that only re-export relative paths, like lib/index.ts)
+// are copied verbatim instead, marked with BARREL_MARKER: their relative
+// paths then resolve inside gateway/ui, so importing the barrel reaches the
+// gateway's own modules. A stub re-exporting the fallback barrel would hand
+// out the fallback implementations even where the gateway has its own.
 
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const STUB_MARKER = "gateway-ui-stub";
+const BARREL_MARKER = "gateway-ui-barrel";
+const barrelHeader = `// ${BARREL_MARKER}: copied from upstream's fallback so its relative paths resolve to gateway/ui. Regenerate with gateway/scripts/ui-stubs.mjs.\n`;
+
+function stripComments(source) {
+	return source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`])\/\/.*$/gm, "$1");
+}
+
+// isBarrel reports whether a module only re-exports relative paths.
+function isBarrel(source) {
+	const rest = stripComments(source).replace(/export\s+(type\s+)?(\*|\{[\s\S]*?\})\s+from\s+["']\.{1,2}\/[^"']*["'];?/g, "");
+	return rest.trim() === "" && /from\s+["']\./.test(source);
+}
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..", "..");
 const fallbackRoot = path.join(repoRoot, "ui", "app", "_fallbacks", "enterprise");
@@ -50,15 +68,30 @@ function stubFor(relPath, source) {
 }
 
 const missing = [];
+const drifted = [];
 let written = 0;
 for (const file of walk(fallbackRoot)) {
 	const rel = path.relative(fallbackRoot, file);
 	const dest = path.join(gatewayUiRoot, rel);
-	if (fs.existsSync(dest)) continue;
+	const source = fs.readFileSync(file, "utf8");
+	const barrel = isBarrel(source);
+	if (fs.existsSync(dest)) {
+		const current = fs.readFileSync(dest, "utf8");
+		// A barrel must be the verbatim copy; a stub of a barrel or a stale
+		// copy is regenerated. Hand-written barrels (no marker) are kept.
+		const wanted = barrelHeader + source;
+		const generated = current.includes(STUB_MARKER) || current.includes(BARREL_MARKER);
+		if (!barrel || !generated || current === wanted) continue;
+		drifted.push(rel);
+		if (checkOnly) continue;
+		fs.writeFileSync(dest, wanted);
+		written++;
+		continue;
+	}
 	missing.push(rel);
 	if (checkOnly) continue;
 	fs.mkdirSync(path.dirname(dest), { recursive: true });
-	fs.writeFileSync(dest, stubFor(rel, fs.readFileSync(file, "utf8")));
+	fs.writeFileSync(dest, barrel ? barrelHeader + source : stubFor(rel, source));
 	written++;
 }
 
@@ -66,7 +99,8 @@ for (const file of walk(fallbackRoot)) {
 const stale = [];
 for (const file of fs.existsSync(gatewayUiRoot) ? walk(gatewayUiRoot) : []) {
 	const rel = path.relative(gatewayUiRoot, file);
-	if (!fs.existsSync(path.join(fallbackRoot, rel)) && fs.readFileSync(file, "utf8").includes(STUB_MARKER)) stale.push(rel);
+	const body = fs.readFileSync(file, "utf8");
+	if (!fs.existsSync(path.join(fallbackRoot, rel)) && (body.includes(STUB_MARKER) || body.includes(BARREL_MARKER))) stale.push(rel);
 }
 if (stale.length > 0) {
 	console.error(`gateway/ui has ${stale.length} stub(s) for modules upstream no longer has; delete them:`);
@@ -75,13 +109,19 @@ if (stale.length > 0) {
 }
 
 if (checkOnly) {
+	if (drifted.length > 0) {
+		console.error(`gateway/ui has ${drifted.length} barrel(s) out of step with upstream's:`);
+		for (const rel of drifted) console.error("  " + rel);
+		console.error("Run: node gateway/scripts/ui-stubs.mjs");
+		process.exitCode = 1;
+	}
 	if (missing.length > 0) {
 		console.error(`gateway/ui is missing ${missing.length} module(s) that upstream's UI expects:`);
 		for (const rel of missing) console.error("  " + rel);
 		console.error("Run: node gateway/scripts/ui-stubs.mjs");
 		process.exit(1);
 	}
-	console.log("gateway/ui covers every upstream enterprise UI module.");
+	if (!process.exitCode) console.log("gateway/ui covers every upstream enterprise UI module.");
 } else {
 	console.log(`wrote ${written} stub(s) into gateway/ui`);
 }

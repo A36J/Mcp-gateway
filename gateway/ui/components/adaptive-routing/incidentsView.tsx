@@ -1,3 +1,2 @@
-// gateway-ui-stub: re-exports the upstream fallback until the gateway implements this module.
-export * from "@/app/_fallbacks/enterprise/components/adaptive-routing/incidentsView";
-export { default } from "@/app/_fallbacks/enterprise/components/adaptive-routing/incidentsView";
+// gateway-ui-barrel: copied from upstream's fallback so its relative paths resolve to gateway/ui. Regenerate with gateway/scripts/ui-stubs.mjs.
+export { default } from "./adaptiveRoutingView";

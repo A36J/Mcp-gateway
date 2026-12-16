@@ -38,7 +38,9 @@ var table = []rule{
 	{prefix: "/api/governance/users/me", exact: true, res: Self, op: "View"},
 	{prefix: "/api/oauth/per-user/", res: Self},
 	{prefix: "/api/oauth2/consent", res: Self},
-	{prefix: "/api/oauth2/sessions", res: Self},
+	// Upstream doesn't filter OAuth2 grants by caller, so until DAC scopes
+	// them to the caller's own grants they need an admin-only permission.
+	{prefix: "/api/oauth2/sessions", res: "UserProvisioning"},
 	{prefix: "/api/gw/me", exact: true, res: Self, op: "View"},
 	{prefix: "/api/users/me/", res: Self, op: "View"}, // legacy alias of /api/governance/users/me/
 	{prefix: "/api/gw/api-keys", res: Self},
