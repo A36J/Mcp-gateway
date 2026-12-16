@@ -4,6 +4,50 @@ Newest entry first. Each agent adds an entry before it stops.
 
 ---
 
+## 2026-12-16: agent session 1, update 9 (P1 reviewed and fixed; RBAC enforced)
+
+**On `claude/gateway-fork`, `c0bdd7e11`.** Resumed by the scheduled wake-up.
+
+- **P2a part 2 (`f144e0f54`):** `rbac.Checker` (per-role cache, scope with
+  per-resource overrides), the G-6 guard (`CheckGrant`, `CheckAssign`,
+  `ScopeWithin`), the `gw_role_dac_overrides` table (`gw_0004`).
+- **`8e7a4a89a`:** gofmt, and CI now fails on unformatted Go.
+- **P2a part 3 (`5882b3c03`):** every authenticated `/api` (and `/v1/mcp`)
+  request is checked against the route table.
+  - Unclassified routes are refused with 403.
+  - A user with no role gets 403 (`/api/gw/me` still answers, so the
+    dashboard can explain why).
+  - The break-glass admin is unrestricted.
+  - `admin.go` now checks permissions, not the role name.
+  - `/api/gw/users` honours the Users scope; until the org tables exist,
+    anything below all-data shows only the caller.
+- **P1 review fixes (`c0bdd7e11`):** every bug and risk from the review
+  was fixed and tested:
+  - login CSRF (a state cookie), concurrent refresh with rotation
+  - foreign JWTs pass through to upstream
+  - virtual-key headers match upstream
+  - sessions are revoked when a role is removed
+  - email linking only through the `email` claim
+  - the flow-store cap and the login rate limit
+  - realtime and `/gateway/` routes go to upstream
+  - refresh works without an `id_token`
+  - savepoint notices, the bearer-cache provider check, and the MCP retry cap
+
+  The smoke test passes on SQLite and Postgres. `go test -race` passes,
+  including against Postgres.
+
+**Still open from the review (nits, deliberately deferred):**
+- `UserIDClaim` is ignored (`sub` is always used).
+- No `azp` check on ID tokens whose `aud` has several values.
+- No `__Host-` cookie prefix (it would break base-path deployments).
+- No end-session at the IdP on logout (listed in P1 follow-ups).
+
+**Next:** the role and permission endpoints with the guard
+(`/api/governance/rbac/*`, `/api/governance/users/me/permissions`). Then
+the org tables and DAC, as in the plan checklist.
+
+---
+
 ## 2026-12-16: agent session 1, update 8 (P1 verified end to end with Keycloak)
 
 **On `claude/gateway-fork`, `d7e71dc25`.** Since update 7:
