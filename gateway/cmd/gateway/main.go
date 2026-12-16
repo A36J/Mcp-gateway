@@ -22,10 +22,10 @@ import (
 
 	_ "go.uber.org/automaxprocs" // set GOMAXPROCS from container cgroup limits
 
-	core "github.com/maximhq/bifrost/core"
-	schemas "github.com/maximhq/bifrost/core/schemas"
 	"github.com/A36J/Mcp-gateway/gateway/internal/brand"
 	"github.com/A36J/Mcp-gateway/gateway/internal/gwauth"
+	core "github.com/maximhq/bifrost/core"
+	schemas "github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/profiling"

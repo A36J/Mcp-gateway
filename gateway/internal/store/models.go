@@ -59,17 +59,17 @@ func (MappingRule) TableName() string { return "gw_idp_mapping_rules" }
 
 // User is a person (or service account) known to the gateway.
 type User struct {
-	ID                    string  `gorm:"primaryKey;type:varchar(64)"`
-	Email                 string  `gorm:"type:varchar(320);not null;uniqueIndex:idx_gw_users_email"` // stored lower-cased
-	Name                  string  `gorm:"type:varchar(255)"`
-	RoleID                *uint   `gorm:"index:idx_gw_users_role"`
-	RoleSource            string  `gorm:"type:varchar(16);not null;default:'manual'"` // idp | manual
-	Status                string  `gorm:"type:varchar(16);not null;default:'active'"` // active | disabled
-	IsServiceAccount      bool    `gorm:"not null;default:false"`
-	IsLocalAdmin          bool    `gorm:"not null;default:false"`
+	ID               string `gorm:"primaryKey;type:varchar(64)"`
+	Email            string `gorm:"type:varchar(320);not null;uniqueIndex:idx_gw_users_email"` // stored lower-cased
+	Name             string `gorm:"type:varchar(255)"`
+	RoleID           *uint  `gorm:"index:idx_gw_users_role"`
+	RoleSource       string `gorm:"type:varchar(16);not null;default:'manual'"` // idp | manual
+	Status           string `gorm:"type:varchar(16);not null;default:'active'"` // active | disabled
+	IsServiceAccount bool   `gorm:"not null;default:false"`
+	IsLocalAdmin     bool   `gorm:"not null;default:false"`
 	// PasswordHash is set only for the break-glass local admin
 	// (framework/encrypt.Hash: bcrypt, or PBKDF2 in FIPS mode).
-	PasswordHash string `gorm:"type:text"`
+	PasswordHash          string `gorm:"type:text"`
 	DisableContentLogging *bool
 	LastLoginAt           *time.Time
 	CreatedBy             *string `gorm:"type:varchar(64)"`
@@ -95,7 +95,7 @@ func (UserIdentity) TableName() string { return "gw_user_identities" }
 type UserAttributes struct {
 	UserID      string `gorm:"primaryKey;type:varchar(64)"`
 	ProviderID  string `gorm:"primaryKey;type:varchar(64)"`
-	Attributes  string `gorm:"type:text;not null"` // JSON object
+	Attributes  string `gorm:"type:text;not null"`        // JSON object
 	UpdatedFrom string `gorm:"type:varchar(16);not null"` // signin | refresh | reconcile
 	UpdatedAt   time.Time
 }
@@ -161,11 +161,11 @@ func (Permission) TableName() string { return "gw_permissions" }
 type Role struct {
 	// ID is an integer because upstream type-asserts the request's role id
 	// (BifrostContextKeyUserRoleID) as uint.
-	ID          uint   `gorm:"primaryKey;autoIncrement"`
-	Name        string `gorm:"type:varchar(255);not null;uniqueIndex:idx_gw_roles_name"`
-	Description string `gorm:"type:text"`
-	IsSystem    bool   `gorm:"not null;default:false"`
-	DAC         string `gorm:"type:varchar(32);not null;default:'own-data'"`
+	ID          uint    `gorm:"primaryKey;autoIncrement"`
+	Name        string  `gorm:"type:varchar(255);not null;uniqueIndex:idx_gw_roles_name"`
+	Description string  `gorm:"type:text"`
+	IsSystem    bool    `gorm:"not null;default:false"`
+	DAC         string  `gorm:"type:varchar(32);not null;default:'own-data'"`
 	CreatedBy   *string `gorm:"type:varchar(64)"`
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
@@ -207,4 +207,3 @@ type RoleDACOverride struct {
 }
 
 func (RoleDACOverride) TableName() string { return "gw_role_dac_overrides" }
-

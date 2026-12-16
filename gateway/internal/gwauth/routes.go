@@ -34,12 +34,12 @@ func (h *Handler) registerRoutes() {
 		"POST /api/session/logout":         h.logout,
 		"POST /api/session/setup":          gone,
 		// SSO (paths the enterprise dashboard uses).
-		"GET /api/scim/oauth/config":    h.ssoConfig,
-		"GET " + loginPath:              h.ssoLogin,
-		"GET " + callbackPath:           h.ssoCallback,
-		"POST /api/scim/oauth/refresh":  h.refresh,
-		"POST /api/scim/oauth/logout":   h.logout,
-		"GET /api/gw/me":                h.me,
+		"GET /api/scim/oauth/config":   h.ssoConfig,
+		"GET " + loginPath:             h.ssoLogin,
+		"GET " + callbackPath:          h.ssoCallback,
+		"POST /api/scim/oauth/refresh": h.refresh,
+		"POST /api/scim/oauth/logout":  h.logout,
+		"GET /api/gw/me":               h.me,
 	}
 }
 

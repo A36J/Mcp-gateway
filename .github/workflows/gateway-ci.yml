@@ -70,8 +70,8 @@ jobs:
           cd transports/bifrost-http && CGO_ENABLED=1 go build -tags sqlite_static -o ../../tmp/upstream .
       - name: Build the gateway binary with its own dashboard (type-checked)
         run: gateway/scripts/build.sh tmp/gateway
-      - name: Vet and test the gateway module
-        run: cd gateway && GOWORK=off go vet ./... && GOWORK=off go test ./...
+      - name: Format-check, vet and test the gateway module
+        run: cd gateway && test -z "$(gofmt -l .)" && GOWORK=off go vet ./... && GOWORK=off go test ./...
       - name: Smoke test both binaries (SQLite and Postgres)
         env:
           SMOKE_POSTGRES_DSN: "host=127.0.0.1 port=5432 user=postgres password=postgres sslmode=disable"

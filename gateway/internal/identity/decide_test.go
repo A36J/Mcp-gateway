@@ -53,8 +53,8 @@ func TestMatches(t *testing.T) {
 	}{
 		{OpEquals, "Engineering", true, "Engineering", true},
 		{OpEquals, "engineering", true, "Engineering", false}, // exact
-		{OpEquals, []any{"a", "b"}, true, "b", true},           // list membership
-		{OpContains, "b", true, "b", false},                    // contains needs a list
+		{OpEquals, []any{"a", "b"}, true, "b", true},          // list membership
+		{OpContains, "b", true, "b", false},                   // contains needs a list
 		{OpContains, []any{"a", "b"}, true, "b", true},
 		{OpAny, "x", true, "", true},
 		{OpAny, "", true, "", false}, // present but empty

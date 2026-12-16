@@ -63,7 +63,7 @@ type Handler struct {
 	Inference *Classifier
 	// TempTokens validates upstream temp tokens; nil disables them.
 	TempTokens TempTokens
-	Hooks     []Hook
+	Hooks      []Hook
 
 	routes map[string]fasthttp.RequestHandler
 	flows  *flowStore

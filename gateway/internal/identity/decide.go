@@ -102,10 +102,10 @@ const (
 
 // Refusal reasons, stable strings for notifications and audit.
 const (
-	ReasonNoRoleAttribute = "no_role_attribute"  // nothing the role rules read is in the token or memory
-	ReasonNoMatchingRole  = "no_matching_role"   // a role attribute is present but matches no rule
-	ReasonUnknownRole     = "unknown_role"       // a rule matched but names a role that doesn't exist
-	ReasonNoRole          = "no_role"            // no rules, no usable role claim, and no current role
+	ReasonNoRoleAttribute = "no_role_attribute" // nothing the role rules read is in the token or memory
+	ReasonNoMatchingRole  = "no_matching_role"  // a role attribute is present but matches no rule
+	ReasonUnknownRole     = "unknown_role"      // a rule matched but names a role that doesn't exist
+	ReasonNoRole          = "no_role"           // no rules, no usable role claim, and no current role
 )
 
 // Decision is the result of applying the mapping rules to one sign-in.
@@ -113,7 +113,7 @@ type Decision struct {
 	Outcome    Outcome
 	Reason     string // set when Outcome is Refused
 	RoleChange RoleChange
-	RoleID     uint   // the role the user holds after this sign-in (0 when removed or none)
+	RoleID     uint // the role the user holds after this sign-in (0 when removed or none)
 	// ApplyToken is false when nothing about the user may change: the token
 	// is not applied, memory is not updated and memberships stay as they are.
 	ApplyToken bool
