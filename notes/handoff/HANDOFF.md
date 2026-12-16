@@ -4,6 +4,63 @@ Newest entry first. Each agent adds an entry before it stops.
 
 ---
 
+## 2026-12-16: agent session 1, update 12 (P2a reviewed and done; P3 collector in; P2b designed)
+
+**On `claude/gateway-fork`, `f8f4eda99`.** This resumed after the second
+usage-limit reset.
+
+- **P3:** the audit core (`16fe3c809`) and the collector (`03f0a049c`).
+  - Every authenticated management request is recorded after it runs: one
+    event per `RecordAuditChange` (upstream's and ours), or one derived
+    from the route.
+  - Reads are recorded only for export or disclosure, unless
+    `include_reads` is set.
+  - Escalations are recorded as `<action>.refused` at high severity.
+    Sign-ins (success and refusal) and sign-outs are recorded too.
+  - `Install` reads config.json's `audit_logs`, refuses bad keys, records
+    the boot evidence and the config-file sections applied at startup, and
+    runs retention.
+- **P2a review fixes (`f8f4eda99`):**
+  - **B1:** a user-named resource like "search-bot" no longer turns a
+    write into a read.
+  - **B2:** Self routes are own-data unless the caller holds MCPGateway.
+  - **B3–B7:** model-config targets, user-teams replace, team customer
+    move, API-key DAC, view-as re-check.
+  - **R1–R4:** view-as never widens, role mapping rules go through G-6, no
+    self-membership changes, only the break-glass password session is
+    unrestricted.
+  - New roles now default to own-data. **P2a is done.**
+- **Open items from the P2a review:**
+  - R5: storehooks safety net on owner columns.
+  - R6: DAC epoch bumps fire inside upstream transactions, before commit,
+    so a stale cache is possible for up to the 60 s TTL.
+  - R7: view-as updates the whole session (every tab), not a separate
+    session row.
+  - R8: the dashboard WebSocket has no DAC.
+  - Nits:
+    - member lists don't filter by visible users;
+    - the model-config and MCP OAuth predicates use the route's scope, not
+      the table's;
+    - `CustomerDeleted` doesn't reload upstream teams;
+    - every sign-in bumps the DAC epoch;
+    - `RbacProvider` doesn't refetch after a sign-out and sign-in in the
+      same tab;
+    - `RoleEditor` saves with two PUTs.
+
+  R9 is moot: team names are unique upstream.
+- **P2b is designed** in `research/10-access-profiles-integration.md`,
+  decision 18. It swaps in a wrapper governance store after Bootstrap and
+  stores instance limits as upstream rows. Its "Priya" fixture was written
+  by the subagent from the spec, because the notes had no written
+  scenarios.
+- **Environment:** Postgres stops when the container restarts. Run
+  `service postgresql start` before the smoke test or the Postgres tests.
+
+**Next:** the P3 API and UI, then the P3 review, then P2b following the
+step list in note 10.
+
+---
+
 ## 2026-12-16: agent session 1, update 11 (DAC, view-as and P2a views done; P2a review running)
 
 **On `claude/gateway-fork`, `586285c78`.**

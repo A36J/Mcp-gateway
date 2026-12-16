@@ -17,7 +17,7 @@ ask a fresh Opus subagent and follow it (decision 13).
 - [x] P0 verify: both binaries start, same responses, UI loads; reviewed, fixes in `fbb8e6749`
 - [x] P1 identity (steps 1–5 + verify; rebrand done). Reviewed; fixes in `c0bdd7e11`
 - [ ] P1 follow-ups: CSP `connect-src` for the dashboard's outbound calls (getbifrost.ai, jsdelivr); tailor the setup checklist (dashboard auth, SCIM items); IdP end-session on logout
-- [ ] P2a org hierarchy, RBAC, DAC (steps 1–6 + verify)
+- [x] P2a org hierarchy, RBAC, DAC (steps 1–6 + verify). Reviewed; fixes in `f8f4eda99`
   - [x] route table (`8cc055b4d`), checker + G-6 guard + DAC overrides (`f144e0f54`), RBAC enforced on every authenticated `/api` request (`5882b3c03`)
   - [x] role/permission endpoints with the guard (`8f87d5b56`)
   - [x] org tables + upstream-compatible routes (`27f9664b0`); `GrantSink` for IdP team/BU mappings (`dd55274c8`); dashboard RbacProvider + barrel fix (`9b64dfc89`)
@@ -26,9 +26,11 @@ ask a fresh Opus subagent and follow it (decision 13).
   - [x] UI: users, business units, roles views (`586285c78`)
   - [ ] DAC census test (09 §9.1: every ScopedDB table is in the predicate map); tailor the setup checklist
   - [x] DAC matrix test (store level, SQLite + Postgres); Playwright Admin vs Viewer, live DAC on Postgres
-  - [ ] P2a review subagent: findings fixed
-- [ ] P2b access profiles (steps 1–4 + verify)
+  - [x] P2a review subagent: findings fixed (`f8f4eda99`); open items in handoff update 12
+- [ ] P2b access profiles (steps 1–4 + verify): design `research/10-access-profiles-integration.md` (decision 18), 14-step list there
 - [ ] P3 audit (steps 1–4 + verify)
+  - [x] recorder, keys, chain, diff (`16fe3c809`); collector, auth events, our change records (`03f0a049c`)
+  - [ ] API (list, filterdata, export, detail, verify, chain verify), DAC on initiator, omit_ip, UI view, review
 - [ ] P4 regex guardrails (steps 1–4 + verify; plugin built on the `Evaluator` interface, see 07 §9)
 - [ ] P4b custom code guardrails: `webhook` profiles + `guardrail.v1` (`research/07-custom-guardrails.md` §9)
 
