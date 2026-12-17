@@ -482,6 +482,11 @@ type userProfileView struct {
 	Sources          []string          `json:"sources"`
 	VirtualKeyIDs    []string          `json:"virtual_key_ids"`
 	VirtualKeyValues map[string]string `json:"virtual_key_values"`
+	Budgets          any               `json:"budgets"`
+	RateLimit        any               `json:"rate_limit,omitempty"`
+	Providers        any               `json:"providers,omitempty"`
+	CreatedAt        time.Time         `json:"created_at"`
+	UpdatedAt        time.Time         `json:"updated_at"`
 }
 
 func (h *Handler) userProfiles(ctx *fasthttp.RequestCtx, p *Principal, params []string) {
@@ -496,6 +501,10 @@ func (h *Handler) userProfiles(ctx *fasthttp.RequestCtx, p *Principal, params []
 	if keys == nil {
 		keys = []string{}
 	}
+	limits := map[uint]map[string]any{}
+	for _, l := range h.ProfileLimits(context.Background(), store.HolderUser, uid) {
+		limits[l["instance_id"].(uint)] = l
+	}
 	out := []userProfileView{}
 	for _, in := range insts {
 		prof, err := h.Profiles.Get(context.Background(), in.ProfileID)
@@ -509,7 +518,9 @@ func (h *Handler) userProfiles(ctx *fasthttp.RequestCtx, p *Principal, params []
 		}
 		out = append(out, userProfileView{ID: in.ID, UserID: uid, ParentProfileID: &pid, Name: prof.Name,
 			IsActive: in.IsActive && prof.IsActive, ExpiresAt: in.ExpiresAt, ProfileVersion: in.ProfileVersion,
-			Sources: srcs, VirtualKeyIDs: keys, VirtualKeyValues: map[string]string{}})
+			Sources: srcs, VirtualKeyIDs: keys, VirtualKeyValues: map[string]string{},
+			Budgets: limits[in.ID]["budgets"], RateLimit: limits[in.ID]["rate_limit"], Providers: limits[in.ID]["providers"],
+			CreatedAt: in.CreatedAt, UpdatedAt: in.UpdatedAt})
 	}
 	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"access_profiles": out})
 }
@@ -755,7 +766,11 @@ func (h *Handler) lineLimits(ctx context.Context, row store.InstanceLimit, line 
 			"reset_duration": b.ResetDuration, "current_usage": 0.0}
 		if h.GovStore != nil && ids[b.ID] != "" {
 			if live := h.GovStore.LoadBudget(ctx, ids[b.ID]); live != nil {
-				m["current_usage"], m["last_reset"], m["max_limit"] = live.CurrentUsage, live.LastReset, live.EffectiveMaxLimit()
+				m["current_usage"], m["last_reset"] = live.CurrentUsage, live.LastReset
+				if live.HasActiveOverride() {
+					m["override_amount"], m["override_mode"] = live.OverrideAmount, live.OverrideMode
+					m["override_cycles_remaining"] = live.OverrideCyclesRemaining
+				}
 			}
 		}
 		budgets = append(budgets, m)
