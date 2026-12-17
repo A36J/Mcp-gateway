@@ -29,7 +29,8 @@ ask a fresh Opus subagent and follow it (decision 13).
   - [x] P2a review subagent: findings fixed (`f8f4eda99`); open items in handoff update 12
 - [ ] P2b access profiles (steps 1–4 + verify): design `research/10-access-profiles-integration.md` (decision 18), 14-step list there
   - [x] step 1 tables, step 3 materializer (`4fd06c48c`)
-  - [ ] steps 2/4 snapshot + wrapper store (drafted, uncommitted), 5–14
+  - [x] steps 2–13: store, swap, service (`b75eb22b8`), API + e2e (`9b8b1688f`), resolvers/guards (`ebe3e499a`), roles + IdP (`fbac5e32a`), managed keys (`5cc2b2a91`), overrides/rotation/config file (`bd787176d`), UI (`7d7749277`)
+  - [ ] step 14 review subagent and fixes
 - [x] P3 audit (steps 1–4 + verify). Reviewed; fixes in `c48092d21`
   - [x] recorder, keys, chain, diff (`16fe3c809`); collector, auth events, our change records (`03f0a049c`)
   - [x] API (list, filterdata, export, detail, verify, chain verify), DAC on initiator, omit_ip, UI view (`d101cfc04`), review fixes (`c48092d21`)

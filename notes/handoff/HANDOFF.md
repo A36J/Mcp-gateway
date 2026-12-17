@@ -4,6 +4,50 @@ Newest entry first. Each agent adds an entry before it stops.
 
 ---
 
+## 2026-12-17: agent session 1, update 14 (P2b built; review running)
+
+**On `claude/gateway-fork`, `7d7749277`.** The container restarted on
+16–17 Dec: the uncommitted work survived, but Postgres had to be started
+again.
+
+- **P2b steps 2–13 are done.** Commits `b75eb22b8` → `7d7749277`.
+  - **Wrapper store.** `profiles.Store` (note 10 §3) is swapped in after
+    Bootstrap. Routing's old instance is cleaned up before
+    `ReloadPlugin`, because its live tables have fixed names too.
+  - **API.** Profiles, users and groups. Role defaults and IdP grants
+    (rule kind `access_profile`).
+  - **Managed keys.** Minted on a user's first copy and dropped when the
+    last copy goes. They are locked, and `CreateStandalone` applies.
+  - **Read side.** Quota, batch and entity resolvers; model-config labels
+    and the guard on profile-owned model configs.
+  - **Limits and schedules.** Per-user budget overrides; scheduled
+    rotation through upstream's `VirtualKeyRotator`.
+  - **Config file.** config.json `access_profile` on teams and customers.
+  - **Dashboard.** The profile view; the key-sheet hooks; the group
+    profile picker.
+- **Verified live** on Postgres with a mock OpenAI (`scratchpad/mock`).
+  The scripts are `scratchpad/ap-e2e.sh`, `ap-e2e2.sh` and `ap-keys.sh`.
+  - The profile's rate limit refuses the third request, naming the
+    profile, and the budget is charged.
+  - The team copy is charged once per request, and not for the refused
+    one. `reset_usage` clears usage.
+  - Models outside the profile get 403.
+  - Managed keys are minted and locked, and they stop working (401)
+    after detach.
+- **Known limits, accepted for v1:**
+  - Routing exclusion checks every personal copy's provider lines, not
+    just the payer's.
+  - Batch settlement charges every copy's matching lines (D4).
+  - The relay/endpoint usage sweeper may still hold the old plugin's
+    reporter. Check this in review.
+  - Lists show each entity's own limits; only the entity sheet shows the
+    profile's.
+  - Profiles have no per-model lines.
+
+**Next:** apply the P2b review's findings, then P4 (regex guardrails).
+
+---
+
 ## 2026-12-16: agent session 1, update 13 (P3 done; P2b started)
 
 **On `claude/gateway-fork`, `c48092d21`.**
