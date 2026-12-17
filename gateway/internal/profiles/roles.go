@@ -200,8 +200,9 @@ func (g *Grants) ApplyGrants(ctx context.Context, tx *gorm.DB, userID string, d 
 		}
 		chs = append(chs, ch)
 	}
+	// Appended, not overwritten: two sign-ins of one user can overlap.
 	g.mu.Lock()
-	g.pending[userID] = chs
+	g.pending[userID] = append(g.pending[userID], chs...)
 	g.mu.Unlock()
 	return nil
 }
@@ -213,6 +214,20 @@ func (g *Grants) Committed(ctx context.Context, userID string) {
 	chs := g.pending[userID]
 	delete(g.pending, userID)
 	g.mu.Unlock()
+	// Also reload every line of the user's copies as committed now: an
+	// overlapping sign-in may have taken this one's changes before they
+	// were committed, and reloading committed rows is idempotent.
+	chs = append(chs, g.Svc.userLines(ctx, userID))
 	_ = g.Svc.Commit(ctx, chs...)
 	g.Svc.syncAll(ctx, []string{userID})
+}
+
+// userLines is a change reloading every model config of a user's copies.
+func (s *Service) userLines(ctx context.Context, userID string) *Changed {
+	ch := &Changed{}
+	s.db(ctx).Model(&store.InstanceLimit{}).
+		Joins("JOIN gw_profile_instances i ON i.id = gw_instance_limits.instance_id").
+		Where("i.holder_kind = ? AND i.holder_id = ?", store.HolderUser, userID).
+		Pluck("gw_instance_limits.model_config_id", &ch.Reload)
+	return ch
 }

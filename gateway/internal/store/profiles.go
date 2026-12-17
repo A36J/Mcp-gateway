@@ -39,7 +39,7 @@ type AccessProfile struct {
 	NextRotationAt        *time.Time
 	LastRotationAt        *time.Time
 	Spec                  string `gorm:"type:text;not null"` // JSON: the definition (profiles.Spec)
-	CreatedBy             string `gorm:"type:varchar(64)"`
+	CreatedBy             string `gorm:"type:varchar(320)"` // an email (up to 320 characters) or a user ID
 	CreatedAt             time.Time
 	UpdatedAt             time.Time
 }

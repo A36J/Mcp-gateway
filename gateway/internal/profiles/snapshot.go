@@ -40,6 +40,9 @@ type ProfileInfo struct {
 	Name              string
 	Active            bool
 	AllowAllProviders bool
+	// DisableContentLogging: the profile's content-logging choice, nil to
+	// inherit. It reaches copies at once (a logging switch, not access).
+	DisableContentLogging *bool
 }
 
 // Instance is one holder's copy.
@@ -84,15 +87,28 @@ func (s *Snapshot) Usable(in *Instance, now time.Time) bool {
 	return p != nil && p.Active && in.Active && (in.ExpiresAt == nil || in.ExpiresAt.After(now))
 }
 
-const snapshotTTL = 30 * time.Second
+const (
+	snapshotTTL = 30 * time.Second
+	// commitGrace: a bump fires from GORM callbacks, which run inside a
+	// transaction before it commits, so a rebuild racing the commit can
+	// read the old rows. A second bump this long after the first makes
+	// the next request rebuild from committed data.
+	commitGrace = 2 * time.Second
+	// buildBackoff: after a failed rebuild, requests keep the previous
+	// snapshot this long instead of each retrying against the database.
+	buildBackoff = 5 * time.Second
+)
 
 // Index builds and caches snapshots.
 type Index struct {
 	DB *gorm.DB
 
-	epoch atomic.Uint64
-	mu    sync.Mutex
-	cur   atomic.Pointer[indexed]
+	epoch      atomic.Uint64
+	mu         sync.Mutex
+	cur        atomic.Pointer[indexed]
+	lateBump   atomic.Bool  // a delayed bump is pending
+	failedAt   atomic.Int64 // unix nanos of the last failed build
+	refreshing atomic.Bool  // a background TTL refresh is running
 }
 
 type indexed struct {
@@ -100,24 +116,49 @@ type indexed struct {
 	epoch uint64
 }
 
-// Bump marks the snapshot stale.
-func (x *Index) Bump() { x.epoch.Add(1) }
+// Bump marks the snapshot stale now and again after commitGrace.
+func (x *Index) Bump() {
+	x.epoch.Add(1)
+	if x.lateBump.CompareAndSwap(false, true) {
+		time.AfterFunc(commitGrace, func() {
+			x.lateBump.Store(false)
+			x.epoch.Add(1)
+		})
+	}
+}
 
-// Get returns a current snapshot, rebuilding a stale one. A rebuild that
-// fails keeps serving the previous snapshot.
+// Get returns a current snapshot. A write (epoch change) rebuilds before
+// answering; a snapshot that is merely old (TTL) is served while a
+// background rebuild refreshes it. A rebuild that fails keeps serving the
+// previous snapshot, and isn't retried for buildBackoff.
 func (x *Index) Get(ctx context.Context) *Snapshot {
 	ep := x.epoch.Load()
-	if c := x.cur.Load(); c != nil && c.epoch == ep && time.Since(c.snap.Built) < snapshotTTL {
+	c := x.cur.Load()
+	if c != nil && c.epoch == ep {
+		if time.Since(c.snap.Built) >= snapshotTTL && x.refreshing.CompareAndSwap(false, true) {
+			go func() {
+				defer x.refreshing.Store(false)
+				x.mu.Lock()
+				defer x.mu.Unlock()
+				if s, err := Build(context.Background(), x.DB); err == nil {
+					x.cur.CompareAndSwap(c, &indexed{snap: s, epoch: ep})
+				}
+			}()
+		}
+		return c.snap
+	}
+	if c != nil && time.Since(time.Unix(0, x.failedAt.Load())) < buildBackoff {
 		return c.snap
 	}
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	ep = x.epoch.Load()
-	if c := x.cur.Load(); c != nil && c.epoch == ep && time.Since(c.snap.Built) < snapshotTTL {
+	if c := x.cur.Load(); c != nil && c.epoch == ep {
 		return c.snap
 	}
 	s, err := Build(ctx, x.DB)
 	if err != nil {
+		x.failedAt.Store(time.Now().UnixNano())
 		if c := x.cur.Load(); c != nil {
 			return c.snap
 		}
@@ -139,11 +180,11 @@ func Build(ctx context.Context, db *gorm.DB) (*Snapshot, error) {
 	db = db.WithContext(ctx).Session(&gorm.Session{NewDB: true})
 	s := emptySnapshot()
 	var profiles []store.AccessProfile
-	if err := db.Select("id", "name", "is_active", "allow_all_providers").Find(&profiles).Error; err != nil {
+	if err := db.Select("id", "name", "is_active", "allow_all_providers", "disable_content_logging").Find(&profiles).Error; err != nil {
 		return nil, err
 	}
 	for _, p := range profiles {
-		s.Profiles[p.ID] = &ProfileInfo{ID: p.ID, Name: p.Name, Active: p.IsActive, AllowAllProviders: p.AllowAllProviders}
+		s.Profiles[p.ID] = &ProfileInfo{ID: p.ID, Name: p.Name, Active: p.IsActive, AllowAllProviders: p.AllowAllProviders, DisableContentLogging: p.DisableContentLogging}
 	}
 	var insts []store.ProfileInstance
 	if err := db.Find(&insts).Error; err != nil {

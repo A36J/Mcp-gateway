@@ -11,6 +11,7 @@ import (
 
 	"github.com/A36J/Mcp-gateway/gateway/internal/dac"
 	"github.com/A36J/Mcp-gateway/gateway/internal/profiles"
+	"github.com/A36J/Mcp-gateway/gateway/internal/rbac"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
@@ -296,6 +297,9 @@ func (h *Handler) deleteProfile(ctx *fasthttp.RequestCtx, _ *Principal, params [
 
 func (h *Handler) activateProfile(active bool) adminRoute {
 	return func(ctx *fasthttp.RequestCtx, p *Principal, params []string) {
+		if !requireAllData(ctx, p, "activating or deactivating a profile") {
+			return
+		}
 		before, ok := h.loadProfile(ctx, params[0])
 		if !ok {
 			return
@@ -414,7 +418,7 @@ func (h *Handler) profileAuditLogs(ctx *fasthttp.RequestCtx, _ *Principal, param
 		writeJSON(ctx, fasthttp.StatusOK, map[string]any{"audit_logs": []any{}, "total_count": 0})
 		return
 	}
-	q := scopeAudit(ctx, h.Audit.DB.Model(&store.AuditEvent{})).Where("event_name LIKE ?", "access\\_profile.%")
+	q := scopeAudit(ctx, h.Audit.DB.Model(&store.AuditEvent{})).Where("event_name LIKE ? ESCAPE '\\'", "access\\_profile.%")
 	if len(params) > 0 {
 		if _, ok := h.loadProfile(ctx, params[0]); !ok {
 			return
@@ -535,6 +539,9 @@ func (h *Handler) assignUserProfile(ctx *fasthttp.RequestCtx, p *Principal, para
 		ExpiresAt *time.Time `json:"expires_at"`
 	}
 	if !readJSON(ctx, &in) {
+		return
+	}
+	if h.refuseSelfGrant(ctx, p, "user.access_profile_assigned", store.HolderUser, uid) {
 		return
 	}
 	if !h.profileVisible(ctx, in.ProfileID) {
@@ -666,9 +673,12 @@ func (h *Handler) entityProfile(kind string) adminRoute {
 }
 
 func (h *Handler) attachEntityProfile(kind string) adminRoute {
-	return func(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+	return func(ctx *fasthttp.RequestCtx, p *Principal, params []string) {
 		if !h.groupVisible(ctx, kind, params[0]) {
 			sendError(ctx, fasthttp.StatusNotFound, "not found")
+			return
+		}
+		if h.refuseSelfGrant(ctx, p, kind+".access_profile_attached", kind, params[0]) {
 			return
 		}
 		var in struct {
@@ -791,7 +801,10 @@ func (h *Handler) lineLimits(ctx context.Context, row store.InstanceLimit, line 
 	return budgets, rl
 }
 
-func (h *Handler) attachProfileRoles(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+func (h *Handler) attachProfileRoles(ctx *fasthttp.RequestCtx, p *Principal, params []string) {
+	if !requireAllData(ctx, p, "attaching roles") {
+		return
+	}
 	row, ok := h.loadProfile(ctx, params[0])
 	if !ok {
 		return
@@ -814,7 +827,10 @@ func (h *Handler) attachProfileRoles(ctx *fasthttp.RequestCtx, _ *Principal, par
 	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"message": "Roles attached", "users_applied": n})
 }
 
-func (h *Handler) detachProfileRole(ctx *fasthttp.RequestCtx, _ *Principal, params []string) {
+func (h *Handler) detachProfileRole(ctx *fasthttp.RequestCtx, p *Principal, params []string) {
+	if !requireAllData(ctx, p, "detaching a role") {
+		return
+	}
 	row, ok := h.loadProfile(ctx, params[0])
 	if !ok {
 		return
@@ -847,6 +863,9 @@ func (h *Handler) overrideBudget(set bool) adminRoute {
 			sendError(ctx, fasthttp.StatusNotFound, "access profile not found")
 			return
 		}
+		if h.refuseSelfGrant(ctx, p, "budget.override_set", store.HolderUser, uid) {
+			return
+		}
 		var in struct {
 			Amount float64 `json:"amount"`
 			Mode   string  `json:"mode"`
@@ -874,4 +893,50 @@ func (h *Handler) overrideBudget(set bool) adminRoute {
 		lib.RecordAuditChange(ctx, name, "budget", b.ID, uid, nil, map[string]any{"amount": in.Amount, "mode": in.Mode, "cycles": in.Cycles, "profile_id": pid})
 		writeJSON(ctx, fasthttp.StatusOK, map[string]any{"budget": b, "effective_max_limit": b.EffectiveMaxLimit()})
 	}
+}
+
+// unrestricted reports whether the caller holds all-data scope on res
+// (ignoring the own-data narrowing of /me routes) or is the break-glass
+// admin. Only such callers may change their own access, or act on
+// holders and profiles beyond what they can see.
+func unrestricted(ctx *fasthttp.RequestCtx, p *Principal, res string) bool {
+	if p.IsLocalAdmin() {
+		return true
+	}
+	req := dacFrom(ctx)
+	return req == nil || req.Scope(res) == store.DACAll
+}
+
+// refuseSelfGrant refuses (decision 12, G-6) a scoped caller giving
+// themselves access or money: assigning a profile to themselves,
+// overriding their own budget, or attaching a profile to a group they
+// belong to.
+func (h *Handler) refuseSelfGrant(ctx *fasthttp.RequestCtx, p *Principal, action, kind, id string) bool {
+	if p == nil || unrestricted(ctx, p, "AccessProfiles") {
+		return false
+	}
+	self := false
+	switch kind {
+	case store.HolderUser:
+		self = id == p.User.ID
+	default:
+		if req := dacFrom(ctx); req != nil && req.Resolver != nil {
+			org := req.Resolver.Org(req.Ctx, p.User.ID)
+			self = slices.Contains(org.Teams, id) || slices.Contains(org.BusinessUnits, id) || slices.Contains(org.Customers, id)
+		}
+	}
+	if !self {
+		return false
+	}
+	return h.refuseEscalation(ctx, p, action, &rbac.EscalationError{WiderScope: []string{"AccessProfiles"}})
+}
+
+// requireAllData answers 403 unless the caller is unrestricted on
+// AccessProfiles: for writes that reach every holder of a profile.
+func requireAllData(ctx *fasthttp.RequestCtx, p *Principal, what string) bool {
+	if unrestricted(ctx, p, "AccessProfiles") {
+		return true
+	}
+	sendError(ctx, fasthttp.StatusForbidden, what+" reaches every holder of the profile and needs all-data scope on access profiles")
+	return false
 }

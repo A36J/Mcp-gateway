@@ -2,9 +2,14 @@ package profiles
 
 import (
 	"context"
+	"errors"
 
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 )
+
+// ErrKeyGone is what KeyMinter.Drop returns (wrapped) for a key already
+// deleted elsewhere; callers treat it as dropped.
+var ErrKeyGone = errors.New("virtual key not found")
 
 // KeyMinter creates and deletes a user's managed virtual keys in upstream's
 // store (the gateway layer implements it).
@@ -37,7 +42,7 @@ func (s *Service) SyncKeys(ctx context.Context, userID string) ([]string, error)
 		var names []string
 		for _, id := range keys {
 			name, err := s.Keys.Drop(ctx, id)
-			if err != nil {
+			if err != nil && !errors.Is(err, ErrKeyGone) {
 				return names, err
 			}
 			s.db(ctx).Where("virtual_key_id = ?", id).Delete(&store.VirtualKeyUser{})

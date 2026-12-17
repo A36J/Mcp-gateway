@@ -77,6 +77,11 @@ type Spec struct {
 	MCPConfigs      []MCPConfig      `json:"mcp_configs"`
 	RelayConfigs    []RelayConfig    `json:"relay_configs"`
 	AgentGrants     []string         `json:"agent_grants"`
+	// AllowAllProviders is the profile's flag as copied into a holder's
+	// copy (set on the copy only; the profile row holds the master). It
+	// moves with provider_configs on propagate. nil (copies made before
+	// it existed) falls back to the profile's flag.
+	AllowAllProviders *bool `json:"allow_all_providers,omitempty"`
 }
 
 // ParseSpec reads a stored spec.
@@ -268,6 +273,7 @@ func (s *Spec) Normalize(cat Catalog, prev *Spec) error {
 // updates the same rows (and keeps their usage) once propagated.
 func normBudgets(bs []Budget, scope string, prev []Budget) error {
 	windows := map[string]bool{}
+	ids := map[string]bool{}
 	for i := range bs {
 		b := &bs[i]
 		if b.MaxLimit <= 0 {
@@ -293,9 +299,12 @@ func normBudgets(bs []Budget, scope string, prev []Budget) error {
 				}
 			}
 		}
-		if b.ID == "" {
+		if b.ID == "" || ids[b.ID] {
+			// A repeated ID would leave one budget row orphaned but still
+			// attached; give the repeat a fresh one.
 			b.ID = uuid.NewString()
 		}
+		ids[b.ID] = true
 		b.Scope = scope
 	}
 	return nil
@@ -438,6 +447,9 @@ func CopyFields(dst *Spec, src Spec, fields []string) {
 		case "provider_configs":
 			// Provider configs carry their own limits; they move together.
 			dst.ProviderConfigs = src.ProviderConfigs
+			if src.AllowAllProviders != nil {
+				dst.AllowAllProviders = src.AllowAllProviders
+			}
 		case "budgets":
 			dst.Budgets = src.Budgets
 		case "rate_limit":

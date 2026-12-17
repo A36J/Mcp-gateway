@@ -3,14 +3,17 @@ package gwauth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/A36J/Mcp-gateway/gateway/internal/profiles"
 	"github.com/A36J/Mcp-gateway/gateway/internal/rbac"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/google/uuid"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/plugins/governance"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
@@ -44,6 +47,10 @@ func (k keyMinter) Drop(ctx context.Context, id string) (string, error) {
 		name = vk.Name
 	}
 	if err := k.s.Config.ConfigStore.DeleteVirtualKey(ctx, id); err != nil {
+		if errors.Is(err, configstore.ErrNotFound) {
+			_ = k.s.RemoveVirtualKey(ctx, id)
+			return name, fmt.Errorf("%w: %s", profiles.ErrKeyGone, id)
+		}
 		return name, err
 	}
 	return name, k.s.RemoveVirtualKey(ctx, id)
@@ -83,6 +90,12 @@ func (h *Handler) mintUserKey(ctx *fasthttp.RequestCtx, p *Principal, params []s
 		Name string `json:"name"`
 	}
 	_ = json.Unmarshal(ctx.PostBody(), &in)
+	if uid != p.User.ID && !unrestricted(ctx, p, "VirtualKeys") {
+		// The value is shown once, to the caller: a scoped caller may not
+		// mint a key that spends someone else's profile budget.
+		sendError(ctx, fasthttp.StatusForbidden, "only the user, or a caller with all-data scope on virtual keys, may create a key for this user")
+		return
+	}
 	if !h.Profiles.KeyGovernedUser(context.Background(), uid) {
 		sendError(ctx, fasthttp.StatusNotFound, "the user holds no access profile")
 		return
@@ -114,7 +127,7 @@ func (h *Handler) deleteUserKey(ctx *fasthttp.RequestCtx, p *Principal, params [
 		return
 	}
 	name, err := h.Profiles.Keys.Drop(context.Background(), vkID)
-	if err != nil {
+	if err != nil && !errors.Is(err, profiles.ErrKeyGone) {
 		sendError(ctx, fasthttp.StatusInternalServerError, "could not delete the key")
 		return
 	}
@@ -155,6 +168,16 @@ func (h *Handler) standaloneGuard(ctx *fasthttp.RequestCtx, p *Principal) bool {
 // profileAfterUpstream attaches a key created under standaloneGuard to its
 // creator.
 func (h *Handler) profileAfterUpstream(ctx *fasthttp.RequestCtx) {
+	// A managed key deleted through upstream's own route leaves its link
+	// behind; drop it so the owner's key sync stays consistent.
+	if string(ctx.Method()) == "DELETE" && ctx.Response.StatusCode() < 300 {
+		if id, ok := strings.CutPrefix(string(ctx.Path()), "/api/governance/virtual-keys/"); ok && id != "" && !strings.Contains(id, "/") {
+			if res := h.db().Where("virtual_key_id = ?", id).Delete(&store.VirtualKeyUser{}); res.RowsAffected > 0 {
+				h.Profiles.Index.Bump()
+			}
+			return
+		}
+	}
 	uid, ok := ctx.UserValue(standaloneKey).(string)
 	if !ok || ctx.Response.StatusCode() >= 300 {
 		return

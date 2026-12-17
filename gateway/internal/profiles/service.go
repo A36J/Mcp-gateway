@@ -465,20 +465,24 @@ func (s *Service) ensureInstance(tx *gorm.DB, p store.AccessProfile, kind, id st
 	var in store.ProfileInstance
 	err := tx.Where("profile_id = ? AND holder_kind = ? AND holder_id = ?", p.ID, kind, id).Take(&in).Error
 	if err == nil {
-		if expires != nil && (in.ExpiresAt == nil || expires.After(*in.ExpiresAt)) {
+		if kind == store.HolderUser {
+			in.ExpiresAt = userCopyExpiry(tx, id, p.ID)
+		} else {
 			in.ExpiresAt = expires
 		}
-		if err := tx.Save(&in).Error; err != nil {
+		if err := tx.Model(&store.ProfileInstance{}).Where("id = ?", in.ID).UpdateColumn("expires_at", in.ExpiresAt).Error; err != nil {
 			return nil, nil, err
 		}
 		return &in, nil, nil
 	}
+	spec, _ := ParseSpec(p.Spec)
+	allow := p.AllowAllProviders
+	spec.AllowAllProviders = &allow
 	in = store.ProfileInstance{ProfileID: p.ID, HolderKind: kind, HolderID: id, ProfileVersion: p.Version,
-		IsActive: true, ExpiresAt: expires, Spec: p.Spec, CreatedAt: s.now(), UpdatedAt: s.now()}
+		IsActive: true, ExpiresAt: expires, Spec: spec.JSON(), CreatedAt: s.now(), UpdatedAt: s.now()}
 	if err := tx.Create(&in).Error; err != nil {
 		return nil, nil, err
 	}
-	spec, _ := ParseSpec(p.Spec)
 	ch, err := s.Mat.Apply(tx, &in, spec, p.CalendarAligned, false)
 	return &in, ch, err
 }
@@ -574,7 +578,10 @@ func (s *Service) UnassignTx(tx *gorm.DB, userID string, profileID uint, source 
 	var left int64
 	tx.Model(&store.ProfileAssignment{}).Where("user_id = ? AND profile_id = ?", userID, profileID).Count(&left)
 	if left > 0 {
-		return nil, nil
+		// The copy stays; its expiry follows the assignments left.
+		return nil, tx.Model(&store.ProfileInstance{}).
+			Where("profile_id = ? AND holder_kind = ? AND holder_id = ?", profileID, store.HolderUser, userID).
+			UpdateColumn("expires_at", userCopyExpiry(tx, userID, profileID)).Error
 	}
 	var in store.ProfileInstance
 	if tx.Where("profile_id = ? AND holder_kind = ? AND holder_id = ?", profileID, store.HolderUser, userID).Take(&in).Error != nil {
@@ -728,17 +735,26 @@ func (s *Service) Propagate(ctx context.Context, profileID uint, req PropagateRe
 		return res, err
 	}
 	src, _ := ParseSpec(p.Spec)
+	allow := p.AllowAllProviders
+	src.AllowAllProviders = &allow
 	var insts []store.ProfileInstance
 	s.db(ctx).Where("profile_id = ?", profileID).Order("id").Find(&insts)
+	// A selection (user_ids, group_ids or both) picks the named users,
+	// every member of the named groups, and the named groups' own copies.
+	// With no selection every holder is picked.
+	selecting := len(req.UserIDs) > 0 || len(req.GroupIDs) > 0
+	users := append([]string(nil), req.UserIDs...)
+	if len(req.GroupIDs) > 0 {
+		users = append(users, groupMembers(s.db(ctx), req.GroupIDs)...)
+	}
 	for _, in := range insts {
-		if in.HolderKind == store.HolderUser && len(req.UserIDs) > 0 && !slices.Contains(req.UserIDs, in.HolderID) {
-			continue
-		}
-		if in.HolderKind != store.HolderUser && len(req.GroupIDs) > 0 && !slices.Contains(req.GroupIDs, in.HolderID) {
-			continue
-		}
-		if in.HolderKind != store.HolderUser && len(req.UserIDs) > 0 && len(req.GroupIDs) == 0 {
-			continue // a user selection leaves group copies alone
+		if selecting {
+			if in.HolderKind == store.HolderUser && !slices.Contains(users, in.HolderID) {
+				continue
+			}
+			if in.HolderKind != store.HolderUser && !slices.Contains(req.GroupIDs, in.HolderID) {
+				continue
+			}
 		}
 		if req.Visible != nil && !req.Visible(in.HolderKind, in.HolderID) {
 			res.SkippedUsers++
@@ -781,4 +797,43 @@ func (s *Service) ByName(ctx context.Context, name string) (store.AccessProfile,
 		return row, ErrNotFound
 	}
 	return row, nil
+}
+
+// userCopyExpiry is when a user's copy of a profile expires: the latest
+// expiry over the user's assignments of it, nil (never) when any
+// assignment never expires.
+func userCopyExpiry(tx *gorm.DB, userID string, profileID uint) *time.Time {
+	var as []store.ProfileAssignment
+	tx.Select("expires_at").Where("user_id = ? AND profile_id = ?", userID, profileID).Find(&as)
+	var latest *time.Time
+	for _, a := range as {
+		if a.ExpiresAt == nil {
+			return nil
+		}
+		if latest == nil || a.ExpiresAt.After(*latest) {
+			t := *a.ExpiresAt
+			latest = &t
+		}
+	}
+	return latest
+}
+
+// groupMembers lists the users in any of the given teams, business units
+// or customers (a customer's members are those of its linked teams and
+// business units).
+func groupMembers(db *gorm.DB, ids []string) []string {
+	var teams, bus []string
+	db.Model(&store.TeamCustomer{}).Where("customer_id IN ?", ids).Pluck("team_id", &teams)
+	db.Model(&store.BusinessUnitCustomer{}).Where("customer_id IN ?", ids).Pluck("business_unit_id", &bus)
+	if db.Migrator().HasTable("governance_teams") {
+		var direct []string
+		db.Table("governance_teams").Where("customer_id IN ?", ids).Pluck("id", &direct)
+		teams = append(teams, direct...)
+	}
+	teams = append(teams, ids...)
+	bus = append(bus, ids...)
+	var a, b []string
+	db.Model(&store.TeamMember{}).Where("team_id IN ?", teams).Pluck("user_id", &a)
+	db.Model(&store.BusinessUnitMember{}).Where("business_unit_id IN ?", bus).Pluck("user_id", &b)
+	return append(a, b...)
 }

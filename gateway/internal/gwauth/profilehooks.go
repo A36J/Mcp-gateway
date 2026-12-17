@@ -199,7 +199,7 @@ func registerProfileResolvers() {
 // (note 10 §6.1): name, description, logging, metadata and is_active stay
 // editable.
 var lockedKeyFields = []string{"provider_configs", "budget", "budgets", "rate_limit", "mcp_configs", "virtual_mcps",
-	"relay_configs", "agent_grants", "team_id", "customer_id", "business_unit_id", "user_id", "allow_all_providers"}
+	"relay_configs", "relay_grants", "agent_grants", "team_id", "customer_id", "business_unit_id", "user_id", "allow_all_providers"}
 
 // profileGuard refuses writes that would bypass a profile: editing a
 // profile copy's model-config rows directly, and changing a managed key's

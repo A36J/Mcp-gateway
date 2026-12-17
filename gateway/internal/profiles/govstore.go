@@ -76,6 +76,10 @@ func (s *Store) ResolvePermits(ctx *schemas.BifrostContext) ([]schemas.Permit, g
 	}
 	st := &settled{}
 	var bases []schemas.Permit
+	// managedDenied: a profile-governed key with nothing usable. Upstream
+	// reads an empty permit list as unrestricted, so such a key gets an
+	// inactive permit, which refuses the request.
+	managedDenied := false
 	if value := governance.PresentedVirtualKey(ctx); value != "" {
 		vk, ok := s.GetVirtualKey(ctx, value)
 		if !ok || vk == nil {
@@ -87,16 +91,16 @@ func (s *Store) ResolvePermits(ctx *schemas.BifrostContext) ([]schemas.Permit, g
 		}
 		st.vk = vk
 		if owner := snap.VKUser[vk.ID]; owner != "" {
-			// A user's key: their copies (a managed key) or the key's own
-			// permit (a standalone key), plus their groups' copies.
+			// A user's managed key: their copies plus their groups'.
 			st.groups = s.userGroups(ctx, snap, owner)
-			mine := s.userPermits(ctx, snap, owner)
-			if len(mine) > 0 {
-				st.userID = owner
-				bases = append(bases, mine...)
-			} else {
-				st.ownLimits = true
-				bases = append(bases, s.vkPermit(ctx, vk))
+			// A key in gw_virtual_key_users is always a managed key: its
+			// own fields are locked mirrors, so it never falls back to
+			// them. With no usable copy (expired, profile deactivated) it
+			// has only what the owner's groups give.
+			st.userID = owner
+			bases = append(bases, s.userPermits(ctx, snap, owner)...)
+			if len(bases) == 0 {
+				managedDenied = true
 			}
 			bases = append(bases, s.groupPermits(ctx, snap, st.groups, 1)...)
 		} else {
@@ -108,6 +112,12 @@ func (s *Store) ResolvePermits(ctx *schemas.BifrostContext) ([]schemas.Permit, g
 				// Owner-governed: the key follows its owner's profile.
 				bases = append(bases, s.permit(ctx, snap, in, 0))
 				bases = append(bases, s.groupPermits(ctx, snap, st.groups[1:], 1)...)
+			} else if owner.id != "" && snap.GroupInstance(owner.kind, owner.id) != nil {
+				// The owner's copy exists but is unusable (expired or
+				// deactivated): the key's own fields were locked while it
+				// was governed, so they don't come back.
+				bases = append(bases, s.groupPermits(ctx, snap, st.groups[1:], 1)...)
+				managedDenied = true
 			} else {
 				st.ownLimits = true
 				bases = append(bases, s.vkPermit(ctx, vk))
@@ -126,6 +136,9 @@ func (s *Store) ResolvePermits(ctx *schemas.BifrostContext) ([]schemas.Permit, g
 		if len(bases) == 0 {
 			return nil, "", nil, "" // no profile: refused (upstream's model)
 		}
+	}
+	if managedDenied && len(bases) == 0 {
+		bases = append(bases, grant.NewPermit(grant.PermitAccessProfile, "none", "access profile", false, false, nil, nil))
 	}
 	ctx.SetValue(requestKey{}, st)
 	return bases, levelMode, nil, ""
@@ -230,6 +243,14 @@ func (s *Store) permit(ctx *schemas.BifrostContext, snap *Snapshot, in *Instance
 	name, allowAll := "", false
 	if p != nil {
 		name, allowAll = p.Name, p.AllowAllProviders
+		if p.DisableContentLogging != nil {
+			schemas.StampContentLoggingDecision(ctx, schemas.BifrostContextKeyAccessProfileDisableContentLogging, *p.DisableContentLogging)
+		}
+	}
+	if in.Spec.AllowAllProviders != nil {
+		// The copy's own flag: a profile edit reaches holders only
+		// through propagate.
+		allowAll = *in.Spec.AllowAllProviders
 	}
 	typ := grant.PermitAccessProfile
 	if in.HolderKind != store.HolderUser {

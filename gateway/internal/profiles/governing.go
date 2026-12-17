@@ -10,8 +10,8 @@ import (
 // Governing is what governs a key or group from profiles: the copies
 // whose limits stand in for its own.
 type Governing struct {
-	// Managed: the key is a user's key and the user holds a profile (the
-	// key's governance fields are locked).
+	// Managed: the key is a user's managed key (in gw_virtual_key_users);
+	// its governance fields are locked.
 	Managed     bool
 	UsageUserID string
 	Lines       []GovLine
@@ -39,9 +39,7 @@ func (s *Service) KeyGoverning(ctx context.Context, vkID, teamID, buID, custID s
 				usable = append(usable, in)
 			}
 		}
-		if len(usable) == 0 {
-			return nil
-		}
+		// Always managed, with or without a usable copy: the lock stays.
 		g := &Governing{Managed: true, UsageUserID: owner}
 		for _, in := range usable {
 			g.Lines = append(g.Lines, s.lines(ctx, snap, in)...)
@@ -52,8 +50,11 @@ func (s *Service) KeyGoverning(ctx context.Context, vkID, teamID, buID, custID s
 		if o.id == "" {
 			continue
 		}
-		if in := snap.GroupInstance(o.kind, o.id); in != nil && snap.Usable(in, now) {
-			return &Governing{Lines: s.lines(ctx, snap, in)}
+		if in := snap.GroupInstance(o.kind, o.id); in != nil {
+			if snap.Usable(in, now) {
+				return &Governing{Lines: s.lines(ctx, snap, in)}
+			}
+			return &Governing{} // unusable copy: locked, no lines
 		}
 		return nil // the key's owner is this group; it holds no profile
 	}

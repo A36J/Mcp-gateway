@@ -30,6 +30,7 @@ type rule struct {
 }
 
 var readMethods = []string{"GET", "HEAD"}
+var writeMethods = []string{"POST", "PUT", "PATCH"}
 
 // The table is ordered: the first matching rule wins, so specific prefixes
 // come before general ones.
@@ -75,11 +76,15 @@ var table = []rule{
 	{prefix: "/api/governance/customers", res: "Customers"},
 	{prefix: "/api/governance/business-units", res: "BusinessUnits"},
 	// A user's profiles, limits and keys ("*" matches one segment).
+	// Assigning a profile to a user changes the user's access: Update,
+	// not Create (the spec's mapping).
+	{prefix: "/api/governance/users/*/access-profiles", res: "AccessProfiles", op: "Update", methods: writeMethods},
 	{prefix: "/api/governance/users/*/access-profiles", res: "AccessProfiles"},
 	{prefix: "/api/governance/users/*/limits", res: "AccessProfiles", op: "View", methods: readMethods},
 	{prefix: "/api/governance/users/*/virtual-keys", res: "VirtualKeys"},
 	{prefix: "/api/governance/access-profiles", res: "AccessProfiles"},
 	{prefix: "/api/access-profiles", res: "AccessProfiles"},
+	{prefix: "/api/users/*/access-profiles", res: "AccessProfiles", op: "Update", methods: writeMethods},
 	{prefix: "/api/users/*/access-profiles", res: "AccessProfiles"},
 	{prefix: "/api/users/*/limits", res: "AccessProfiles", op: "View", methods: readMethods},
 	{prefix: "/api/users/*/virtual-keys", res: "VirtualKeys"},

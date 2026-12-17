@@ -79,6 +79,18 @@ func migrations() []*migrator.Migration {
 				return tx.AutoMigrate(&GuardrailRule{}, &GuardrailProfile{}, &GuardrailRuleProfile{})
 			},
 		},
+		{
+			// created_by holds an email; varchar(64) was too narrow.
+			ID: "gw_0010_profile_created_by",
+			Migrate: func(tx *gorm.DB) error {
+				// SQLite ignores varchar lengths, and its AlterColumn
+				// rebuilds the table, dropping indexes: Postgres only.
+				if tx.Dialector.Name() != "postgres" {
+					return nil
+				}
+				return tx.Exec(`ALTER TABLE gw_access_profiles ALTER COLUMN created_by TYPE varchar(320)`).Error
+			},
+		},
 	}
 }
 
