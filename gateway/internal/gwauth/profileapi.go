@@ -49,6 +49,8 @@ func (h *Handler) profileRoutes(r func(method, path string, fn adminRoute) gwRou
 			r("POST", base+"/users/{}/access-profiles", h.assignUserProfile),
 			r("DELETE", base+"/users/{}/access-profiles/{}", h.detachUserProfile),
 			r("GET", base+"/users/{}/limits", h.userLimits),
+			r("PUT", base+"/users/{}/access-profiles/{}/budgets/{}/override", h.overrideBudget(true)),
+			r("DELETE", base+"/users/{}/access-profiles/{}/budgets/{}/override", h.overrideBudget(false)),
 			r("GET", base+"/users/{}/virtual-keys", h.userKeys),
 			r("POST", base+"/users/{}/virtual-keys", h.mintUserKey),
 			r("POST", base+"/users/{}/access-profiles/{}/virtual-keys", h.mintUserKey),
@@ -817,4 +819,44 @@ func (h *Handler) detachProfileRole(ctx *fasthttp.RequestCtx, _ *Principal, para
 	}
 	lib.RecordAuditChange(ctx, "access_profile.role_detached", "access_profile", params[0], row.Name, map[string]any{"role_id": rid}, nil)
 	writeJSON(ctx, fasthttp.StatusOK, map[string]string{"message": "Role detached"})
+}
+
+func (h *Handler) overrideBudget(set bool) adminRoute {
+	return func(ctx *fasthttp.RequestCtx, p *Principal, params []string) {
+		uid, ok := h.targetUser(ctx, p, params[0])
+		if !ok {
+			return
+		}
+		pid, ok := profileID(params[1])
+		if !ok {
+			sendError(ctx, fasthttp.StatusNotFound, "access profile not found")
+			return
+		}
+		var in struct {
+			Amount float64 `json:"amount"`
+			Mode   string  `json:"mode"`
+			Cycles int     `json:"cycles"`
+		}
+		if set {
+			if !readJSON(ctx, &in) {
+				return
+			}
+			if in.Amount <= 0 {
+				sendError(ctx, fasthttp.StatusBadRequest, "amount must be greater than 0")
+				return
+			}
+		}
+		b, err := h.Profiles.Override(context.Background(), uid, pid, params[2], in.Amount, in.Mode, in.Cycles)
+		if err != nil {
+			if errors.Is(err, profiles.ErrNotFound) {
+				sendError(ctx, fasthttp.StatusNotFound, "budget not found")
+				return
+			}
+			h.profileErr(ctx, err)
+			return
+		}
+		name := map[bool]string{true: "budget.override_set", false: "budget.override_removed"}[set]
+		lib.RecordAuditChange(ctx, name, "budget", b.ID, uid, nil, map[string]any{"amount": in.Amount, "mode": in.Mode, "cycles": in.Cycles, "profile_id": pid})
+		writeJSON(ctx, fasthttp.StatusOK, map[string]any{"budget": b, "effective_max_limit": b.EffectiveMaxLimit()})
+	}
 }

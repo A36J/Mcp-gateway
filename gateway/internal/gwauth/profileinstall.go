@@ -2,6 +2,7 @@ package gwauth
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/A36J/Mcp-gateway/gateway/internal/accounts"
@@ -11,6 +12,7 @@ import (
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/plugins/governance"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	upstream "github.com/maximhq/bifrost/transports/v2/bifrost-http/server"
 	"gorm.io/gorm"
 )
@@ -47,6 +49,14 @@ func (h *Handler) installProfiles(ctx context.Context, s *upstream.BifrostHTTPSe
 	}
 	h.Hooks = append(h.Hooks, h.profileGuard, h.standaloneGuard)
 	h.Profiles.Keys = keyMinter{s}
+	h.applyFileProfiles(ctx, s, logger)
+	// Scheduled rotation of managed keys, with upstream's own rotator
+	// (cooldown and previous-value grace).
+	if rot, err := handlers.NewVirtualKeyRotator(s.Config.ConfigStore, s, s.Config.LiveStore); err == nil {
+		go h.Profiles.RunRotation(ctx, rot, time.Minute, func(err error) { logger.Warn("gateway: key rotation: %v", err) })
+	} else {
+		logger.Warn("gateway: scheduled key rotation is off: %v", err)
+	}
 	// Sign-in: IdP mapping rules grant profiles too, and a role the IdP
 	// sets brings its default profile.
 	h.Accounts.Grants = chainGrants{h.Accounts.Grants, profiles.NewGrants(h.Profiles)}
@@ -152,5 +162,34 @@ func legacyLimits(db *gorm.DB) func(ctx context.Context, kind, id string) bool {
 		q = db.WithContext(ctx).Session(&gorm.Session{NewDB: true})
 		q.Table(table).Where("id = ? AND rate_limit_id IS NOT NULL AND rate_limit_id <> ''", id).Count(&n)
 		return n > 0
+	}
+}
+
+// applyFileProfiles applies config.json's access_profile on teams and
+// customers, for the entries the last config load wrote (note 10 §1.2):
+// a name attaches that profile, an empty value on a changed entry
+// detaches. Profiles are matched by name and never created.
+func (h *Handler) applyFileProfiles(ctx context.Context, s *upstream.BifrostHTTPServer, logger schemas.Logger) {
+	apply := func(kind, id, name string) {
+		if name == "" {
+			if err := h.Profiles.DetachGroup(ctx, kind, id); err != nil && !errors.Is(err, profiles.ErrNotFound) {
+				logger.Warn("gateway: config.json %s %s: detaching its access profile: %v", kind, id, err)
+			}
+			return
+		}
+		p, err := h.Profiles.ByName(ctx, name)
+		if err != nil {
+			logger.Warn("gateway: config.json %s %s names access profile %q, which doesn't exist; skipped", kind, id, name)
+			return
+		}
+		if _, err := h.Profiles.AttachGroup(ctx, kind, id, p.ID); err != nil {
+			logger.Warn("gateway: config.json %s %s: attaching access profile %q: %v", kind, id, name, err)
+		}
+	}
+	for _, t := range s.Config.GovernanceFileSync.Teams {
+		apply(store.HolderTeam, t.ID, t.AccessProfile)
+	}
+	for _, c := range s.Config.GovernanceFileSync.Customers {
+		apply(store.HolderCustomer, c.ID, c.AccessProfile)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
@@ -120,5 +121,76 @@ func TestServiceLifecycle(t *testing.T) {
 	c, err := svc.Clone(ctx, p.ID, "x", nil, "admin")
 	if !errors.Is(err, ErrNotFound) {
 		t.Errorf("clone of a deleted profile: %+v %v", c, err)
+	}
+}
+
+func TestOverrideSurvivesPropagation(t *testing.T) {
+	db := testDB(t)
+	idx := &Index{DB: db}
+	svc := &Service{DB: db, Index: idx, Mat: &Materializer{DB: db, Reload: &fakeReload{}}}
+	ctx := context.Background()
+	p, err := svc.Create(ctx, input(t, `{"name":"Dev","budgets":[{"max_limit":10,"reset_duration":"1d"}]}`), "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.Assign(ctx, "u1", p.ID, store.SourceManual, "", nil); err != nil {
+		t.Fatal(err)
+	}
+	tmpl := ViewOf(p).Budgets[0].ID
+	b, err := svc.Override(ctx, "u1", p.ID, tmpl, 5, "forever", 0)
+	if err != nil || b.EffectiveMaxLimit() != 15 {
+		t.Fatalf("override: %v %v", b, err)
+	}
+	if _, err := svc.Override(ctx, "u1", p.ID, tmpl, 5, "cycles", 0); !errors.Is(err, ErrInvalid) {
+		t.Errorf("cycles without a count: %v", err)
+	}
+	if _, err := svc.Override(ctx, "u2", p.ID, tmpl, 5, "forever", 0); !errors.Is(err, ErrNotFound) {
+		t.Errorf("another user's budget: %v", err)
+	}
+	svc.Update(ctx, p.ID, input(t, `{"budgets":[{"max_limit":20,"reset_duration":"1d"}]}`), "a")
+	svc.Propagate(ctx, p.ID, PropagateRequest{Fields: []string{"budgets"}})
+	var row tables.TableBudget
+	db.First(&row, "id = ?", b.ID)
+	if row.MaxLimit != 20 || row.EffectiveMaxLimit() != 25 {
+		t.Errorf("after propagate: max %v effective %v", row.MaxLimit, row.EffectiveMaxLimit())
+	}
+	if b, _ := svc.Override(ctx, "u1", p.ID, b.ID, 0, "", 0); b.EffectiveMaxLimit() != 20 {
+		t.Errorf("cleared override: %v", b.EffectiveMaxLimit())
+	}
+}
+
+type fakeRotator struct{ n map[string]int }
+
+func (f *fakeRotator) RotateVirtualKey(_ context.Context, id string) (*tables.TableVirtualKey, error) {
+	f.n[id]++
+	return &tables.TableVirtualKey{ID: id}, nil
+}
+
+func TestScheduledRotation(t *testing.T) {
+	db := testDB(t)
+	svc := &Service{DB: db, Index: &Index{DB: db}, Mat: &Materializer{DB: db}}
+	ctx := context.Background()
+	p, err := svc.Create(ctx, input(t, `{"name":"Rot","auto_rotation_interval":"1h"}`), "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.Assign(ctx, "u1", p.ID, store.SourceManual, "", nil)
+	db.Create(&store.VirtualKeyUser{VirtualKeyID: "vk1", UserID: "u1"})
+	db.Create(&store.VirtualKeyUser{VirtualKeyID: "vk-other", UserID: "u2"})
+	r := &fakeRotator{n: map[string]int{}}
+	if n, _ := svc.RotateDue(ctx, r); n != 0 {
+		t.Fatalf("rotated before due: %d", n)
+	}
+	later := time.Now().UTC().Add(3*time.Hour + time.Minute)
+	svc.Now = func() time.Time { return later }
+	if n, _ := svc.RotateDue(ctx, r); n != 1 || r.n["vk1"] != 1 || r.n["vk-other"] != 0 {
+		t.Fatalf("due rotation: %d %v", n, r.n)
+	}
+	if n, _ := svc.RotateDue(ctx, r); n != 0 {
+		t.Errorf("rotated twice for one schedule: %d", n)
+	}
+	got, _ := svc.Get(ctx, p.ID)
+	if got.NextRotationAt == nil || !got.NextRotationAt.After(later) || got.LastRotationAt == nil {
+		t.Errorf("schedule not advanced: %v", got.NextRotationAt)
 	}
 }

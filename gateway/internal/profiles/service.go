@@ -773,3 +773,12 @@ func (s *Service) Propagate(ctx context.Context, profileID uint, req PropagateRe
 	s.Index.Bump()
 	return res, nil
 }
+
+// ByName finds a profile by name.
+func (s *Service) ByName(ctx context.Context, name string) (store.AccessProfile, error) {
+	var row store.AccessProfile
+	if err := s.db(ctx).Where("name = ?", name).Take(&row).Error; err != nil {
+		return row, ErrNotFound
+	}
+	return row, nil
+}
