@@ -22,3 +22,30 @@ transports/bifrost-http/main.go and modified by the gateway project.
 
 Third-party notices for components added by the gateway project are listed
 below as they are added.
+
+gateway/internal/guardrails/regex/catalogue.json is derived from LiteLLM's
+content filter pattern catalogue (litellm/proxy/guardrails/guardrail_hooks/
+litellm_content_filter/patterns.json), used under the MIT License:
+
+  Copyright (c) 2023 Berri AI
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+  Eight patterns that use look-around were rewritten for Go's RE2 engine, with
+  the boundary checks moved into code (fields pre_not, post_not, validate).
