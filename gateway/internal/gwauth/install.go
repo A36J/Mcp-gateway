@@ -111,6 +111,12 @@ func Install(ctx context.Context, s *upstream.BifrostHTTPServer, logger schemas.
 		return nil, fmt.Errorf("access profiles: %w", err)
 	}
 
+	// The guardrail plugin, after governance (it reads the identity
+	// governance stamps) and before routing and the semantic cache.
+	if err := h.installGuardrailPlugin(ctx, s, logger, db); err != nil {
+		return nil, fmt.Errorf("guardrails: %w", err)
+	}
+
 	// Our layer runs inside upstream's root handler (body limits, base path,
 	// security headers, CORS preflight, recovery), directly before the router.
 	root := handlers.ServerRootHandler(s.CORSMiddleware, s.Config, h.Wrap(s.Router.Handler))

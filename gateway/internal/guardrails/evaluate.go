@@ -34,6 +34,9 @@ type Outcome struct {
 	// maps placeholders to originals.
 	Literal    map[string]string
 	Reversible map[string]string
+	// Runtime maps each original the payload rewrite replaced to what
+	// replaced it (for raw-body passthrough rewriting).
+	Runtime map[string]string
 	// Rewritten reports that the payload's text was changed.
 	Rewritten bool
 }
@@ -46,6 +49,10 @@ type Request struct {
 	Texts  []Text
 	// Rand draws sampling decisions; nil uses math/rand.
 	Rand func() int
+	// Counter numbers reversible placeholders per entity type; pass the
+	// same map for every part of one phase (stream chunks) so numbers
+	// don't repeat. nil starts a fresh count.
+	Counter map[string]int
 }
 
 func covers(applyTo, phase string) bool {
@@ -81,12 +88,15 @@ func (s *Set) CanAct(target, phase string) (block, redact bool) {
 
 // Evaluate runs one phase (note 05 §5).
 func (s *Set) Evaluate(req Request) Outcome {
-	out := Outcome{Literal: map[string]string{}, Reversible: map[string]string{}}
+	out := Outcome{Literal: map[string]string{}, Reversible: map[string]string{}, Runtime: map[string]string{}}
 	draw := req.Rand
 	if draw == nil {
 		draw = func() int { return rand.IntN(100) }
 	}
-	counter := map[string]int{}
+	counter := req.Counter
+	if counter == nil {
+		counter = map[string]int{}
+	}
 	for _, r := range s.Applicable(req.Target, req.Phase) {
 		if r.Row.SamplingRate < 100 && draw() >= r.Row.SamplingRate {
 			continue
@@ -153,7 +163,7 @@ func (s *Set) Evaluate(req Request) Outcome {
 				}
 				if runtime.Text != text {
 					// Reversible placeholders must match the ones recorded.
-					t.Set(redactRuntime(text, ts, red))
+					t.Set(redactRuntime(text, ts, red, out.Runtime))
 					out.Rewritten = true
 				}
 			}
@@ -164,7 +174,7 @@ func (s *Set) Evaluate(req Request) Outcome {
 
 // redactRuntime rewrites the runtime-mode spans of text, reusing the
 // placeholders red recorded for reversible ones.
-func redactRuntime(text string, spans []regex.Span, red regex.Redaction) string {
+func redactRuntime(text string, spans []regex.Span, red regex.Redaction, applied map[string]string) string {
 	rev := map[string]string{}
 	for k, v := range red.Reversible {
 		rev[v] = k
@@ -177,10 +187,13 @@ func redactRuntime(text string, spans []regex.Span, red regex.Redaction) string 
 		}
 		b.WriteString(text[at:s.Start])
 		orig := text[s.Start:s.End]
+		repl := tokenOf(s, orig)
 		if s.Mode == regex.ModeReversible && rev[orig] != "" {
-			b.WriteString(rev[orig])
-		} else {
-			b.WriteString(tokenOf(s, orig))
+			repl = rev[orig]
+		}
+		b.WriteString(repl)
+		if applied != nil {
+			applied[orig] = repl
 		}
 		at = s.End
 	}
@@ -214,4 +227,33 @@ func blockDescription(spans []regex.Span) string {
 		}
 	}
 	return "content not allowed"
+}
+
+// SafeCut moves cut back until no match of a profile of a rule that may
+// act at this phase straddles it, so text before the cut can be released
+// (streaming holdback). CEL and sampling are ignored: the cut is
+// conservative.
+func (s *Set) SafeCut(target, phase, text string, cut int) int {
+	if cut <= 0 {
+		return 0
+	}
+	if cut > len(text) {
+		cut = len(text)
+	}
+	for moved := true; moved; {
+		moved = false
+		for _, r := range s.Applicable(target, phase) {
+			for _, p := range r.Profiles {
+				if !p.Enabled {
+					continue
+				}
+				for _, sp := range p.Engine.Scan(text) {
+					if sp.Start < cut && sp.End > cut {
+						cut, moved = sp.Start, true
+					}
+				}
+			}
+		}
+	}
+	return cut
 }
