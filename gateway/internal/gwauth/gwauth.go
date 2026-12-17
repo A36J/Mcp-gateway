@@ -11,6 +11,7 @@ import (
 	"github.com/A36J/Mcp-gateway/gateway/internal/accounts"
 	"github.com/A36J/Mcp-gateway/gateway/internal/audit"
 	"github.com/A36J/Mcp-gateway/gateway/internal/dac"
+	"github.com/A36J/Mcp-gateway/gateway/internal/guardrails"
 	"github.com/A36J/Mcp-gateway/gateway/internal/identity/oidc"
 	"github.com/A36J/Mcp-gateway/gateway/internal/org"
 	"github.com/A36J/Mcp-gateway/gateway/internal/profiles"
@@ -87,6 +88,8 @@ type Handler struct {
 	// enforcing them (nil until Install swaps it in).
 	Profiles *profiles.Service
 	GovStore *profiles.Store
+	// Guardrails holds the compiled rules; nil serves no guardrail API.
+	Guardrails *guardrails.Registry
 
 	routes map[string]fasthttp.RequestHandler
 	flows  *flowStore
@@ -213,7 +216,7 @@ func (h *Handler) authorize(ctx *fasthttp.RequestCtx, p *Principal, method, path
 	case p.RoleID == 0:
 		sendError(ctx, fasthttp.StatusForbidden, "your account has no role; ask an administrator for access")
 		return false
-	case !h.RBAC.Allowed(p.RoleID, perm):
+	case !h.RBAC.Allowed(p.RoleID, perm) && !h.aliasAllowed(p.RoleID, perm):
 		sendError(ctx, fasthttp.StatusForbidden, "missing permission "+perm.Resource+":"+perm.Operation)
 		return false
 	}
@@ -607,4 +610,13 @@ func writeJSON(ctx *fasthttp.RequestCtx, status int, v any) {
 	ctx.SetContentType("application/json")
 	ctx.Response.Header.Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(ctx).Encode(v)
+}
+
+// permissionAliases: a permission on the alias grants the same operation
+// on the resource (note 05 §2.4: GuardrailsConfig grants rule access).
+var permissionAliases = map[string]string{"GuardrailRules": "GuardrailsConfig"}
+
+func (h *Handler) aliasAllowed(roleID uint, perm rbac.Permission) bool {
+	alias, ok := permissionAliases[perm.Resource]
+	return ok && h.RBAC.Allowed(roleID, rbac.Permission{Resource: alias, Operation: perm.Operation})
 }

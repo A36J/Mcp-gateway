@@ -73,6 +73,12 @@ func migrations() []*migrator.Migration {
 				return tx.AutoMigrate(&AuditState{})
 			},
 		},
+		{
+			ID: "gw_0009_guardrails",
+			Migrate: func(tx *gorm.DB) error {
+				return tx.AutoMigrate(&GuardrailRule{}, &GuardrailProfile{}, &GuardrailRuleProfile{})
+			},
+		},
 	}
 }
 

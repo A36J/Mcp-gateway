@@ -88,6 +88,8 @@ var table = []rule{
 	{prefix: "/api/governance/audit-logs", res: "AuditLogs"},
 	{prefix: "/api/audit-logs", res: "AuditLogs"},
 	{prefix: "/api/governance/", res: "Governance"}, // budgets, rate limits, model configs, pricing overrides, provider governance
+	{prefix: "/api/guardrails/rules", res: "GuardrailRules"},
+	{prefix: "/api/guardrails", res: "GuardrailsProviders"},
 	{prefix: "/api/mcp/virtual-mcps", res: "VirtualMCPs"},
 	{prefix: "/api/mcp/", res: "MCPGateway"},
 	{prefix: "/api/oauth/config", res: "MCPGateway"},
@@ -123,10 +125,12 @@ var table = []rule{
 // inspections). Matched exactly: a name chosen by a user (an agent called
 // "search-bot") must never turn a write into a read.
 var readPosts = map[string]bool{
-	"/api/agents/inspect":       true,
-	"/api/mcp/openapi/preview":  true,
-	"/api/relays/openapi-spec":  true,
-	"/api/relays/usage-preview": true,
+	"/api/agents/inspect":        true,
+	"/api/mcp/openapi/preview":   true,
+	"/api/relays/openapi-spec":   true,
+	"/api/relays/usage-preview":  true,
+	"/api/guardrails/rules/test": true,
+	"/api/guardrails/regex/test": true,
 }
 
 func isReadPost(path string) bool {

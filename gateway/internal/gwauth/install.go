@@ -11,6 +11,7 @@ import (
 	"github.com/A36J/Mcp-gateway/gateway/internal/accounts"
 	"github.com/A36J/Mcp-gateway/gateway/internal/audit"
 	"github.com/A36J/Mcp-gateway/gateway/internal/dac"
+	"github.com/A36J/Mcp-gateway/gateway/internal/guardrails"
 	"github.com/A36J/Mcp-gateway/gateway/internal/org"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -96,6 +97,14 @@ func Install(ctx context.Context, s *upstream.BifrostHTTPServer, logger schemas.
 		return nil, fmt.Errorf("audit log: %w", err)
 	}
 	go h.Audit.RunRetention(ctx)
+
+	// Guardrails (decision 6): rules and regex profiles, compiled.
+	h.Guardrails = &guardrails.Registry{DB: db, OnError: func(what string, err error) {
+		logger.Warn("gateway: %s doesn't compile and is not enforced: %v", what, err)
+	}}
+	if err := h.Guardrails.Reload(ctx); err != nil {
+		return nil, fmt.Errorf("guardrails: %w", err)
+	}
 
 	// Access profiles (decision 2): the governance store that enforces them.
 	if err := h.installProfiles(ctx, s, logger, db); err != nil {
