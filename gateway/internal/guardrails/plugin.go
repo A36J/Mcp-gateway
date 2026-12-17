@@ -489,15 +489,14 @@ func (p *Plugin) baseVars(ctx *schemas.BifrostContext) map[string]any {
 	if user != "" && p.RoleOf != nil {
 		role = p.RoleOf(ctx, user)
 	}
+	vk := strVal(ctx, schemas.BifrostContextKeyGovernanceVirtualKeyID)
+	team := strVal(ctx, schemas.BifrostContextKeyGovernanceTeamID)
+	teams := listVal(ctx, schemas.BifrostContextKeyGovernanceTeamIDs)
+	bus := listVal(ctx, schemas.BifrostContextKeyGovernanceBusinessUnitIDs)
+	customer := strVal(ctx, schemas.BifrostContextKeyGovernanceCustomerID)
 	return map[string]any{
-		"headers":        headers,
-		"virtual_key":    strVal(ctx, schemas.BifrostContextKeyGovernanceVirtualKeyID),
-		"user":           user,
-		"team":           strVal(ctx, schemas.BifrostContextKeyGovernanceTeamID),
-		"teams":          listVal(ctx, schemas.BifrostContextKeyGovernanceTeamIDs),
-		"business_units": listVal(ctx, schemas.BifrostContextKeyGovernanceBusinessUnitIDs),
-		"customer":       strVal(ctx, schemas.BifrostContextKeyGovernanceCustomerID),
-		"role":           role,
+		"headers": headers, "virtual_key": vk, "user": user, "team": team, "teams": teams,
+		"business_units": bus, "customer": customer, "role": role,
 	}
 }
 
