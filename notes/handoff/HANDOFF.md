@@ -4,6 +4,65 @@ Newest entry first. Each agent adds an entry before it stops.
 
 ---
 
+## 2026-12-17: agent session 1, update 16 (P4 built; review running)
+
+**On `claude/gateway-fork`, `2ea205619`.**
+
+- **P4 commits:**
+  - `012a06e88`, the runtime plugin (`guardrails/plugin.go`). Registered
+    builtin at order 5: after governance, level with routing.
+    - Input is evaluated once in PreRequestHook, and a block is answered
+      from PreLLMHook with a 400 `guardrail_intervention`.
+    - Raw passthrough bodies go through the integration's
+      `RawRequestBodyTextRewriter`, or the request is refused.
+    - Output streams:
+      - block-capable rules **hold**: the text is blanked per chunk and
+        released in the final chunk, or the stream ends with the error;
+      - redact-only rules use **holdback** (default 64 characters, cut
+        moved before any straddling match and onto a rune boundary);
+      - otherwise **pass**, and the text is evaluated at the end.
+    - Responses streams are held until `output_text.done`.
+    - MCP tool arguments and results.
+  - `3a919828a`, a name-check fix.
+  - `48e477022`, Reveal:
+    - the plugin keeps reversible mappings by request ID (not when content
+      logging is off);
+    - a GORM create hook on the logs pool (storehooks RoleLogs) stamps
+      `logs.redaction_mapping` (`enc:`/`json:` prefixed; encrypted when a
+      key is set);
+    - the wrapper adds `redaction_mapping` to GET `/api/logs/{id}` for
+      `Logs:Reveal`, with `no-store`, and audits
+      `log.redaction_revealed` (high).
+  - `2ea205619`, UI: Providers (regex profiles) and Rules pages, each with
+    a try-it box.
+- **Why held chunks are blanked, not skipped:** a stream-control skip
+  error makes the logging plugin end the log entry as an error (its
+  `isTerminal` treats any post-hook error as terminal). Upstream's
+  jsonparser plugin has the same issue.
+- **Live e2e** (`scratchpad/gr-e2e.sh`, `reveal-e2e.sh`, `gr-ui-e2e.js`;
+  the mock now echoes prompts that start with `echo:` and streams SSE):
+  - redaction rewrites the provider input;
+  - a block returns the 400 with only the profile name and description;
+  - a held stream returns the redacted text;
+  - the log shows detections under `guardrail_debug`;
+  - Reveal returns the mapping, and the audit event is written;
+  - the browser run creates a profile and a rule and tests both, with no
+    page errors.
+- **Known limits / not done:**
+  - MCP reveal (MCP tool logs get no mapping);
+  - the incidents view is still the fallback;
+  - `stream_replay_event_interval_ms` is ignored (one final chunk);
+  - `fail_closed` doesn't apply (regex can't fail);
+  - a blocked request's own input is logged by the logging plugin as
+    received.
+- **Next:**
+  1. P4 review findings.
+  2. P4b, custom code guardrails (webhook profiles + `guardrail.v1`, note
+     07 §9).
+  3. Follow-ups.
+
+---
+
 ## 2026-12-17: agent session 1, update 15 (P2b reviewed and done; P4 underway)
 
 **On `claude/gateway-fork`, `ffe2be7e8`.**

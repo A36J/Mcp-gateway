@@ -36,7 +36,8 @@ ask a fresh Opus subagent and follow it (decision 13).
   - [x] API (list, filterdata, export, detail, verify, chain verify), DAC on initiator, omit_ip, UI view (`d101cfc04`), review fixes (`c48092d21`)
 - [ ] P4 regex guardrails (steps 1–4 + verify; plugin built on the `Evaluator` interface, see 07 §9)
   - [x] regex engine + catalogue (`fecb1ff04`); store, rules, registry, API (`7b8c14e18`); evaluator (`12ed42286`)
-  - [ ] runtime plugin (LLM, MCP, streaming), Reveal, UI, e2e, review
+  - [x] runtime plugin (`012a06e88`), Reveal (`48e477022`), UI (`2ea205619`), live e2e
+  - [ ] review subagent and fixes
 - [ ] P4b custom code guardrails: `webhook` profiles + `guardrail.v1` (`research/07-custom-guardrails.md` §9)
 
 ---
