@@ -17,7 +17,7 @@ import (
 const guardrailPluginOrder = 5
 
 func (h *Handler) installGuardrailPlugin(ctx context.Context, s *upstream.BifrostHTTPServer, logger schemas.Logger, db *gorm.DB) error {
-	p := &guardrails.Plugin{Reg: h.Guardrails, RoleOf: func(ctx context.Context, userID string) string {
+	p := &guardrails.Plugin{Reg: h.Guardrails, Mappings: redactionMappings, RoleOf: func(ctx context.Context, userID string) string {
 		var u store.User
 		if db.WithContext(ctx).Select("role_id").Where("id = ?", userID).Take(&u).Error != nil || u.RoleID == nil {
 			return ""

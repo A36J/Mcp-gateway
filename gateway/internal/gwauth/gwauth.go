@@ -187,6 +187,7 @@ func (h *Handler) Wrap(next fasthttp.RequestHandler) fasthttp.RequestHandler {
 			h.beforeUpstream(ctx, method, path)
 			next(ctx)
 			h.afterUpstream(ctx, method, path)
+			h.revealAfterUpstream(ctx, p, method, path)
 		case isManagement(path):
 			next(ctx) // public upstream /api route
 		default:

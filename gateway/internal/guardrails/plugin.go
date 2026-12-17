@@ -39,6 +39,9 @@ type Plugin struct {
 	// RoleOf returns a user's role ID for the CEL `role` variable.
 	RoleOf   func(ctx context.Context, userID string) string
 	Holdback int
+	// Mappings keeps reversible mappings until the log row is written
+	// (Reveal); nil keeps none.
+	Mappings *Mappings
 }
 
 var (
@@ -107,7 +110,7 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 		return nil
 	}
 	out := set.Evaluate(Request{Target: TargetLLM, Phase: PhaseInput, Vars: st.vars, Texts: texts})
-	record(ctx, out, schemas.RedactionPhaseInput)
+	p.record(ctx, out, schemas.RedactionPhaseInput)
 	if out.Blocked {
 		st.block = interventionError(req.RequestType, out.Message, "")
 		return nil
@@ -151,7 +154,7 @@ func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 		return resp, bErr, nil
 	}
 	out := set.Evaluate(Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Texts: texts})
-	record(ctx, out, schemas.RedactionPhaseOutput)
+	p.record(ctx, out, schemas.RedactionPhaseOutput)
 	if out.Blocked {
 		return nil, interventionError(st.reqType, out.Message, ""), nil
 	}
@@ -246,7 +249,7 @@ func (p *Plugin) postStream(ctx *schemas.BifrostContext, set *Set, st *reqState,
 				vals := []string{release}
 				out := set.Evaluate(Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Counter: ss.counter,
 					Texts: []Text{{Get: func() string { return vals[0] }, Set: func(v string) { vals[0] = v }}}})
-				record(ctx, out, schemas.RedactionPhaseOutput)
+				p.record(ctx, out, schemas.RedactionPhaseOutput)
 				release = vals[0]
 				rest := pending[max(cut, 0):]
 				ss.text[c.Index].Reset()
@@ -276,7 +279,7 @@ func (p *Plugin) finishStream(ctx *schemas.BifrostContext, set *Set, st *reqStat
 	}
 	if len(texts) > 0 {
 		out := set.Evaluate(Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Counter: ss.counter, Texts: texts})
-		record(ctx, out, schemas.RedactionPhaseOutput)
+		p.record(ctx, out, schemas.RedactionPhaseOutput)
 		if out.Blocked && ss.mode != streamPass {
 			return nil, interventionError(st.reqType, out.Message, ""), nil
 		}
@@ -324,7 +327,7 @@ func (p *Plugin) postResponsesStream(ctx *schemas.BifrostContext, set *Set, st *
 		if ev.Type == schemas.ResponsesStreamResponseTypeOutputTextDone && ev.Text != nil {
 			out := set.Evaluate(Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Counter: ss.counter,
 				Texts: []Text{{Get: func() string { return *ev.Text }, Set: func(string) {}}}})
-			record(ctx, out, schemas.RedactionPhaseOutput)
+			p.record(ctx, out, schemas.RedactionPhaseOutput)
 		}
 		return resp, bErr, nil
 	}
@@ -336,7 +339,7 @@ func (p *Plugin) postResponsesStream(ctx *schemas.BifrostContext, set *Set, st *
 	case ev.Type == schemas.ResponsesStreamResponseTypeOutputTextDone && ev.Text != nil:
 		out := set.Evaluate(Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Counter: ss.counter,
 			Texts: []Text{{Get: func() string { return *ev.Text }, Set: func(v string) { ev.Text = &v }}}})
-		record(ctx, out, schemas.RedactionPhaseOutput)
+		p.record(ctx, out, schemas.RedactionPhaseOutput)
 		if out.Blocked {
 			ss.done = true
 			return nil, interventionError(st.reqType, out.Message, ""), nil
@@ -386,7 +389,7 @@ func (p *Plugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.BifrostMCP
 		return req, nil, nil
 	}
 	out := set.Evaluate(Request{Target: TargetMCP, Phase: PhaseMCPInput, Vars: vars, Texts: []Text{*args}})
-	record(ctx, out, schemas.RedactionPhaseInput)
+	p.record(ctx, out, schemas.RedactionPhaseInput)
 	if out.Blocked {
 		return req, &schemas.MCPPluginShortCircuit{Error: interventionError("mcp_tool_execution", out.Message, "")}, nil
 	}
@@ -414,7 +417,7 @@ func (p *Plugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schemas.BifrostM
 		return resp, bErr, nil
 	}
 	out := set.Evaluate(Request{Target: TargetMCP, Phase: PhaseMCPOutput, Vars: st.vars, Texts: texts})
-	record(ctx, out, schemas.RedactionPhaseOutput)
+	p.record(ctx, out, schemas.RedactionPhaseOutput)
 	if out.Blocked {
 		return nil, interventionError("mcp_tool_execution", out.Message, ""), nil
 	}
@@ -449,8 +452,15 @@ func interventionError(reqType schemas.RequestType, msg, code string) *schemas.B
 	return e
 }
 
-// record puts an outcome on the context in the log contract's types.
-func record(ctx *schemas.BifrostContext, out Outcome, phase schemas.RedactionPhase) {
+// record puts an outcome on the context in the log contract's types, and
+// keeps LLM reversible mappings for the log row (not when content logging
+// is off for the request: then nothing of the content is stored).
+func (p *Plugin) record(ctx *schemas.BifrostContext, out Outcome, phase schemas.RedactionPhase) {
+	if p.Mappings != nil && len(out.Reversible) > 0 {
+		if off, _ := schemas.ResolveAdminContentLogging(ctx); !off {
+			p.Mappings.Add(strVal(ctx, schemas.BifrostContextKeyRequestID), phase, out.Reversible)
+		}
+	}
 	for _, d := range out.Detections {
 		schemas.AppendGuardrailDetectionOnContext(ctx, d)
 	}

@@ -2,6 +2,7 @@ package gwauth
 
 import (
 	"context"
+	"github.com/A36J/Mcp-gateway/gateway/internal/guardrails"
 	"sync/atomic"
 
 	"github.com/A36J/Mcp-gateway/gateway/internal/dac"
@@ -22,12 +23,27 @@ import (
 // gives them the gateway's database.
 var lateDB atomic.Pointer[gorm.DB]
 
+// logsDB is the logs store's pool; redactionMappings holds reversible
+// mappings until their log rows are written.
+var (
+	logsDB            atomic.Pointer[gorm.DB]
+	redactionMappings = guardrails.NewMappings()
+)
+
 // lateProfiles is the profile service, once Install has built it.
 var lateProfiles atomic.Pointer[profiles.Service]
 
 // Prepare must be called before Bootstrap.
 func Prepare(s *upstream.BifrostHTTPServer) {
 	storehooks.RegisterPoolOpened(dac.RegisterCallbacks)
+	// Reversible redaction mappings reach their log rows as the rows are
+	// written (Reveal, note 05 §4.3).
+	storehooks.RegisterPoolOpened(func(role storehooks.Role, db *gorm.DB) {
+		if role == storehooks.RoleLogs && db != nil {
+			logsDB.Store(db)
+			guardrails.RegisterLogHook(db, redactionMappings, nil)
+		}
+	})
 	// Access-profile copies keep their limits in upstream's model-config
 	// table under these scopes.
 	tables.RegisterModelConfigScope(tables.ModelConfigScopeAccessProfile)
