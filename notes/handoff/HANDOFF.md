@@ -4,6 +4,61 @@ Newest entry first. Each agent adds an entry before it stops.
 
 ---
 
+## 2026-12-17: agent session 1, update 15 (P2b reviewed and done; P4 underway)
+
+**On `claude/gateway-fork`, `ffe2be7e8`.**
+
+- **P4 so far:**
+  - part 1, regex engine and catalogue (`fecb1ff04`);
+  - part 2, guardrail store, rules (CEL), registry and API (`7b8c14e18`);
+  - part 3, the rule evaluator `guardrails/evaluate.go` with tests (`12ed42286`).
+- **P2b review** (Opus subagent, 15 findings). Fixed in `ffe2be7e8`, with
+  tests (`profiles/review_test.go`, `gwauth/profilereview_test.go`):
+  - self-grant refused with G-6 (assign to yourself, override your own
+    budget, attach to your own group); assign maps to `AccessProfiles:Update`;
+  - activate/deactivate and role attach/detach need all-data scope;
+  - `allow_all_providers` copied per holder and moved by propagate;
+  - managed keys never fall back to their own fields (an inactive permit
+    when nothing is usable, because upstream reads an empty permit list as
+    unrestricted); lock kept; `relay_grants` locked;
+  - only the user or an all-data caller may mint a user's key;
+  - keys deleted through upstream: link removed, sync tolerant of not-found;
+  - copy expiry recomputed from the remaining assignments;
+  - propagate `group_ids` resolves to the groups' members;
+  - `disable_content_logging` stamped on the access-profile layer;
+  - overlapping sign-ins (grant changes append; commit reloads all of the
+    user's lines);
+  - snapshot: post-commit second bump, background TTL refresh, backoff;
+  - duplicate budget IDs; `ESCAPE` on SQLite; `created_by` widened
+    (`gw_0010`, Postgres only, because SQLite's AlterColumn drops indexes).
+- **Live e2e re-run on Postgres:** the rate limit refuses the 3rd request;
+  deactivating the only profile refuses the managed key (403), and the key
+  stays locked (409).
+- **Not fixed (accepted limits):**
+  - Finding 10: routing exclusion uses every copy's provider lines (already
+    in update 14's list).
+  - Finding 15 nits:
+    - batch settlement misses group copies' per-model lines;
+    - entity attach PUT lacks `remove_legacy_limits`;
+    - access-profile-scope model-config POSTs by all-data callers aren't
+      refused;
+    - propagate always writes `calendar_aligned`;
+    - override and propagate save whole budget rows;
+    - the agent-gateway validator holds the old store.
+  - The `/users/me/vk-creation-policy` route is already Self:View (the
+    reviewer misread it).
+- **Next:**
+  1. The guardrail plugin (LLM and MCP hooks, register in Install, CEL vars
+     from context).
+  2. Reveal.
+  3. UI.
+  4. Review.
+  5. P4b.
+- **Test note:** run Postgres package tests with `-p 1`; packages share the
+  test database.
+
+---
+
 ## 2026-12-17: agent session 1, update 14 (P2b built; review running)
 
 **On `claude/gateway-fork`, `7d7749277`.** The container restarted on

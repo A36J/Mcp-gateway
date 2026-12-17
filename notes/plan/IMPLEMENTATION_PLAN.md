@@ -27,14 +27,16 @@ ask a fresh Opus subagent and follow it (decision 13).
   - [ ] DAC census test (09 §9.1: every ScopedDB table is in the predicate map); tailor the setup checklist
   - [x] DAC matrix test (store level, SQLite + Postgres); Playwright Admin vs Viewer, live DAC on Postgres
   - [x] P2a review subagent: findings fixed (`f8f4eda99`); open items in handoff update 12
-- [ ] P2b access profiles (steps 1–4 + verify): design `research/10-access-profiles-integration.md` (decision 18), 14-step list there
+- [x] P2b access profiles (steps 1–4 + verify): design `research/10-access-profiles-integration.md` (decision 18), 14-step list there
   - [x] step 1 tables, step 3 materializer (`4fd06c48c`)
   - [x] steps 2–13: store, swap, service (`b75eb22b8`), API + e2e (`9b8b1688f`), resolvers/guards (`ebe3e499a`), roles + IdP (`fbac5e32a`), managed keys (`5cc2b2a91`), overrides/rotation/config file (`bd787176d`), UI (`7d7749277`)
-  - [ ] step 14 review subagent and fixes
+  - [x] step 14 review subagent and fixes (`ffe2be7e8`; accepted limits in handoff update 15)
 - [x] P3 audit (steps 1–4 + verify). Reviewed; fixes in `c48092d21`
   - [x] recorder, keys, chain, diff (`16fe3c809`); collector, auth events, our change records (`03f0a049c`)
   - [x] API (list, filterdata, export, detail, verify, chain verify), DAC on initiator, omit_ip, UI view (`d101cfc04`), review fixes (`c48092d21`)
 - [ ] P4 regex guardrails (steps 1–4 + verify; plugin built on the `Evaluator` interface, see 07 §9)
+  - [x] regex engine + catalogue (`fecb1ff04`); store, rules, registry, API (`7b8c14e18`); evaluator (`12ed42286`)
+  - [ ] runtime plugin (LLM, MCP, streaming), Reveal, UI, e2e, review
 - [ ] P4b custom code guardrails: `webhook` profiles + `guardrail.v1` (`research/07-custom-guardrails.md` §9)
 
 ---
