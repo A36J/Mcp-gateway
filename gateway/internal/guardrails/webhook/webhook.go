@@ -1,0 +1,426 @@
+// Package webhook calls custom (code) guardrails: an operator-run HTTP
+// service that receives the guardrail.v1 payload and returns a verdict
+// (note 07 §2, §5). The service runs in any language and loads its own
+// environment.
+package webhook
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/A36J/Mcp-gateway/gateway/internal/guardrails/gv1"
+	"github.com/maximhq/bifrost/framework/encrypt"
+)
+
+// EnvAllowedHosts lists the hosts webhook guardrails may call
+// (comma-separated "host" or "host:port"). Empty allows none.
+const EnvAllowedHosts = "GATEWAY_GUARDRAIL_WEBHOOK_HOSTS"
+
+const (
+	MaxRequestBytes  = 4 << 20
+	MaxResponseBytes = 1 << 20
+	DefaultTimeout   = 5 // seconds
+	DefaultEvalChars = 512
+	// Redacted is what API responses show for a literal secret; sending it
+	// back unchanged keeps the stored value.
+	Redacted = "<redacted>"
+)
+
+// Capabilities a profile declares (they decide the streaming strategy).
+const (
+	CapBlock     = "block"
+	CapRedact    = "redact"
+	CapTransform = "transform"
+)
+
+// Auth is a header sent with each call.
+type Auth struct {
+	Header string `json:"header"`
+	Value  string `json:"value"` // secret
+}
+
+// Config is a webhook profile's configuration. Secret fields (URL,
+// SecretParams values, Auth.Value, SigningSecret) hold "env.NAME"
+// references or literals; literals are encrypted at rest when an
+// encryption key is set.
+type Config struct {
+	URL               string            `json:"url"`
+	Params            map[string]any    `json:"params,omitempty"`
+	SecretParams      map[string]string `json:"secret_params,omitempty"`
+	Auth              *Auth             `json:"auth,omitempty"`
+	SigningSecret     string            `json:"signing_secret,omitempty"`
+	Capabilities      []string          `json:"capabilities"`
+	IncludeMedia      bool              `json:"include_media,omitempty"`
+	IncludeReasoning  bool              `json:"include_reasoning,omitempty"`
+	StreamEvalChars   int               `json:"stream_eval_chars,omitempty"`
+	RedactionStrategy string            `json:"redaction_strategy,omitempty"`
+	RedactionMode     string            `json:"redaction_mode,omitempty"`
+	Timeout           int               `json:"timeout,omitempty"` // seconds
+}
+
+// Normalize validates the configuration and fills defaults.
+func (c *Config) Normalize() error {
+	if strings.TrimSpace(c.URL) == "" {
+		return errors.New("url is required")
+	}
+	for _, s := range c.secrets() {
+		if strings.HasPrefix(*s, "vault.") {
+			return errors.New("vault references are not supported; use env.NAME or a literal")
+		}
+	}
+	if !strings.HasPrefix(c.URL, "env.") && !strings.HasPrefix(c.URL, prefixSealed) && c.URL != Redacted {
+		if err := checkURL(c.URL); err != nil {
+			return err
+		}
+	}
+	for _, cap := range c.Capabilities {
+		if !slices.Contains([]string{CapBlock, CapRedact, CapTransform}, cap) {
+			return fmt.Errorf("unknown capability %q", cap)
+		}
+	}
+	if c.Capabilities == nil {
+		c.Capabilities = []string{}
+	}
+	if c.Timeout <= 0 {
+		c.Timeout = DefaultTimeout
+	}
+	if c.Timeout > 60 {
+		return errors.New("timeout is at most 60 seconds")
+	}
+	if c.StreamEvalChars <= 0 {
+		c.StreamEvalChars = DefaultEvalChars
+	}
+	if c.RedactionStrategy == "" {
+		c.RedactionStrategy = "replace"
+	}
+	if !slices.Contains([]string{"replace", "mask", "hash"}, c.RedactionStrategy) {
+		return fmt.Errorf("redaction_strategy %q", c.RedactionStrategy)
+	}
+	if c.RedactionMode == "" {
+		c.RedactionMode = "runtime"
+	}
+	if !slices.Contains([]string{"runtime", "runtime_reversible", "logs_only"}, c.RedactionMode) {
+		return fmt.Errorf("redaction_mode %q", c.RedactionMode)
+	}
+	if c.Auth != nil && strings.TrimSpace(c.Auth.Header) == "" {
+		return errors.New("auth.header is required")
+	}
+	if c.Auth != nil {
+		switch strings.ToLower(c.Auth.Header) {
+		case "content-type", "content-length", "host", "x-gateway-signature":
+			return fmt.Errorf("auth.header can't be %s", c.Auth.Header)
+		}
+	}
+	return nil
+}
+
+// Can reports whether the profile may block, redact or transform.
+func (c *Config) Can(cap string) bool { return slices.Contains(c.Capabilities, cap) }
+
+func (c *Config) secrets() []*string {
+	out := []*string{&c.URL, &c.SigningSecret}
+	if c.Auth != nil {
+		out = append(out, &c.Auth.Value)
+	}
+	for k := range c.SecretParams {
+		v := c.SecretParams[k]
+		out = append(out, &v)
+	}
+	return out
+}
+
+// prefixSealed marks an encrypted literal.
+const prefixSealed = "sealed:"
+
+func seal(v string) (string, error) {
+	if v == "" || strings.HasPrefix(v, "env.") || strings.HasPrefix(v, prefixSealed) || !encrypt.IsEnabled() {
+		return v, nil
+	}
+	ct, err := encrypt.EncryptStrict(v)
+	if err != nil {
+		return "", err
+	}
+	return prefixSealed + ct[0], nil
+}
+
+// resolve returns a secret's value: an env reference's variable, a
+// sealed literal decrypted, or the literal.
+func resolve(v string) (string, error) {
+	switch {
+	case strings.HasPrefix(v, "env."):
+		return os.Getenv(strings.TrimPrefix(v, "env.")), nil
+	case strings.HasPrefix(v, prefixSealed):
+		return encrypt.Decrypt(strings.TrimPrefix(v, prefixSealed))
+	}
+	return v, nil
+}
+
+func keep(in, prev string) string {
+	if in == Redacted {
+		return prev
+	}
+	return in
+}
+
+// Seal prepares a configuration for storage: secrets sent back as
+// Redacted keep their stored value (prev, nil on create) and literals
+// are encrypted.
+func (c *Config) Seal(prev *Config) error {
+	var p Config
+	if prev != nil {
+		p = *prev
+	}
+	c.URL = keep(c.URL, p.URL)
+	c.SigningSecret = keep(c.SigningSecret, p.SigningSecret)
+	if c.Auth != nil {
+		pv := ""
+		if p.Auth != nil {
+			pv = p.Auth.Value
+		}
+		c.Auth.Value = keep(c.Auth.Value, pv)
+	}
+	for k, v := range c.SecretParams {
+		c.SecretParams[k] = keep(v, p.SecretParams[k])
+	}
+	if c.URL == Redacted || c.URL == "" {
+		return errors.New("url is required")
+	}
+	var err error
+	if c.URL, err = seal(c.URL); err != nil {
+		return err
+	}
+	if c.SigningSecret, err = seal(c.SigningSecret); err != nil {
+		return err
+	}
+	if c.Auth != nil {
+		if c.Auth.Value, err = seal(c.Auth.Value); err != nil {
+			return err
+		}
+	}
+	for k, v := range c.SecretParams {
+		if c.SecretParams[k], err = seal(v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func redact(v string) string {
+	if v == "" || strings.HasPrefix(v, "env.") {
+		return v
+	}
+	return Redacted
+}
+
+// Redacted is the configuration as API responses and audit records show
+// it: env references as they are, literal secrets as Redacted.
+func (c Config) Redacted() Config {
+	out := c
+	out.URL, out.SigningSecret = redact(c.URL), redact(c.SigningSecret)
+	if c.Auth != nil {
+		a := *c.Auth
+		a.Value = redact(a.Value)
+		out.Auth = &a
+	}
+	if c.SecretParams != nil {
+		out.SecretParams = map[string]string{}
+		for k, v := range c.SecretParams {
+			out.SecretParams[k] = redact(v)
+		}
+	}
+	return out
+}
+
+// ResolvedParams is params plus the resolved secret params, as sent in
+// profile.params.
+func (c *Config) ResolvedParams() (map[string]any, error) {
+	out := map[string]any{}
+	for k, v := range c.Params {
+		out[k] = v
+	}
+	for k, v := range c.SecretParams {
+		r, err := resolve(v)
+		if err != nil {
+			return nil, fmt.Errorf("secret param %s: %w", k, err)
+		}
+		out[k] = r
+	}
+	return out, nil
+}
+
+func checkURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return errors.New("url must be an http(s) URL")
+	}
+	if u.User != nil {
+		return errors.New("url must not carry credentials; use auth")
+	}
+	return nil
+}
+
+// AllowedHosts reads the allowlist from the environment.
+func AllowedHosts() []string {
+	var out []string
+	for _, h := range strings.Split(os.Getenv(EnvAllowedHosts), ",") {
+		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+func hostAllowed(u *url.URL, allowed []string) bool {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		port = map[string]string{"http": "80", "https": "443"}[u.Scheme]
+	}
+	for _, a := range allowed {
+		if h, p, err := net.SplitHostPort(a); err == nil {
+			if strings.Trim(h, "[]") == host && p == port {
+				return true
+			}
+		} else if strings.Trim(a, "[]") == host {
+			return true
+		}
+	}
+	return false
+}
+
+// Sign is the X-Gateway-Signature value for a body at time t:
+// "t=<unix>,v1=<hex hmac-sha256(secret, "<unix>.<body>")>".
+func Sign(secret string, t time.Time, body []byte) string {
+	ts := strconv.FormatInt(t.Unix(), 10)
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte(ts + "."))
+	mac.Write(body)
+	return "t=" + ts + ",v1=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+// Client calls webhook guardrails.
+type Client struct {
+	HTTP *http.Client
+	// Allowed returns the host allowlist; nil reads EnvAllowedHosts.
+	Allowed func() []string
+	Now     func() time.Time
+}
+
+// NewClient returns a client that never follows redirects (a redirect
+// could leave the allowlist).
+func NewClient() *Client {
+	return &Client{HTTP: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+		return errors.New("redirects are not followed")
+	}}}
+}
+
+// Error is a failed call; the rule's fail_closed decides what it means.
+type Error struct{ Reason string }
+
+func (e *Error) Error() string { return "custom guardrail: " + e.Reason }
+
+func callErr(format string, a ...any) error { return &Error{Reason: fmt.Sprintf(format, a...)} }
+
+// Call sends the payload and returns the service's verdict, validated
+// against the payload's slots, and how long the call took.
+func (c *Client) Call(ctx context.Context, cfg *Config, p *gv1.Payload, slots map[string]gv1.Slot) (*gv1.Verdict, time.Duration, error) {
+	start := time.Now()
+	raw, err := resolve(cfg.URL)
+	if err != nil || raw == "" {
+		return nil, 0, callErr("the url can't be resolved")
+	}
+	u, err := url.Parse(raw)
+	if err != nil || checkURL(raw) != nil {
+		return nil, 0, callErr("the url is invalid")
+	}
+	allowed := AllowedHosts()
+	if c.Allowed != nil {
+		allowed = c.Allowed()
+	}
+	if !hostAllowed(u, allowed) {
+		return nil, 0, callErr("host %s is not in %s", u.Host, EnvAllowedHosts)
+	}
+	body, err := json.Marshal(p)
+	if err != nil {
+		return nil, 0, callErr("payload: %v", err)
+	}
+	if len(body) > MaxRequestBytes {
+		return nil, 0, callErr("payload is larger than %d bytes", MaxRequestBytes)
+	}
+	timeout := time.Duration(cfg.Timeout) * time.Second
+	if timeout <= 0 {
+		timeout = DefaultTimeout * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, raw, bytes.NewReader(body))
+	if err != nil {
+		return nil, 0, callErr("request: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "gateway-guardrail/"+gv1.Version)
+	now := time.Now
+	if c.Now != nil {
+		now = c.Now
+	}
+	if cfg.SigningSecret != "" {
+		secret, err := resolve(cfg.SigningSecret)
+		if err != nil {
+			return nil, 0, callErr("signing secret can't be resolved")
+		}
+		req.Header.Set("X-Gateway-Signature", Sign(secret, now(), body))
+	}
+	if cfg.Auth != nil {
+		v, err := resolve(cfg.Auth.Value)
+		if err != nil {
+			return nil, 0, callErr("auth value can't be resolved")
+		}
+		req.Header.Set(cfg.Auth.Header, v)
+	}
+	hc := c.HTTP
+	if hc == nil {
+		hc = NewClient().HTTP
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, time.Since(start), callErr("timed out after %s", timeout)
+		}
+		return nil, time.Since(start), callErr("call failed")
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, MaxResponseBytes+1))
+	took := time.Since(start)
+	if err != nil {
+		return nil, took, callErr("reading the response failed")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return nil, took, callErr("the service answered %d", resp.StatusCode)
+	}
+	if len(data) > MaxResponseBytes {
+		return nil, took, callErr("response is larger than %d bytes", MaxResponseBytes)
+	}
+	var v gv1.Verdict
+	if err := json.Unmarshal(data, &v); err != nil {
+		return nil, took, callErr("the verdict is not valid JSON")
+	}
+	if err := v.Validate(slots); err != nil {
+		return nil, took, callErr("invalid verdict: %v", err)
+	}
+	return &v, took, nil
+}

@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "guardrail.v1",
+  "title": "guardrail.v1",
+  "description": "What a custom (code) guardrail receives, and the verdict it returns. Provider-independent: the same conversation arrives in the same shape whatever API or provider the client used.",
+  "$defs": {
+    "part": {
+      "type": "object",
+      "required": ["path", "type"],
+      "properties": {
+        "path": {"type": "string", "description": "Anchor for spans and replacements, e.g. m3.p0, s0.p0, r.p0, a, x.p0"},
+        "type": {"enum": ["text", "refusal", "reasoning", "image", "file", "audio", "tool_call", "tool_result"]},
+        "text": {"type": "string"},
+        "media_type": {"type": "string"},
+        "url": {"type": "string"},
+        "sha256": {"type": "string"},
+        "size": {"type": "integer"},
+        "data": {"type": "string", "description": "base64; only with include_media"},
+        "filename": {"type": "string"},
+        "id": {"type": "string"},
+        "name": {"type": "string"},
+        "arguments": {"description": "tool_call arguments: a JSON object (a string when the model produced invalid JSON)"},
+        "tool_call_id": {"type": "string"},
+        "parts": {"type": "array", "items": {"$ref": "#/$defs/part"}},
+        "is_error": {"type": "boolean"}
+      }
+    },
+    "message": {
+      "type": "object",
+      "required": ["index", "role", "parts"],
+      "properties": {
+        "index": {"type": "integer"},
+        "role": {"enum": ["user", "assistant", "tool"]},
+        "name": {"type": "string"},
+        "parts": {"type": "array", "items": {"$ref": "#/$defs/part"}}
+      }
+    },
+    "payload": {
+      "type": "object",
+      "required": ["version", "phase", "request_id", "rule", "profile", "mode", "identity", "headers"],
+      "properties": {
+        "version": {"const": "v1"},
+        "phase": {"enum": ["input", "output", "mcp-input", "mcp-output"]},
+        "request_id": {"type": "string"},
+        "rule": {"type": "object", "properties": {"id": {"type": "integer"}, "name": {"type": "string"}}},
+        "profile": {"type": "object", "properties": {"id": {"type": "integer"}, "name": {"type": "string"}, "params": {"type": "object"}}},
+        "mode": {"enum": ["enforce", "monitor"]},
+        "identity": {
+          "type": "object",
+          "properties": {
+            "user_id": {"type": "string"}, "virtual_key_id": {"type": "string"},
+            "team_ids": {"type": "array", "items": {"type": "string"}},
+            "business_unit_ids": {"type": "array", "items": {"type": "string"}},
+            "customer_id": {"type": "string"}, "role_id": {"type": "string"}
+          }
+        },
+        "headers": {"type": "object", "additionalProperties": {"type": "string"}},
+        "llm": {
+          "type": "object",
+          "properties": {
+            "provider": {"type": "string"}, "model": {"type": "string"}, "request_type": {"type": "string"},
+            "params": {"type": "object"},
+            "system": {"type": "array", "items": {"$ref": "#/$defs/part"}},
+            "tools": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "description": {"type": "string"}, "parameters_schema": {}}}},
+            "messages": {"type": "array", "items": {"$ref": "#/$defs/message"}}
+          }
+        },
+        "response": {
+          "type": "object",
+          "properties": {
+            "message": {"$ref": "#/$defs/message"},
+            "finish_reason": {"type": "string"},
+            "usage": {"type": "object", "properties": {"prompt_tokens": {"type": "integer"}, "completion_tokens": {"type": "integer"}, "total_tokens": {"type": "integer"}}}
+          }
+        },
+        "stream": {"type": "object", "properties": {"state": {"enum": ["partial", "final"]}, "seq": {"type": "integer"}, "released_chars": {"type": "integer"}}},
+        "mcp": {
+          "type": "object",
+          "properties": {
+            "client": {"type": "string"}, "tool": {"type": "string"}, "arguments": {},
+            "result": {"type": "object", "properties": {"parts": {"type": "array", "items": {"$ref": "#/$defs/part"}}, "is_error": {"type": "boolean"}}}
+          }
+        },
+        "callback": {"type": "object", "properties": {"base_url": {"type": "string"}, "token": {"type": "string"}, "expires_at": {"type": "string"}}}
+      }
+    },
+    "verdict": {
+      "type": "object",
+      "required": ["version", "action"],
+      "properties": {
+        "version": {"const": "v1"},
+        "action": {"enum": ["allow", "detect", "redact", "transform", "block"]},
+        "reason": {"type": "string", "maxLength": 200, "description": "Reaches the client on block: never put matched content here."},
+        "entity_types": {"type": "array", "items": {"type": "string"}},
+        "spans": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["path", "start", "end"],
+            "properties": {
+              "path": {"type": "string"},
+              "start": {"type": "integer", "minimum": 0, "description": "Unicode code points"},
+              "end": {"type": "integer"},
+              "entity_type": {"type": "string"},
+              "action": {"enum": ["detect", "redact", "block"]}
+            }
+          }
+        },
+        "replacements": {
+          "type": "array",
+          "description": "transform only: replaces a whole part's text (tool_call arguments must stay a JSON object)",
+          "items": {"type": "object", "required": ["path", "text"], "properties": {"path": {"type": "string"}, "text": {"type": "string"}}}
+        },
+        "usage": {"type": "object"},
+        "metadata": {"description": "at most 4 KiB"}
+      }
+    }
+  },
+  "type": "object",
+  "properties": {
+    "payload": {"$ref": "#/$defs/payload"},
+    "verdict": {"$ref": "#/$defs/verdict"}
+  }
+}
