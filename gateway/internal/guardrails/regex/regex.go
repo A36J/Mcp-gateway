@@ -290,6 +290,16 @@ func Compile(c Config) (*Engine, error) {
 	return e, nil
 }
 
+// Can reports whether any pattern or keyword can block, and whether any
+// can rewrite text at runtime.
+func (e *Engine) Can() (block, redact bool) {
+	for _, r := range e.rules {
+		block = block || r.action == ActionBlock
+		redact = redact || (r.action == ActionRedact && r.mode != ModeLogsOnly)
+	}
+	return
+}
+
 // Holdback is how many trailing characters a stream must hold back so a
 // match split across chunks is still found.
 func (e *Engine) Holdback() int { return e.holdback }
