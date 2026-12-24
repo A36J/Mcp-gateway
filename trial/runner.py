@@ -17,6 +17,7 @@ import yaml
 
 REPO = Path(__file__).resolve().parent.parent
 AGENT_DIR = REPO / "trial" / "agent"
+PI_ENTRY = REPO / "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
 MODEL = "claude-sonnet-4-6"
 
 
@@ -117,7 +118,12 @@ def _environment(home: Path, timeout: float) -> dict[str, str]:
         HOME=str(home),
         USERPROFILE=str(home),
         PATH=os.pathsep.join([str(pi_dir), env.get("PATH", "")]),
-        OMNIGENT_PI_PATH=_find_program("pi", pi_dir),
+        # gateway-pi instead of pi: on Windows npm's pi.cmd would lose all of
+        # Omnigent's command line after the first newline.
+        OMNIGENT_PI_PATH=_find_program("gateway-pi", Path(sys.executable).parent),
+        GATEWAY_PI_ENTRY=str(PI_ENTRY),
+        # Omnigent filters Pi's environment; this list is how a name gets through.
+        OMNIGENT_RUNNER_ENV_PASSTHROUGH="GATEWAY_PI_ENTRY",
         OMNIGENT_NO_UPDATE_CHECK="1",
         OMNIGENT_HEADLESS_TIMEOUT_S=str(timeout),
         DO_NOT_TRACK="1",

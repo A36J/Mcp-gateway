@@ -1,7 +1,7 @@
 # Trial result
 
-Problems found inside Omnigent 0.27.0 or Pi 1.11.0. Each has a test marked
-`xfail(strict=True)`, which fails the run once the problem is gone.
+Problems found with Omnigent 0.27.0 and Pi 1.11.0. One that is still open has a
+test marked `xfail(strict=True)`, which fails the run once the problem is gone.
 
 ## An offline gateway takes over 3 minutes and gives no clear error
 
@@ -23,5 +23,21 @@ Why:
 - The agent's `llm.retry` setting can't shorten it: Omnigent passes that to some
   agents but not to Pi (`omnigent/runtime/workflow.py`, `_build_pi_spawn_env`).
   Tried with `max_retries: 1`; the turn still took 196 seconds.
-- A headless run replaces the turn's error with the message about 120 seconds
-  (`omnigent/chat.py`, `_run_bound_turn`).
+- A headless run replaces the real error with a generic "did not complete within
+  120s" message (`omnigent/chat.py`, `_run_bound_turn`).
+
+## Windows: npm's `pi.cmd` would lose most of Omnigent's command line
+
+This comes from reading the source. It has not been confirmed on Windows.
+
+npm installs Pi on Windows as `pi.cmd`, which runs through `cmd.exe`, and
+`cmd.exe` stops reading the command line at the first newline. Omnigent passes
+its system prompt, which has several lines, as an argument
+(`omnigent/inner/pi_executor.py`, `_PiRpcSession.start`). Everything after the
+first newline would be lost: the gateway tools, the limits on Pi's own tools,
+and the hook that enforces the shell rule.
+
+Unlike the problem above, this one has a fix here and no `xfail`: the runner
+starts Pi through `gateway-pi` (`pi_launcher/`), which runs Pi with `node` and
+no shell. `trial/tests/test_pi_launcher.py` checks that arguments arrive
+unchanged.

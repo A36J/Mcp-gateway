@@ -37,7 +37,7 @@ def test_home_with_space_and_accent(gateway, tmp_path):
 
 @pytest.mark.xfail(
     strict=True,
-    raises=subprocess.TimeoutExpired,
+    raises=(subprocess.TimeoutExpired, AssertionError),
     reason="Omnigent has Pi retry for 3 minutes and then loses the error: docs/trial-result.md",
 )
 def test_gateway_offline(home):
@@ -51,7 +51,9 @@ def test_gateway_offline(home):
 
     assert result.exit_code != 0, result.output
     assert result.seconds < 60, result.output
-    assert result.output.strip()
+    # The error names the problem: the refused connection, or the address.
+    address = url.removeprefix("http://")
+    assert "refused" in result.output.lower() or address in result.output, result.output
 
 
 def test_refused_key_has_no_fallback(home):
@@ -111,3 +113,4 @@ def test_without_sh_on_path(gateway, home, tmp_path):
     result = run_turn("hello", gateway_url=gateway.url, key=KEY, home=home, env=env)
 
     assert result.exit_code == 0, result.output
+    assert model_requests(gateway), result.output

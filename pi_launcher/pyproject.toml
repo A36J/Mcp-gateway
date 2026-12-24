@@ -1,0 +1,14 @@
+# pip installs the console script as a real .exe on Windows, so no cmd.exe reads
+# Pi's command line; npm's pi.cmd stops reading it at the first newline.
+[build-system]
+requires = ["flit_core==4.2.0"]
+build-backend = "flit_core.buildapi"
+
+[project]
+name = "gateway-pi"
+version = "1"
+description = "Start Pi with node, without a shell"
+requires-python = ">=3.12"
+
+[project.scripts]
+gateway-pi = "gateway_pi:main"
