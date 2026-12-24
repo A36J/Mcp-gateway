@@ -1,0 +1,16 @@
+spec_version: 1
+name: gateway-pi
+executor:
+  type: omnigent
+  config: {harness: pi}
+prompt: You are a helpful assistant.
+os_env: {type: caller_process, cwd: ., sandbox: {type: none}}
+guardrails:
+  policies:
+    block_shell:
+      type: function
+      function:
+        path: omnigent.policies.builtins.cel.cel_policy
+        arguments:
+          expression: 'event.type == "tool_call" && (event.data.name == "sys_os_shell" || event.data.name == "bash") ? {"result": "DENY"} : {"result": "ALLOW"}'
+          reason: SHELL-BLOCKED

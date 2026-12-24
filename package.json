@@ -1,0 +1,8 @@
+{
+  "name": "gateway-client",
+  "private": true,
+  "engines": { "node": ">=22.19" },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "1.11.0"
+  }
+}

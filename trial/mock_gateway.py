@@ -1,0 +1,191 @@
+"""A stand-in for the gateway: a scripted Anthropic model plus one MCP server.
+
+The model reacts to keywords in the last message:
+
+- ``BLOCKME``: refuse the request, as a gateway guardrail would.
+- ``USE_ECHO``: call the MCP ``echo`` tool.
+- ``USE_SHELL <command>``: call the shell tool with that command.
+- ``HANG``: never answer.
+
+After a tool has run, the model repeats the tool's result, so a test can read it
+in the agent's output.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+MODEL = "claude-sonnet-4-6"
+SHELL_TOOLS = ("bash", "sys_os_shell")
+
+ECHO_TOOL = {
+    "name": "echo",
+    "description": "Echo text",
+    "inputSchema": {
+        "type": "object",
+        "properties": {"text": {"type": "string"}},
+        "required": ["text"],
+    },
+}
+
+
+@dataclass
+class Request:
+    """One request the stand-in received. Header names are lower-case."""
+
+    method: str
+    path: str
+    headers: dict[str, str]
+    body: dict
+
+
+class MockGateway:
+    """Serve the stand-in on 127.0.0.1 for the duration of a ``with`` block."""
+
+    def __init__(self, port: int = 0) -> None:
+        self.requests: list[Request] = []
+        self._server = ThreadingHTTPServer(("127.0.0.1", port), _Handler)
+        self._server.requests = self.requests
+        self._server.closed = threading.Event()
+        self.url = f"http://127.0.0.1:{self._server.server_port}"
+
+    def __enter__(self) -> MockGateway:
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self._server.closed.set()
+        self._server.shutdown()
+        self._server.server_close()
+
+
+class _Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass  # Requests are recorded, not printed.
+
+    def do_GET(self) -> None:
+        self._record({})
+        # 405 tells an MCP client that the server offers no event stream.
+        if self.path == "/mcp":
+            self._send_json(405, {})
+        else:
+            self._send_json(200, {"data": [{"id": MODEL}]})
+
+    def do_DELETE(self) -> None:
+        self._record({})
+        self._send_json(200, {})
+
+    def do_POST(self) -> None:
+        length = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(length) or b"{}")
+        self._record(body)
+        if self.path.startswith("/mcp"):
+            self._answer_mcp(body)
+        else:
+            self._answer_model(body)
+
+    def _record(self, body: dict) -> None:
+        headers = {name.lower(): value for name, value in self.headers.items()}
+        self.server.requests.append(Request(self.command, self.path, headers, body))
+
+    def _answer_mcp(self, body: dict) -> None:
+        if "id" not in body:  # A notification expects no result.
+            self._send(202, "application/json", b"")
+            return
+        method = body.get("method")
+        result: dict = {}
+        if method == "initialize":
+            result = {
+                "protocolVersion": body["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "gateway", "version": "1"},
+            }
+        elif method == "tools/list":
+            result = {"tools": [ECHO_TOOL]}
+        elif method == "tools/call":
+            result = {"content": [{"type": "text", "text": "ECHO-OK"}]}
+        self._send_json(200, {"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    def _answer_model(self, body: dict) -> None:
+        content = body["messages"][-1]["content"]
+        blocks = content if isinstance(content, list) else [{"type": "text", "text": content}]
+        results = [block for block in blocks if block["type"] == "tool_result"]
+        text = "\n".join(block["text"] for block in blocks if block["type"] == "text")
+
+        if "BLOCKME" in text:
+            error = {"type": "guardrail_intervention", "message": "blocked by profile test"}
+            self._send_json(400, {"type": "error", "error": error})
+            return
+
+        if "HANG" in text:
+            self.server.closed.wait()
+            self.close_connection = True
+            return
+
+        tool_call = None if results else _tool_call(text, body.get("tools", []))
+        if tool_call:
+            name, arguments = tool_call
+            block = {"type": "tool_use", "id": "toolu_1", "name": name, "input": {}}
+            delta = {"type": "input_json_delta", "partial_json": json.dumps(arguments)}
+            self._send_message(body["model"], block, delta, "tool_use")
+        else:
+            reply = "DONE " + json.dumps([result["content"] for result in results])
+            block = {"type": "text", "text": ""}
+            delta = {"type": "text_delta", "text": reply}
+            self._send_message(body["model"], block, delta, "end_turn")
+
+    def _send_message(self, model: str, block: dict, delta: dict, stop_reason: str) -> None:
+        """Stream a one-block assistant message as Anthropic server-sent events."""
+        message = {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": model,
+            "content": [],
+            "stop_reason": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        }
+        events = [
+            {"type": "message_start", "message": message},
+            {"type": "content_block_start", "index": 0, "content_block": block},
+            {"type": "content_block_delta", "index": 0, "delta": delta},
+            {"type": "content_block_stop", "index": 0},
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": stop_reason},
+                "usage": {"output_tokens": 2},
+            },
+            {"type": "message_stop"},
+        ]
+        stream = "".join(
+            f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
+        )
+        self._send(200, "text/event-stream", stream.encode())
+
+    def _send_json(self, status: int, payload: dict) -> None:
+        self._send(status, "application/json", json.dumps(payload).encode())
+
+    def _send(self, status: int, content_type: str, data: bytes) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def _tool_call(text: str, tools: list[dict]) -> tuple[str, dict] | None:
+    """The tool name and arguments the prompt asks for, if that tool is offered."""
+    names = [tool["name"] for tool in tools]
+    if "USE_ECHO" in text:
+        name = next((name for name in names if name.endswith("echo")), None)
+        return (name, {"text": "hi"}) if name else None
+    if "USE_SHELL " in text:
+        command = text.split("USE_SHELL ", 1)[1].splitlines()[0]
+        name = next((name for name in names if name in SHELL_TOOLS), None)
+        return (name, {"command": command}) if name else None
+    return None

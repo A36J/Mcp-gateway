@@ -1,0 +1,5 @@
+name: gateway
+transport: http
+url: ${GATEWAY_URL}/mcp
+headers:
+  Authorization: Bearer ${GATEWAY_KEY}
