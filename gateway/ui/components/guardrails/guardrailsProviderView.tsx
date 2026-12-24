@@ -38,6 +38,8 @@ export interface RegexProfile {
 	enabled: boolean;
 	patterns: RegexPattern[];
 	keywords?: RegexKeyword[];
+	sampling_rate?: number;
+	timeout?: number;
 	updated_at?: string;
 }
 interface CatalogueEntry {
@@ -53,7 +55,8 @@ interface Detection {
 	action: string;
 }
 
-const ACTIONS = ["detect", "redact", "block"];
+const ACTIONS = ["detect_only", "redact", "block"];
+const actionLabel = (a: string) => (a === "detect_only" ? "detect" : a);
 const STRATEGIES = ["replace", "mask", "hash"];
 const MODES = [
 	["runtime", "Rewrite the request"],
@@ -67,12 +70,15 @@ interface Draft {
 	enabled: boolean;
 	patterns: RegexPattern[];
 	keywords: RegexKeyword[];
+	// Config fields this form doesn't edit (sampling rate, timeout), sent
+	// back unchanged.
+	rest?: Record<string, unknown>;
 }
 
 const emptyDraft = (): Draft => ({ name: "", enabled: true, patterns: [{ prebuilt: "email", action: "redact" }], keywords: [] });
 
 function actionBadge(a?: string) {
-	const action = a || "detect";
+	const action = actionLabel(a || "detect_only");
 	return (
 		<Badge variant={action === "block" ? "destructive" : action === "redact" ? "default" : "secondary"} className="font-normal">
 			{action}
@@ -112,7 +118,7 @@ export default function GuardrailsProviderView() {
 		return <div className="text-muted-foreground p-8 text-sm">You don't have permission to view guardrail profiles.</div>;
 	}
 
-	const config = (d: Draft) => ({ patterns: d.patterns, keywords: d.keywords.filter((k) => k.keyword.trim() !== "") });
+	const config = (d: Draft) => ({ ...(d.rest ?? {}), patterns: d.patterns, keywords: d.keywords.filter((k) => k.keyword.trim() !== "") });
 
 	const save = async () => {
 		if (!draft) return;
@@ -204,7 +210,14 @@ export default function GuardrailsProviderView() {
 								key={p.id}
 								className="cursor-pointer"
 								onClick={() => {
-									setDraft({ id: p.id, name: p.name, enabled: p.enabled, patterns: p.patterns ?? [], keywords: p.keywords ?? [] });
+									setDraft({
+										id: p.id,
+										name: p.name,
+										enabled: p.enabled,
+										patterns: p.patterns ?? [],
+										keywords: p.keywords ?? [],
+										rest: { sampling_rate: p.sampling_rate, timeout: p.timeout },
+									});
 									setResult(null);
 								}}
 							>
@@ -213,7 +226,7 @@ export default function GuardrailsProviderView() {
 									<div className="flex flex-wrap gap-1">
 										{(p.patterns ?? []).slice(0, 4).map((x, i) => (
 											<Badge key={i} variant="outline" className="font-normal">
-												{x.prebuilt || x.entity_type || "custom"} · {x.action || "detect"}
+												{x.prebuilt || x.entity_type || "custom"} · {actionLabel(x.action || "detect_only")}
 											</Badge>
 										))}
 										{(p.patterns ?? []).length > 4 && <span className="text-muted-foreground text-xs">+{p.patterns.length - 4}</span>}
@@ -264,7 +277,7 @@ export default function GuardrailsProviderView() {
 									<Button
 										variant="outline"
 										size="sm"
-										onClick={() => setDraft({ ...draft, patterns: [...draft.patterns, { pattern: "", action: "detect", entity_type: "CUSTOM" }] })}
+										onClick={() => setDraft({ ...draft, patterns: [...draft.patterns, { pattern: "", action: "detect_only", entity_type: "CUSTOM" }] })}
 									>
 										<Plus className="h-4 w-4" /> Add pattern
 									</Button>
@@ -288,14 +301,14 @@ export default function GuardrailsProviderView() {
 													))}
 												</SelectContent>
 											</Select>
-											<Select value={p.action || "detect"} onValueChange={(v) => setPattern(i, { action: v })}>
+											<Select value={p.action || "detect_only"} onValueChange={(v) => setPattern(i, { action: v })}>
 												<SelectTrigger className="w-28">
 													<SelectValue />
 												</SelectTrigger>
 												<SelectContent>
 													{ACTIONS.map((a) => (
 														<SelectItem key={a} value={a}>
-															{a}
+															{actionLabel(a)}
 														</SelectItem>
 													))}
 												</SelectContent>
@@ -393,7 +406,7 @@ export default function GuardrailsProviderView() {
 											<SelectContent>
 												{ACTIONS.map((a) => (
 													<SelectItem key={a} value={a}>
-														{a}
+														{actionLabel(a)}
 													</SelectItem>
 												))}
 											</SelectContent>

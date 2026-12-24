@@ -88,10 +88,14 @@ func (h *Handler) ruleProfiles(id uint) []uint {
 	return out
 }
 
-func (h *Handler) profileExists(_ string, id uint) bool {
-	var n int64
-	h.db().Model(&store.GuardrailProfile{}).Where("id = ? AND provider_name = ?", id, "regex").Count(&n)
-	return n > 0
+// profileExistsFor reports whether a profile the caller can see exists:
+// a rule may only name visible profiles.
+func (h *Handler) profileExistsFor(ctx *fasthttp.RequestCtx) func(provider string, id uint) bool {
+	return func(provider string, id uint) bool {
+		var n int64
+		guardVisible(ctx, h.db().Model(&store.GuardrailProfile{})).Where("id = ? AND provider_name = ?", id, provider).Count(&n)
+		return n > 0
+	}
 }
 
 func (h *Handler) listRules2(ctx *fasthttp.RequestCtx, _ *Principal, _ []string) {
@@ -140,7 +144,7 @@ func (h *Handler) getRule(ctx *fasthttp.RequestCtx, _ *Principal, params []strin
 
 // saveRule validates and stores a rule and its ordered profiles.
 func (h *Handler) saveRule(ctx *fasthttp.RequestCtx, row *store.GuardrailRule, in guardrails.Rule) bool {
-	ids, err := in.Validate(h.profileExists)
+	ids, err := in.Validate(h.profileExistsFor(ctx))
 	if err != nil {
 		guardErr(ctx, err)
 		return false
@@ -228,10 +232,15 @@ func (h *Handler) deleteRule(ctx *fasthttp.RequestCtx, _ *Principal, params []st
 		return
 	}
 	before := guardrails.FromRow(row, h.ruleProfiles(row.ID))
-	h.db().Transaction(func(tx *gorm.DB) error {
-		tx.Where("rule_id = ?", row.ID).Delete(&store.GuardrailRuleProfile{})
+	if err := h.db().Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("rule_id = ?", row.ID).Delete(&store.GuardrailRuleProfile{}).Error; err != nil {
+			return err
+		}
 		return tx.Delete(&store.GuardrailRule{}, "id = ?", row.ID).Error
-	})
+	}); err != nil {
+		sendError(ctx, fasthttp.StatusInternalServerError, "could not delete the rule")
+		return
+	}
 	h.reloadGuardrails()
 	lib.RecordAuditChange(ctx, "guardrail_rule.deleted", "guardrail", params[0], row.Name, before, nil)
 	ctx.SetStatusCode(fasthttp.StatusNoContent)
@@ -363,14 +372,9 @@ func (h *Handler) deleteRegex(ctx *fasthttp.RequestCtx, _ *Principal, _ []string
 	if !ok {
 		return
 	}
-	var used int64
-	h.db().Model(&store.GuardrailRuleProfile{}).Where("profile_id = ?", row.ID).Count(&used)
-	if used > 0 {
-		sendError(ctx, fasthttp.StatusConflict, "rules still use this profile; remove it from them first")
+	if !h.deleteProfileRow(ctx, row.ID) {
 		return
 	}
-	h.db().Delete(&store.GuardrailProfile{}, "id = ?", row.ID)
-	h.reloadGuardrails()
 	lib.RecordAuditChange(ctx, "guardrail_config.deleted", "guardrail", strconv.Itoa(int(row.ID)), row.PolicyName, profileFlat(row), nil)
 	ctx.SetStatusCode(fasthttp.StatusNoContent)
 }
@@ -387,6 +391,7 @@ func scanText(cfgs []regex.Config, text string, chained bool) ([]detectionView, 
 	working := text
 	verdict := ""
 	counter := map[string]int{}
+	var all []regex.Span
 	for _, c := range cfgs {
 		eng, err := regex.Compile(c)
 		if err != nil {
@@ -403,7 +408,16 @@ func scanText(cfgs []regex.Config, text string, chained bool) ([]detectionView, 
 		if v := regex.Verdict(spans); v == regex.ActionBlock || (v == regex.ActionRedact && verdict != regex.ActionBlock) || (verdict == "" && v != "") {
 			verdict = v
 		}
-		working = regex.Redact(subject, spans, []string{regex.ModeRuntime, regex.ModeReversible, regex.ModeLogsOnly}, counter).Text
+		if chained {
+			working = regex.Redact(subject, spans, []string{regex.ModeRuntime, regex.ModeReversible, regex.ModeLogsOnly}, counter).Text
+		} else {
+			all = append(all, spans...)
+		}
+	}
+	if !chained {
+		// Independent profiles all see the original; their redactions
+		// apply together, as at runtime.
+		working = regex.Redact(text, regex.Merge(all), []string{regex.ModeRuntime, regex.ModeReversible, regex.ModeLogsOnly}, counter).Text
 	}
 	return out, working, verdict
 }
@@ -440,7 +454,7 @@ func (h *Handler) testRule(ctx *fasthttp.RequestCtx, _ *Principal, _ []string) {
 	if !readJSON(ctx, &in) {
 		return
 	}
-	ids, err := in.Rule.Validate(h.profileExists)
+	ids, err := in.Rule.Validate(h.profileExistsFor(ctx))
 	if err != nil {
 		guardErr(ctx, err)
 		return
@@ -455,7 +469,7 @@ func (h *Handler) testRule(ctx *fasthttp.RequestCtx, _ *Principal, _ []string) {
 		var cfgs []regex.Config
 		for _, id := range ids {
 			var p store.GuardrailProfile
-			if h.db().First(&p, "id = ?", id).Error != nil || !p.Enabled {
+			if guardVisible(ctx, h.db().Model(&store.GuardrailProfile{})).Where("id = ?", id).Take(&p).Error != nil || !p.Enabled {
 				continue
 			}
 			var c regex.Config
@@ -486,4 +500,31 @@ func (h *Handler) regexCatalogue(ctx *fasthttp.RequestCtx, _ *Principal, _ []str
 			"description": c.Description, "pattern": c.Pattern, "streaming_holdback_chars": hb})
 	}
 	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"patterns": out, "pii_template": regex.PIITemplate})
+}
+
+var errProfileInUse = errors.New("profile in use")
+
+// deleteProfileRow deletes a profile no rule uses, checking and deleting
+// in one transaction (a rule added meanwhile can't be left dangling).
+func (h *Handler) deleteProfileRow(ctx *fasthttp.RequestCtx, id uint) bool {
+	err := h.db().Transaction(func(tx *gorm.DB) error {
+		var used int64
+		if err := tx.Model(&store.GuardrailRuleProfile{}).Where("profile_id = ?", id).Count(&used).Error; err != nil {
+			return err
+		}
+		if used > 0 {
+			return errProfileInUse
+		}
+		return tx.Delete(&store.GuardrailProfile{}, "id = ?", id).Error
+	})
+	switch {
+	case errors.Is(err, errProfileInUse):
+		sendError(ctx, fasthttp.StatusConflict, "rules still use this profile; remove it from them first")
+		return false
+	case err != nil:
+		sendError(ctx, fasthttp.StatusInternalServerError, "could not delete the profile")
+		return false
+	}
+	h.reloadGuardrails()
+	return true
 }

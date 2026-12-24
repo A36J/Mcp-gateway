@@ -90,6 +90,8 @@ type Handler struct {
 	GovStore *profiles.Store
 	// Guardrails holds the compiled rules; nil serves no guardrail API.
 	Guardrails *guardrails.Registry
+	// GuardrailCallbacks issues callback tokens to custom guardrails.
+	GuardrailCallbacks *guardrails.Callbacks
 
 	routes map[string]fasthttp.RequestHandler
 	flows  *flowStore

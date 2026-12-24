@@ -3,6 +3,7 @@ package guardrails
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -13,35 +14,39 @@ import (
 // PluginName is the guardrail plugin's registered name.
 const PluginName = "gateway-guardrails"
 
-// DefaultHoldback is how many trailing characters a redact-only output
-// stream keeps back, so a match split across chunks is still caught.
+// DefaultHoldback is the least a redact-only output stream keeps back
+// (characters); profiles may ask for more (a pattern's
+// streaming_holdback_chars).
 const DefaultHoldback = 64
 
 // Plugin enforces the guardrail rules on LLM and MCP traffic (note 05 §5).
 //
 // Input is evaluated once per request in PreRequestHook (its rewrites are
 // committed for every fallback attempt); a block is answered from
-// PreLLMHook with a 400 guardrail_intervention short-circuit. Output is
-// evaluated in PostLLMHook: whole responses directly; streams by the
-// strategy the matched rules need:
+// PreLLMHook with a 400 guardrail_intervention short-circuit. Requests of
+// a type the plugin can't read are refused when an input rule selects
+// them (fail closed). Output is evaluated in PostLLMHook: whole responses
+// directly; streams by the strategy the matched rules need:
 //   - rules that may block: the stream is held (chunks go out with their
-//     text blanked) and the text is released in the final chunk, or the
-//     stream ends with the block error;
-//   - rules that may only redact: text is released as it is scanned,
-//     minus a holdback tail;
+//     text, tool calls and logprobs removed) and everything is released in
+//     the final chunk, or the stream ends with the block error;
+//   - rules that may only redact: content is released as it is scanned,
+//     minus a holdback tail; tool calls, refusals and reasoning are held
+//     to the end;
 //   - otherwise chunks pass and the text is evaluated at the end, for the
 //     logs.
 //
 // Results go on the context in the log contract's types
-// (GuardrailMetadata, RedactionData).
+// (GuardrailMetadata, RedactionData); the logging plugin copies them to
+// the request's log row when its content is logged.
 type Plugin struct {
 	Reg *Registry
 	// RoleOf returns a user's role ID for the CEL `role` variable.
 	RoleOf   func(ctx context.Context, userID string) string
 	Holdback int
-	// Mappings keeps reversible mappings until the log row is written
-	// (Reveal); nil keeps none.
-	Mappings *Mappings
+	// Callbacks checks the tokens custom guardrails send when they call
+	// the gateway themselves; nil accepts none.
+	Callbacks *Callbacks
 }
 
 var (
@@ -61,21 +66,43 @@ type reqState struct {
 	block   *schemas.BifrostError
 	stream  bool
 	reqType schemas.RequestType
-	out     *streamState
+	// draws keeps the request's sampling decisions for every evaluation.
+	draws map[string]bool
+	out   *streamState
+}
+
+func newState(vars map[string]any, t schemas.RequestType) *reqState {
+	return &reqState{vars: vars, reqType: t, stream: isStream(t), draws: map[string]bool{}}
+}
+
+// choiceAcc is what a stream choice has produced so far.
+type choiceAcc struct {
+	content   strings.Builder // all of it (pass, hold) or the unreleased tail (holdback)
+	refusal   strings.Builder
+	reasoning strings.Builder
+	tools     map[int]*toolAcc
+	order     []int
+	finish    *string
+}
+
+type toolAcc struct {
+	id, typ, name *string
+	args          strings.Builder
 }
 
 type streamState struct {
-	mode    int // streamPass, streamHold, streamHoldback
+	set     *Set // the rules as the stream started
+	attempt int  // fallback index the state belongs to
+	mode    int  // streamPass, streamHold, streamHoldback
+	hold    int  // holdback characters
 	counter map[string]int
-	// Per choice index: all text so far (pass, hold) or the text not yet
-	// released (holdback).
-	text   map[int]*strings.Builder
-	role   map[int]bool
-	finish map[int]*string
-	// Responses streams: replacements made at output_text.done, applied
-	// to the later events that repeat the text.
-	applied map[string]string
-	done    bool
+	choices map[int]*choiceAcc
+	order   []int
+	// Responses streams: replacements made when a text was evaluated,
+	// applied to the later events that repeat it.
+	applied   map[string]string
+	evaluated bool
+	done      bool
 }
 
 const (
@@ -89,6 +116,11 @@ func stateOf(ctx *schemas.BifrostContext) *reqState {
 	return st
 }
 
+func attemptOf(ctx *schemas.BifrostContext) int {
+	n, _ := ctx.Value(schemas.BifrostContextKeyFallbackIndex).(int)
+	return n
+}
+
 // ---- LLM -------------------------------------------------------------
 
 // PreRequestHook evaluates the input phase once per request.
@@ -97,22 +129,28 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 		return nil
 	}
 	set := p.Reg.Get()
-	if set == nil || len(set.Rules) == 0 || !textRequest(req.RequestType) {
+	if set == nil || len(set.Rules) == 0 {
 		return nil
 	}
-	st := &reqState{vars: p.llmVars(ctx, req), reqType: req.RequestType, stream: isStream(req.RequestType)}
+	if p.callbackCall(ctx) {
+		return nil // a custom guardrail's own call: governed, logged, not guarded again
+	}
+	st := newState(p.llmVars(ctx, req), req.RequestType)
 	ctx.SetValue(stateKey{}, st)
+	if !textRequest(req.RequestType) {
+		if contentRequest(req.RequestType) {
+			st.block = p.refuseUnreadable(set, st, req.RequestType)
+		}
+		return nil
+	}
 	if len(set.Applicable(TargetLLM, PhaseInput)) == 0 {
 		return nil
 	}
 	texts := requestTexts(req)
-	if len(texts) == 0 {
-		return nil
-	}
-	out := set.Evaluate(Request{Target: TargetLLM, Phase: PhaseInput, Vars: st.vars, Texts: texts})
-	p.record(ctx, out, schemas.RedactionPhaseInput)
+	out := set.Evaluate(Request{Target: TargetLLM, Phase: PhaseInput, Vars: st.vars, Texts: texts, Draws: st.draws})
+	record(ctx, out, schemas.RedactionPhaseInput)
 	if out.Blocked {
-		st.block = interventionError(req.RequestType, out.Message, "")
+		st.block = interventionError(req.RequestType, out.Message, out.Code)
 		return nil
 	}
 	if out.Rewritten && rawBody(ctx, req) != nil {
@@ -120,6 +158,22 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 		// request: carry the replacements into them, or refuse.
 		if err := rewriteRaw(ctx, req, out.Runtime); err != nil {
 			st.block = interventionError(req.RequestType, "Blocked by guardrail: the request's content could not be redacted", "guardrail_unavailable")
+		}
+	}
+	return nil
+}
+
+// refuseUnreadable fails closed for a content-bearing request the plugin
+// can't read (passthrough, embeddings, realtime, …) when an input rule
+// selects it.
+func (p *Plugin) refuseUnreadable(set *Set, st *reqState, t schemas.RequestType) *schemas.BifrostError {
+	for _, r := range set.Applicable(TargetLLM, PhaseInput) {
+		if !sampled(st.draws, fmt.Sprintf("r%d", r.Row.ID), r.Row.SamplingRate, defaultDraw) {
+			continue
+		}
+		ok, err := Matches(r.Program, Vars(TargetLLM, st.vars))
+		if ok || (err != nil && r.Row.FailClosed) {
+			return interventionError(t, fmt.Sprintf("Blocked by guardrail rule %q: %s requests can't be inspected", r.Row.Name, t), "guardrail_unavailable")
 		}
 	}
 	return nil
@@ -139,24 +193,21 @@ func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 	if st == nil || st.block != nil || p.Reg == nil {
 		return resp, bErr, nil
 	}
-	set := p.Reg.Get()
-	if set == nil || len(set.Applicable(TargetLLM, PhaseOutput)) == 0 {
-		return resp, bErr, nil
-	}
 	if st.stream {
-		return p.postStream(ctx, set, st, resp, bErr)
+		return p.postStream(ctx, st, resp, bErr)
 	}
-	if resp == nil {
+	set := p.Reg.Get()
+	if resp == nil || set == nil || len(set.Applicable(TargetLLM, PhaseOutput)) == 0 {
 		return resp, bErr, nil
 	}
 	texts := responseTexts(resp)
 	if len(texts) == 0 {
 		return resp, bErr, nil
 	}
-	out := set.Evaluate(Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Texts: texts})
-	p.record(ctx, out, schemas.RedactionPhaseOutput)
+	out := set.Evaluate(Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Texts: texts, Draws: st.draws})
+	record(ctx, out, schemas.RedactionPhaseOutput)
 	if out.Blocked {
-		return nil, interventionError(st.reqType, out.Message, ""), nil
+		return nil, interventionError(st.reqType, out.Message, out.Code), nil
 	}
 	return resp, bErr, nil
 }
@@ -166,205 +217,336 @@ func isFinal(ctx *schemas.BifrostContext) bool {
 	return b
 }
 
-func (p *Plugin) postStream(ctx *schemas.BifrostContext, set *Set, st *reqState, resp *schemas.BifrostResponse, bErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+func (p *Plugin) newStream(ctx *schemas.BifrostContext) *streamState {
+	set := p.Reg.Get()
+	ss := &streamState{set: set, attempt: attemptOf(ctx), counter: map[string]int{}, choices: map[int]*choiceAcc{}, applied: map[string]string{}}
+	if set == nil || len(set.Applicable(TargetLLM, PhaseOutput)) == 0 {
+		ss.set = nil
+		return ss
+	}
+	block, redact := set.CanAct(TargetLLM, PhaseOutput)
+	switch {
+	case block:
+		ss.mode = streamHold
+	case redact:
+		ss.mode = streamHoldback
+	}
+	ss.hold = max(p.Holdback, DefaultHoldback, set.Holdback(TargetLLM, PhaseOutput))
+	return ss
+}
+
+func (ss *streamState) choice(i int) *choiceAcc {
+	c := ss.choices[i]
+	if c == nil {
+		c = &choiceAcc{tools: map[int]*toolAcc{}}
+		ss.choices[i] = c
+		ss.order = append(ss.order, i)
+	}
+	return c
+}
+
+func (p *Plugin) postStream(ctx *schemas.BifrostContext, st *reqState, resp *schemas.BifrostResponse, bErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	if st.out == nil {
-		block, redact := set.CanAct(TargetLLM, PhaseOutput)
-		mode := streamPass
-		switch {
-		case block:
-			mode = streamHold
-		case redact:
-			mode = streamHoldback
-		}
-		st.out = &streamState{mode: mode, counter: map[string]int{}, text: map[int]*strings.Builder{},
-			role: map[int]bool{}, finish: map[int]*string{}, applied: map[string]string{}}
+	// A failed attempt (the provider's error, or a fallback starting)
+	// leaves nothing to carry over: the next attempt starts afresh.
+	if bErr != nil {
+		st.out = nil
+		return resp, bErr, nil
+	}
+	if st.out == nil || st.out.attempt != attemptOf(ctx) {
+		st.out = p.newStream(ctx)
 	}
 	ss := st.out
-	if ss.done {
+	if ss.done || ss.set == nil {
 		return resp, bErr, nil
 	}
 	final := isFinal(ctx)
 	if resp != nil && resp.ResponsesStreamResponse != nil {
-		return p.postResponsesStream(ctx, set, st, resp, bErr, final)
+		return p.postResponsesStream(ctx, st, resp, final)
 	}
-	if resp == nil || (resp.ChatResponse == nil && resp.TextCompletionResponse == nil) {
-		if final {
-			return p.finishStream(ctx, set, st, resp, bErr)
-		}
-		return resp, bErr, nil
+	var choices []*schemas.BifrostResponseChoice
+	if resp != nil {
+		choices = streamChoices(resp)
 	}
-	choices := streamChoices(resp)
 	for _, c := range choices {
-		b := ss.text[c.Index]
-		if b == nil {
-			b = &strings.Builder{}
-			ss.text[c.Index] = b
-		}
-		if d := deltaOf(c); d != nil {
-			b.WriteString(*d)
-		}
-		if c.ChatStreamResponseChoice != nil && c.Delta != nil && c.Delta.Role != nil {
-			ss.role[c.Index] = true
-		}
+		acc := ss.choice(c.Index)
 		if c.FinishReason != nil {
-			ss.finish[c.Index] = c.FinishReason
+			acc.finish = c.FinishReason
 		}
-	}
-	switch ss.mode {
-	case streamPass:
-		if final {
-			_, e, _ := p.finishStream(ctx, set, st, resp, bErr)
-			return resp, e, nil
+		if d := c.TextCompletionResponseChoice; d != nil && d.Text != nil {
+			acc.content.WriteString(*d.Text)
 		}
-		return resp, bErr, nil
-	case streamHold:
-		if !final {
-			// Held: the chunk goes out with its text blanked. (Not a
-			// stream-control skip: the logging plugin reads any post-hook
-			// error as the end of the stream.)
-			for _, c := range choices {
-				setDelta(c, "")
+		if c.ChatStreamResponseChoice == nil || c.Delta == nil {
+			continue
+		}
+		d := c.Delta
+		if d.Content != nil {
+			acc.content.WriteString(*d.Content)
+		}
+		if d.Refusal != nil {
+			acc.refusal.WriteString(*d.Refusal)
+		}
+		if d.Reasoning != nil {
+			acc.reasoning.WriteString(*d.Reasoning)
+		}
+		for _, tc := range d.ToolCalls {
+			t := acc.tools[int(tc.Index)]
+			if t == nil {
+				t = &toolAcc{}
+				acc.tools[int(tc.Index)] = t
+				acc.order = append(acc.order, int(tc.Index))
 			}
-			return resp, bErr, nil
-		}
-		return p.finishStream(ctx, set, st, resp, bErr)
-	default: // holdback
-		if final {
-			return p.finishStream(ctx, set, st, resp, bErr)
-		}
-		hold := p.Holdback
-		if hold <= 0 {
-			hold = DefaultHoldback
-		}
-		for _, c := range choices {
-			pending := ss.text[c.Index].String()
-			cut := set.SafeCut(TargetLLM, PhaseOutput, pending, len(pending)-hold)
-			for cut > 0 && !utf8.RuneStart(pending[cut]) {
-				cut--
+			if tc.ID != nil {
+				t.id = tc.ID
 			}
-			release := pending[:max(cut, 0)]
-			if release != "" {
-				vals := []string{release}
-				out := set.Evaluate(Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Counter: ss.counter,
-					Texts: []Text{{Get: func() string { return vals[0] }, Set: func(v string) { vals[0] = v }}}})
-				p.record(ctx, out, schemas.RedactionPhaseOutput)
-				release = vals[0]
-				rest := pending[max(cut, 0):]
-				ss.text[c.Index].Reset()
-				ss.text[c.Index].WriteString(rest)
+			if tc.Type != nil {
+				t.typ = tc.Type
 			}
-			setDelta(c, release)
-		}
-		return resp, bErr, nil
-	}
-}
-
-// finishStream evaluates what a stream still holds at its end: everything
-// (pass, hold) or the unreleased tail (holdback). Hold and holdback
-// release it as this final chunk's text.
-func (p *Plugin) finishStream(ctx *schemas.BifrostContext, set *Set, st *reqState, resp *schemas.BifrostResponse, bErr *schemas.BifrostError) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
-	ss := st.out
-	ss.done = true
-	idx := make([]int, 0, len(ss.text))
-	vals := map[int]*string{}
-	var texts []Text
-	for i, b := range ss.text {
-		v := b.String()
-		vals[i] = &v
-		idx = append(idx, i)
-		ptr := vals[i]
-		texts = append(texts, Text{Get: func() string { return *ptr }, Set: func(s string) { *ptr = s }})
-	}
-	if len(texts) > 0 {
-		out := set.Evaluate(Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Counter: ss.counter, Texts: texts})
-		p.record(ctx, out, schemas.RedactionPhaseOutput)
-		if out.Blocked && ss.mode != streamPass {
-			return nil, interventionError(st.reqType, out.Message, ""), nil
+			if tc.Function.Name != nil {
+				t.name = tc.Function.Name
+			}
+			t.args.WriteString(tc.Function.Arguments)
 		}
 	}
 	if ss.mode == streamPass {
+		if final {
+			if _, e := p.finishStream(ctx, st, nil); e != nil {
+				return resp, e, nil
+			}
+		}
 		return resp, bErr, nil
+	}
+	if final {
+		r, e := p.finishStream(ctx, st, resp)
+		return r, e, nil
+	}
+	// Held or held back: only scanned content leaves now.
+	for _, c := range choices {
+		c.LogProbs = nil
+		release := ""
+		if ss.mode == streamHoldback {
+			release = p.releaseContent(ctx, st, ss.choice(c.Index))
+		}
+		if c.TextCompletionResponseChoice != nil {
+			c.Text = &release
+		}
+		if c.ChatStreamResponseChoice != nil && c.Delta != nil {
+			c.Delta.Content = &release
+			c.Delta.Refusal, c.Delta.Reasoning, c.Delta.ReasoningDetails, c.Delta.ToolCalls = nil, nil, nil, nil
+		}
+	}
+	return resp, nil, nil
+}
+
+// releaseContent returns the part of a choice's unreleased content that
+// can leave now: all but the holdback tail, cut before any match that
+// straddles it, redacted.
+func (p *Plugin) releaseContent(ctx *schemas.BifrostContext, st *reqState, acc *choiceAcc) string {
+	ss := st.out
+	pending := acc.content.String()
+	n := utf8.RuneCountInString(pending)
+	if n <= ss.hold {
+		return ""
+	}
+	cut := runeOffset(pending, n-ss.hold)
+	cut = ss.set.SafeCut(TargetLLM, PhaseOutput, pending, cut)
+	if cut <= 0 {
+		return ""
+	}
+	release := pending[:cut]
+	out := ss.set.Evaluate(Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Draws: st.draws, Counter: ss.counter,
+		Texts: []Text{{Get: func() string { return release }, Set: func(v string) { release = v }}}})
+	record(ctx, out, schemas.RedactionPhaseOutput)
+	rest := pending[cut:]
+	acc.content.Reset()
+	acc.content.WriteString(rest)
+	return release
+}
+
+func runeOffset(s string, n int) int {
+	i := 0
+	for off := range s {
+		if i == n {
+			return off
+		}
+		i++
+	}
+	return len(s)
+}
+
+// finishStream evaluates what a stream holds at its end: everything
+// (pass, hold) or the unreleased content tail plus held tool calls,
+// refusals and reasoning (holdback). Hold and holdback release it in the
+// final chunk (resp; nil in pass mode, which only records).
+func (p *Plugin) finishStream(ctx *schemas.BifrostContext, st *reqState, resp *schemas.BifrostResponse) (*schemas.BifrostResponse, *schemas.BifrostError) {
+	ss := st.out
+	ss.done = true
+	type released struct {
+		content, refusal, reasoning string
+		args                        map[int]string
+	}
+	rel := map[int]*released{}
+	var texts []Text
+	for _, i := range ss.order {
+		acc := ss.choices[i]
+		r := &released{content: acc.content.String(), refusal: acc.refusal.String(), reasoning: acc.reasoning.String(), args: map[int]string{}}
+		rel[i] = r
+		texts = append(texts, Text{Get: func() string { return r.content }, Set: func(v string) { r.content = v }},
+			Text{Get: func() string { return r.refusal }, Set: func(v string) { r.refusal = v }},
+			Text{Get: func() string { return r.reasoning }, Set: func(v string) { r.reasoning = v }})
+		for _, ti := range acc.order {
+			ti := ti
+			r.args[ti] = acc.tools[ti].args.String()
+			texts = append(texts, jsonTexts(func() string { return r.args[ti] }, func(v string) { r.args[ti] = v })...)
+		}
+	}
+	out := ss.set.Evaluate(Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Draws: st.draws, Counter: ss.counter, Texts: texts})
+	record(ctx, out, schemas.RedactionPhaseOutput)
+	if ss.mode == streamPass {
+		return nil, nil
+	}
+	if out.Blocked {
+		return nil, interventionError(st.reqType, out.Message, out.Code)
 	}
 	if resp == nil {
 		resp = &schemas.BifrostResponse{}
 	}
-	// One final chunk carries the released text of every choice.
-	if resp.TextCompletionResponse != nil {
+	// One final chunk carries what was held of every choice, keeping
+	// whatever else the provider's final chunk carried (usage, ids).
+	if st.reqType == schemas.TextCompletionStreamRequest {
+		if resp.TextCompletionResponse == nil {
+			resp.TextCompletionResponse = &schemas.BifrostTextCompletionResponse{}
+		}
 		var cs []schemas.BifrostResponseChoice
-		for _, i := range idx {
-			cs = append(cs, schemas.BifrostResponseChoice{Index: i, FinishReason: ss.finish[i],
-				TextCompletionResponseChoice: &schemas.TextCompletionResponseChoice{Text: vals[i]}})
+		for _, i := range ss.order {
+			text := rel[i].content
+			cs = append(cs, schemas.BifrostResponseChoice{Index: i, FinishReason: ss.choices[i].finish,
+				TextCompletionResponseChoice: &schemas.TextCompletionResponseChoice{Text: &text}})
 		}
 		resp.TextCompletionResponse.Choices = cs
-		return resp, bErr, nil
+		return resp, nil
 	}
 	if resp.ChatResponse == nil {
 		resp.ChatResponse = &schemas.BifrostChatResponse{}
 	}
 	var cs []schemas.BifrostResponseChoice
-	for _, i := range idx {
-		d := &schemas.ChatStreamResponseChoiceDelta{Content: vals[i]}
+	for _, i := range ss.order {
+		acc, r := ss.choices[i], rel[i]
+		content := r.content
+		d := &schemas.ChatStreamResponseChoiceDelta{Content: &content}
 		if ss.mode == streamHold {
 			d.Role = schemas.Ptr(string(schemas.ChatMessageRoleAssistant))
 		}
-		cs = append(cs, schemas.BifrostResponseChoice{Index: i, FinishReason: ss.finish[i],
+		if r.refusal != "" {
+			v := r.refusal
+			d.Refusal = &v
+		}
+		if r.reasoning != "" {
+			v := r.reasoning
+			d.Reasoning = &v
+		}
+		for _, ti := range acc.order {
+			t := acc.tools[ti]
+			d.ToolCalls = append(d.ToolCalls, schemas.ChatAssistantMessageToolCall{Index: uint16(ti), ID: t.id, Type: t.typ,
+				Function: schemas.ChatAssistantMessageToolCallFunction{Name: t.name, Arguments: r.args[ti]}})
+		}
+		cs = append(cs, schemas.BifrostResponseChoice{Index: i, FinishReason: acc.finish,
 			ChatStreamResponseChoice: &schemas.ChatStreamResponseChoice{Delta: d}})
 	}
 	resp.ChatResponse.Choices = cs
-	return resp, bErr, nil
+	return resp, nil
 }
 
 // postResponsesStream: Responses-API streams. With rules that may act,
-// text deltas are dropped and the text is evaluated at its
-// output_text.done event, whose rewritten text the client receives; the
-// later events repeating the text get the same replacements.
-func (p *Plugin) postResponsesStream(ctx *schemas.BifrostContext, set *Set, st *reqState, resp *schemas.BifrostResponse, bErr *schemas.BifrostError, final bool) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+// every delta (text, refusal, reasoning, function-call arguments) goes out
+// blank and without logprobs; the text is evaluated at its .done event,
+// which the client receives rewritten, and the later events repeating it
+// (content_part.done, output_item.done, response.completed) get the same
+// replacements. A stream that never sent a .done event is evaluated on
+// its completed response.
+func (p *Plugin) postResponsesStream(ctx *schemas.BifrostContext, st *reqState, resp *schemas.BifrostResponse, final bool) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
 	ss := st.out
 	ev := resp.ResponsesStreamResponse
-	if ss.mode == streamPass {
-		if ev.Type == schemas.ResponsesStreamResponseTypeOutputTextDone && ev.Text != nil {
-			out := set.Evaluate(Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Counter: ss.counter,
-				Texts: []Text{{Get: func() string { return *ev.Text }, Set: func(string) {}}}})
-			p.record(ctx, out, schemas.RedactionPhaseOutput)
+	enforce := ss.mode != streamPass
+	var blockMsg, blockCode string
+	evaluate := func(texts []Text) bool {
+		if len(texts) == 0 {
+			return false
 		}
-		return resp, bErr, nil
-	}
-	switch {
-	case ev.Type == schemas.ResponsesStreamResponseTypeOutputTextDelta:
-		empty := ""
-		ev.Delta = &empty // held until output_text.done (see postStream)
-		return resp, bErr, nil
-	case ev.Type == schemas.ResponsesStreamResponseTypeOutputTextDone && ev.Text != nil:
-		out := set.Evaluate(Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Counter: ss.counter,
-			Texts: []Text{{Get: func() string { return *ev.Text }, Set: func(v string) { ev.Text = &v }}}})
-		p.record(ctx, out, schemas.RedactionPhaseOutput)
-		if out.Blocked {
-			ss.done = true
-			return nil, interventionError(st.reqType, out.Message, ""), nil
+		if !enforce {
+			for i := range texts {
+				texts[i].Set = func(string) {}
+			}
 		}
+		ss.evaluated = true
+		out := ss.set.Evaluate(Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Draws: st.draws, Counter: ss.counter, Texts: texts})
+		record(ctx, out, schemas.RedactionPhaseOutput)
 		for k, v := range out.Runtime {
 			ss.applied[k] = v
 		}
+		blockMsg, blockCode = out.Message, out.Code
+		return out.Blocked && enforce
 	}
-	if len(ss.applied) > 0 {
-		var msgs []*schemas.ResponsesMessage
+	blocked := func() (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+		ss.done = true
+		return nil, interventionError(st.reqType, blockMsg, blockCode), nil
+	}
+	if enforce && ev.Delta != nil {
+		empty := ""
+		ev.Delta, ev.LogProbs = &empty, nil // held until the .done event
+		return resp, nil, nil
+	}
+	if enforce {
+		ev.LogProbs = nil
+	}
+	// Evaluate the complete values .done events carry.
+	var doneTexts []Text
+	if ev.Text != nil && strings.HasSuffix(string(ev.Type), ".done") {
+		doneTexts = append(doneTexts, strText(&ev.Text))
+	}
+	if ev.Refusal != nil && strings.HasSuffix(string(ev.Type), ".done") {
+		doneTexts = append(doneTexts, strText(&ev.Refusal))
+	}
+	if ev.Arguments != nil && strings.HasSuffix(string(ev.Type), ".done") {
+		doneTexts = append(doneTexts, jsonTexts(func() string { return *ev.Arguments }, func(s string) { ev.Arguments = &s })...)
+	}
+	if evaluate(doneTexts) {
+		return blocked()
+	}
+	// A completed response with nothing evaluated yet: evaluate its output.
+	if ev.Response != nil && !ss.evaluated && (final || strings.HasPrefix(string(ev.Type), "response.completed")) {
+		var texts []Text
+		for i := range ev.Response.Output {
+			texts = append(texts, responsesMessageTexts(&ev.Response.Output[i])...)
+		}
+		if evaluate(texts) {
+			return blocked()
+		}
+	}
+	if enforce && len(ss.applied) > 0 {
+		var texts []Text
+		if ev.Part != nil {
+			texts = append(texts, blockTexts(ev.Part)...)
+		}
 		if ev.Item != nil {
-			msgs = append(msgs, ev.Item)
+			texts = append(texts, responsesMessageTexts(ev.Item)...)
 		}
 		if ev.Response != nil {
 			for i := range ev.Response.Output {
-				msgs = append(msgs, &ev.Response.Output[i])
+				texts = append(texts, responsesMessageTexts(&ev.Response.Output[i])...)
 			}
 		}
-		for _, m := range msgs {
-			for _, t := range responsesMessageTexts(m) {
-				t.Set(schemas.ApplyLiteralReplacements(t.Get(), ss.applied))
+		for _, t := range texts {
+			if v := schemas.ApplyLiteralReplacements(t.Get(), ss.applied); v != t.Get() {
+				t.Set(v)
 			}
 		}
 	}
-	return resp, bErr, nil
+	if final {
+		ss.done = true
+	}
+	return resp, nil, nil
 }
 
 // ---- MCP -------------------------------------------------------------
@@ -378,20 +560,16 @@ func (p *Plugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.BifrostMCP
 	if set == nil || len(set.Rules) == 0 {
 		return req, nil, nil
 	}
-	args := mcpArgs(req)
-	if args == nil {
-		return req, nil, nil
-	}
-	vars := p.mcpVars(ctx, req, args)
-	st := &reqState{vars: vars}
+	texts, raw := mcpArgTexts(req)
+	st := newState(p.mcpVars(ctx, req, raw), schemas.MCPToolExecutionRequest)
 	ctx.SetValue(stateKey{}, st)
-	if len(set.Applicable(TargetMCP, PhaseMCPInput)) == 0 {
+	if len(texts) == 0 || len(set.Applicable(TargetMCP, PhaseMCPInput)) == 0 {
 		return req, nil, nil
 	}
-	out := set.Evaluate(Request{Target: TargetMCP, Phase: PhaseMCPInput, Vars: vars, Texts: []Text{*args}})
-	p.record(ctx, out, schemas.RedactionPhaseInput)
+	out := set.Evaluate(Request{Target: TargetMCP, Phase: PhaseMCPInput, Vars: st.vars, Texts: texts, Draws: st.draws})
+	record(ctx, out, schemas.RedactionPhaseInput)
 	if out.Blocked {
-		return req, &schemas.MCPPluginShortCircuit{Error: interventionError("mcp_tool_execution", out.Message, "")}, nil
+		return req, &schemas.MCPPluginShortCircuit{Error: interventionError(schemas.MCPToolExecutionRequest, out.Message, out.Code)}, nil
 	}
 	return req, nil, nil
 }
@@ -408,7 +586,7 @@ func (p *Plugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schemas.BifrostM
 	}
 	var texts []Text
 	if resp.ChatMessage != nil {
-		texts = append(texts, chatContentTexts(resp.ChatMessage.Content)...)
+		texts = append(texts, chatMessageTexts(resp.ChatMessage)...)
 	}
 	if resp.ResponsesMessage != nil {
 		texts = append(texts, responsesMessageTexts(resp.ResponsesMessage)...)
@@ -416,20 +594,49 @@ func (p *Plugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schemas.BifrostM
 	if len(texts) == 0 {
 		return resp, bErr, nil
 	}
-	out := set.Evaluate(Request{Target: TargetMCP, Phase: PhaseMCPOutput, Vars: st.vars, Texts: texts})
-	p.record(ctx, out, schemas.RedactionPhaseOutput)
+	out := set.Evaluate(Request{Target: TargetMCP, Phase: PhaseMCPOutput, Vars: st.vars, Texts: texts, Draws: st.draws})
+	record(ctx, out, schemas.RedactionPhaseOutput)
 	if out.Blocked {
-		return nil, interventionError("mcp_tool_execution", out.Message, ""), nil
+		return nil, interventionError(schemas.MCPToolExecutionRequest, out.Message, out.Code), nil
 	}
 	return resp, bErr, nil
 }
 
 // ---- helpers ---------------------------------------------------------
 
+func defaultDraw() int { return randIntN(100) }
+
+// callbackCall reports a request a custom guardrail made with a live
+// callback token.
+func (p *Plugin) callbackCall(ctx *schemas.BifrostContext) bool {
+	if p.Callbacks == nil {
+		return false
+	}
+	headers, _ := ctx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
+	_, ok := p.Callbacks.Check(headers[CallbackHeader])
+	return ok
+}
+
 func textRequest(t schemas.RequestType) bool {
 	switch t {
 	case schemas.ChatCompletionRequest, schemas.ChatCompletionStreamRequest, schemas.TextCompletionRequest,
-		schemas.TextCompletionStreamRequest, schemas.ResponsesRequest, schemas.ResponsesStreamRequest:
+		schemas.TextCompletionStreamRequest, schemas.ResponsesRequest, schemas.ResponsesStreamRequest, schemas.CountTokensRequest:
+		return true
+	}
+	return false
+}
+
+// contentRequest lists the request types that carry content the plugin
+// can't read; an input rule that selects one refuses it.
+func contentRequest(t schemas.RequestType) bool {
+	switch t {
+	case schemas.EmbeddingRequest, schemas.RerankRequest, schemas.SpeechRequest, schemas.SpeechStreamRequest,
+		schemas.ImageGenerationRequest, schemas.ImageGenerationStreamRequest, schemas.ImageEditRequest, schemas.ImageEditStreamRequest,
+		schemas.VideoGenerationRequest, schemas.VideoEditRequest, schemas.VideoRemixRequest, schemas.BatchCreateRequest,
+		schemas.FileUploadRequest, schemas.CachedContentCreateRequest, schemas.CachedContentUpdateRequest,
+		schemas.ContainerFileCreateRequest, schemas.DecisionRequest, schemas.OCRRequest, schemas.CompactionRequest,
+		schemas.RelayRequest, schemas.PassthroughRequest, schemas.PassthroughStreamRequest, schemas.UnknownRequest,
+		schemas.WebSocketResponsesRequest, schemas.RealtimeRequest, schemas.LiveRequest, schemas.LiveContentRequest, schemas.LiveSidebandRequest:
 		return true
 	}
 	return false
@@ -452,15 +659,11 @@ func interventionError(reqType schemas.RequestType, msg, code string) *schemas.B
 	return e
 }
 
-// record puts an outcome on the context in the log contract's types, and
-// keeps LLM reversible mappings for the log row (not when content logging
-// is off for the request: then nothing of the content is stored).
-func (p *Plugin) record(ctx *schemas.BifrostContext, out Outcome, phase schemas.RedactionPhase) {
-	if p.Mappings != nil && len(out.Reversible) > 0 {
-		if off, _ := schemas.ResolveAdminContentLogging(ctx); !off {
-			p.Mappings.Add(strVal(ctx, schemas.BifrostContextKeyRequestID), phase, out.Reversible)
-		}
-	}
+// record puts an outcome on the context in the log contract's types. The
+// logging plugin copies the redaction data to the log row only when the
+// row's content is logged; the log hook stores reversible mappings from
+// there (Reveal) and applies literal replacements to the row.
+func record(ctx *schemas.BifrostContext, out Outcome, phase schemas.RedactionPhase) {
 	for _, d := range out.Detections {
 		schemas.AppendGuardrailDetectionOnContext(ctx, d)
 	}
@@ -535,117 +738,13 @@ func (p *Plugin) llmVars(ctx *schemas.BifrostContext, req *schemas.BifrostReques
 	return v
 }
 
-func (p *Plugin) mcpVars(ctx *schemas.BifrostContext, req *schemas.BifrostMCPRequest, args *Text) map[string]any {
+func (p *Plugin) mcpVars(ctx *schemas.BifrostContext, req *schemas.BifrostMCPRequest, rawArgs string) map[string]any {
 	v := p.baseVars(ctx)
 	v["mcp_client"], v["mcp_tool"] = req.ClientName, req.GetToolName()
 	m := map[string]any{}
-	_ = json.Unmarshal([]byte(args.Get()), &m)
+	_ = json.Unmarshal([]byte(rawArgs), &m)
 	v["mcp_arguments"] = m
 	return v
-}
-
-// mcpArgs is the tool call's arguments (JSON text); nil when the request
-// isn't a tool call.
-func mcpArgs(req *schemas.BifrostMCPRequest) *Text {
-	if tc := req.ChatAssistantMessageToolCall; tc != nil {
-		return &Text{Get: func() string { return tc.Function.Arguments }, Set: func(s string) { tc.Function.Arguments = s }}
-	}
-	if tm := req.ResponsesToolMessage; tm != nil && tm.Arguments != nil {
-		return &Text{Get: func() string { return *tm.Arguments }, Set: func(s string) { tm.Arguments = &s }}
-	}
-	return nil
-}
-
-func strText(p **string) Text {
-	return Text{Get: func() string { return **p }, Set: func(s string) { *p = &s }}
-}
-
-func chatContentTexts(c *schemas.ChatMessageContent) []Text {
-	if c == nil {
-		return nil
-	}
-	var out []Text
-	if c.ContentStr != nil {
-		out = append(out, strText(&c.ContentStr))
-	}
-	for i := range c.ContentBlocks {
-		if c.ContentBlocks[i].Text != nil {
-			out = append(out, strText(&c.ContentBlocks[i].Text))
-		}
-	}
-	return out
-}
-
-func responsesMessageTexts(m *schemas.ResponsesMessage) []Text {
-	if m == nil {
-		return nil
-	}
-	var out []Text
-	if c := m.Content; c != nil {
-		if c.ContentStr != nil {
-			out = append(out, strText(&c.ContentStr))
-		}
-		for i := range c.ContentBlocks {
-			if c.ContentBlocks[i].Text != nil {
-				out = append(out, strText(&c.ContentBlocks[i].Text))
-			}
-		}
-	}
-	if tm := m.ResponsesToolMessage; tm != nil && tm.Output != nil && tm.Output.ResponsesToolCallOutputStr != nil {
-		out = append(out, strText(&tm.Output.ResponsesToolCallOutputStr))
-	}
-	return out
-}
-
-// requestTexts are the text parts of a request's conversation (every
-// message, whatever its role: earlier turns can carry the same data).
-func requestTexts(req *schemas.BifrostRequest) []Text {
-	var out []Text
-	switch {
-	case req.ChatRequest != nil:
-		for i := range req.ChatRequest.Input {
-			out = append(out, chatContentTexts(req.ChatRequest.Input[i].Content)...)
-		}
-	case req.ResponsesRequest != nil:
-		for i := range req.ResponsesRequest.Input {
-			out = append(out, responsesMessageTexts(&req.ResponsesRequest.Input[i])...)
-		}
-	case req.TextCompletionRequest != nil && req.TextCompletionRequest.Input != nil:
-		in := req.TextCompletionRequest.Input
-		if in.PromptStr != nil {
-			out = append(out, strText(&in.PromptStr))
-		}
-		for i := range in.PromptArray {
-			i := i
-			out = append(out, Text{Get: func() string { return in.PromptArray[i] }, Set: func(s string) { in.PromptArray[i] = s }})
-		}
-	}
-	return out
-}
-
-func responseTexts(resp *schemas.BifrostResponse) []Text {
-	var out []Text
-	switch {
-	case resp.ChatResponse != nil:
-		for i := range resp.ChatResponse.Choices {
-			c := &resp.ChatResponse.Choices[i]
-			if c.ChatNonStreamResponseChoice != nil && c.Message != nil {
-				out = append(out, chatContentTexts(c.Message.Content)...)
-			}
-		}
-	case resp.TextCompletionResponse != nil:
-		for i := range resp.TextCompletionResponse.Choices {
-			c := &resp.TextCompletionResponse.Choices[i]
-			if c.TextCompletionResponseChoice != nil && c.Text != nil {
-				out = append(out, strText(&c.TextCompletionResponseChoice.Text))
-			}
-		}
-	case resp.ResponsesResponse != nil:
-		for i := range resp.ResponsesResponse.Output {
-			out = append(out, responsesMessageTexts(&resp.ResponsesResponse.Output[i])...)
-		}
-	}
-	return out
 }
 
 func streamChoices(resp *schemas.BifrostResponse) []*schemas.BifrostResponseChoice {
@@ -661,25 +760,6 @@ func streamChoices(resp *schemas.BifrostResponse) []*schemas.BifrostResponseChoi
 		}
 	}
 	return out
-}
-
-func deltaOf(c *schemas.BifrostResponseChoice) *string {
-	if c.ChatStreamResponseChoice != nil && c.Delta != nil {
-		return c.Delta.Content
-	}
-	if c.TextCompletionResponseChoice != nil {
-		return c.Text
-	}
-	return nil
-}
-
-func setDelta(c *schemas.BifrostResponseChoice, s string) {
-	if c.ChatStreamResponseChoice != nil && c.Delta != nil {
-		c.Delta.Content = &s
-	}
-	if c.TextCompletionResponseChoice != nil {
-		c.Text = &s
-	}
 }
 
 func rawBody(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) []byte {

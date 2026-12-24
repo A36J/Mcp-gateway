@@ -23,12 +23,8 @@ import (
 // gives them the gateway's database.
 var lateDB atomic.Pointer[gorm.DB]
 
-// logsDB is the logs store's pool; redactionMappings holds reversible
-// mappings until their log rows are written.
-var (
-	logsDB            atomic.Pointer[gorm.DB]
-	redactionMappings = guardrails.NewMappings()
-)
+// logsDB is the logs store's pool.
+var logsDB atomic.Pointer[gorm.DB]
 
 // lateProfiles is the profile service, once Install has built it.
 var lateProfiles atomic.Pointer[profiles.Service]
@@ -41,7 +37,7 @@ func Prepare(s *upstream.BifrostHTTPServer) {
 	storehooks.RegisterPoolOpened(func(role storehooks.Role, db *gorm.DB) {
 		if role == storehooks.RoleLogs && db != nil {
 			logsDB.Store(db)
-			guardrails.RegisterLogHook(db, redactionMappings, nil)
+			guardrails.RegisterLogHook(db, nil)
 		}
 	})
 	// Access-profile copies keep their limits in upstream's model-config

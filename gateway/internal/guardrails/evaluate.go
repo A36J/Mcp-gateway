@@ -19,15 +19,20 @@ const (
 )
 
 // Text is one piece of text in a payload the evaluation may rewrite.
+// System marks system-prompt text (skipped by rules that exclude it).
 type Text struct {
-	Get func() string
-	Set func(string)
+	Get    func() string
+	Set    func(string)
+	System bool
 }
 
 // Outcome is what one phase's evaluation decided.
 type Outcome struct {
-	Blocked       bool
-	Message       string // client-facing block message; never the matched text
+	Blocked bool
+	Message string // client-facing block message; never the matched text
+	// Code is "guardrail_unavailable" when a fail-closed rule couldn't be
+	// evaluated.
+	Code          string
 	Detections    []schemas.BifrostGuardrailDetection
 	Interventions []schemas.BifrostGuardrailIntervention
 	// Literal maps redacted originals to their tokens (for logs); Reversible
@@ -49,6 +54,11 @@ type Request struct {
 	Texts  []Text
 	// Rand draws sampling decisions; nil uses math/rand.
 	Rand func() int
+	// Draws keeps the request's sampling decisions (rule and profile), so
+	// every evaluation of one request (stream releases, both phases)
+	// samples the same way (05 §5: one per-request draw). nil keeps them
+	// for this evaluation only.
+	Draws map[string]bool
 	// Counter numbers reversible placeholders per entity type; pass the
 	// same map for every part of one phase (stream chunks) so numbers
 	// don't repeat. nil starts a fresh count.
@@ -71,12 +81,19 @@ func (s *Set) Applicable(target, phase string) []*CompiledRule {
 	return out
 }
 
+func monitorOnly(r *CompiledRule, phase string) bool {
+	return r.Row.OutputMode == "monitor" && phase == PhaseOutput
+}
+
 // CanAct reports whether any selected rule could block or rewrite at
 // runtime (streams are held or scanned only then).
 func (s *Set) CanAct(target, phase string) (block, redact bool) {
 	for _, r := range s.Applicable(target, phase) {
-		if r.Row.OutputMode == "monitor" && !strings.HasPrefix(phase, "mcp") && phase == PhaseOutput {
+		if monitorOnly(r, phase) {
 			continue
+		}
+		if r.Row.FailClosed {
+			block = true
 		}
 		for _, p := range r.Profiles {
 			b, rd := p.Engine.Can()
@@ -86,54 +103,120 @@ func (s *Set) CanAct(target, phase string) (block, redact bool) {
 	return
 }
 
-// Evaluate runs one phase (note 05 §5).
+// Holdback is the longest holdback any profile that may act at this phase
+// asks for (characters).
+func (s *Set) Holdback(target, phase string) int {
+	n := 0
+	for _, r := range s.Applicable(target, phase) {
+		for _, p := range r.Profiles {
+			if p.Enabled {
+				n = max(n, p.Engine.Holdback())
+			}
+		}
+	}
+	return n
+}
+
+func randIntN(n int) int { return rand.IntN(n) }
+
+func sampled(draws map[string]bool, key string, rate int, draw func() int) bool {
+	if rate >= 100 {
+		return true
+	}
+	if v, ok := draws[key]; ok {
+		return v
+	}
+	v := draw() < rate
+	draws[key] = v
+	return v
+}
+
+// Evaluate runs one phase (note 05 §5) in two passes. First every matched
+// rule's profiles scan the texts as they arrived (rules run in parallel,
+// so a redaction by one never hides text from another): any block wins
+// and nothing is rewritten. Otherwise the redact spans of every profile
+// are merged per text (block > redact > detect; runtime modes over
+// logs_only) and applied once.
+//
+// Profiles of a rule always see the original texts, so "chained" execution
+// is evaluated like "independent": a later profile still sees what an
+// earlier one would redact, which can only block or redact more.
 func (s *Set) Evaluate(req Request) Outcome {
 	out := Outcome{Literal: map[string]string{}, Reversible: map[string]string{}, Runtime: map[string]string{}}
 	draw := req.Rand
 	if draw == nil {
 		draw = func() int { return rand.IntN(100) }
 	}
+	draws := req.Draws
+	if draws == nil {
+		draws = map[string]bool{}
+	}
 	counter := req.Counter
 	if counter == nil {
 		counter = map[string]int{}
 	}
+	orig := make([]string, len(req.Texts))
+	for i, t := range req.Texts {
+		orig[i] = t.Get()
+	}
+	redact := make([][]regex.Span, len(req.Texts))
+	block := func(phase string, r *CompiledRule, profID *uint, name, reason string, types []string) {
+		ruleID := r.Row.ID
+		out.Interventions = append(out.Interventions, schemas.BifrostGuardrailIntervention{Phase: phase, RuleID: &ruleID,
+			RuleName: r.Row.Name, ProfileID: profID, GuardrailName: name, GuardrailProvider: "regex", Reason: reason, Assessments: types})
+		if !out.Blocked {
+			out.Blocked, out.Message = true, reason
+		}
+	}
 	for _, r := range s.Applicable(req.Target, req.Phase) {
-		if r.Row.SamplingRate < 100 && draw() >= r.Row.SamplingRate {
+		if !sampled(draws, fmt.Sprintf("r%d", r.Row.ID), r.Row.SamplingRate, draw) {
 			continue
 		}
+		monitor := monitorOnly(r, req.Phase)
 		ok, err := Matches(r.Program, Vars(req.Target, req.Vars))
-		if err != nil || !ok {
+		if err != nil {
+			// A condition that can't be evaluated (a missing header, a
+			// type error) doesn't select the rule, unless the rule fails
+			// closed: a client must not turn a rule off by leaving a
+			// variable out.
+			if r.Row.FailClosed && !monitor {
+				block(req.Phase, r, nil, r.Row.Name, fmt.Sprintf("Blocked by guardrail rule %q: its condition could not be evaluated", r.Row.Name), nil)
+				out.Code = "guardrail_unavailable"
+			}
 			continue
 		}
-		monitor := r.Row.OutputMode == "monitor" && req.Phase == PhaseOutput
+		if !ok {
+			continue
+		}
 		ruleID := r.Row.ID
 		for _, p := range r.Profiles {
-			if !p.Enabled || (p.Sampling < 100 && draw() >= p.Sampling) {
+			if !p.Enabled || !sampled(draws, fmt.Sprintf("p%d.%d", r.Row.ID, p.ID), p.Sampling, draw) {
 				continue
 			}
 			profID := p.ID
-			var spans []regex.Span
-			for _, t := range req.Texts {
-				spans = append(spans, p.Engine.Scan(t.Get())...)
+			per := make([][]regex.Span, len(orig))
+			var all []regex.Span
+			for i, text := range orig {
+				if req.Texts[i].System && r.Row.ExcludeSystemPrompt {
+					continue
+				}
+				per[i] = p.Engine.Scan(text)
+				all = append(all, per[i]...)
 			}
-			if len(spans) == 0 {
+			if len(all) == 0 {
 				continue
 			}
-			types := entityTypes(spans)
-			verdict := regex.Verdict(spans)
+			types := entityTypes(all)
+			verdict := regex.Verdict(all)
 			if verdict == regex.ActionBlock {
-				reason := fmt.Sprintf("Blocked by guardrail %q: %s", p.Name, blockDescription(spans))
+				reason := fmt.Sprintf("Blocked by guardrail %q: %s", p.Name, blockDescription(all))
 				if monitor {
 					out.Detections = append(out.Detections, schemas.BifrostGuardrailDetection{Phase: req.Phase, RuleID: &ruleID,
 						RuleName: r.Row.Name, ProfileID: &profID, GuardrailName: p.Name, GuardrailProvider: "regex", Reason: reason,
 						Assessments: types, Action: schemas.GuardrailDetectionActionBlock, Enforced: schemas.Ptr(false)})
 					continue
 				}
-				out.Interventions = append(out.Interventions, schemas.BifrostGuardrailIntervention{Phase: req.Phase, RuleID: &ruleID,
-					RuleName: r.Row.Name, ProfileID: &profID, GuardrailName: p.Name, GuardrailProvider: "regex", Reason: reason, Assessments: types})
-				if !out.Blocked {
-					out.Blocked, out.Message = true, reason
-				}
+				block(req.Phase, r, &profID, p.Name, reason, types)
 				break // a block stops the rule
 			}
 			action := schemas.GuardrailDetectionActionDetect
@@ -146,27 +229,39 @@ func (s *Set) Evaluate(req Request) Outcome {
 			if verdict != regex.ActionRedact || monitor {
 				continue
 			}
-			// Redact: runtime modes rewrite the payload; every mode records
-			// the replacement for the logs.
-			for _, t := range req.Texts {
-				text := t.Get()
-				ts := p.Engine.Scan(text)
-				red := regex.Redact(text, ts, []string{regex.ModeRuntime, regex.ModeReversible, regex.ModeLogsOnly}, counter)
-				runtime := regex.Redact(text, ts, []string{regex.ModeRuntime, regex.ModeReversible}, map[string]int{})
-				for _, sp := range ts {
-					if sp.Action == regex.ActionRedact && sp.Mode != regex.ModeReversible {
-						out.Literal[text[sp.Start:sp.End]] = tokenOf(sp, text[sp.Start:sp.End])
+			for i := range per {
+				for _, sp := range per[i] {
+					if sp.Action == regex.ActionRedact {
+						redact[i] = append(redact[i], sp)
 					}
 				}
-				for k, v := range red.Reversible {
-					out.Reversible[k] = v
-				}
-				if runtime.Text != text {
-					// Reversible placeholders must match the ones recorded.
-					t.Set(redactRuntime(text, ts, red, out.Runtime))
-					out.Rewritten = true
-				}
 			}
+		}
+	}
+	if out.Blocked {
+		return out // a block wins; nothing is rewritten
+	}
+	// Apply every profile's redactions once per text: runtime modes rewrite
+	// the payload; every mode records the replacement for the logs.
+	for i, t := range req.Texts {
+		if len(redact[i]) == 0 {
+			continue
+		}
+		text := orig[i]
+		spans := regex.Merge(redact[i])
+		red := regex.Redact(text, spans, []string{regex.ModeRuntime, regex.ModeReversible, regex.ModeLogsOnly}, counter)
+		for _, sp := range spans {
+			if sp.Mode != regex.ModeReversible {
+				out.Literal[text[sp.Start:sp.End]] = tokenOf(sp, text[sp.Start:sp.End])
+			}
+		}
+		for k, v := range red.Reversible {
+			out.Reversible[k] = v
+		}
+		// Reversible placeholders must match the ones recorded.
+		if rewritten := redactRuntime(text, spans, red, out.Runtime); rewritten != text {
+			t.Set(rewritten)
+			out.Rewritten = true
 		}
 	}
 	return out

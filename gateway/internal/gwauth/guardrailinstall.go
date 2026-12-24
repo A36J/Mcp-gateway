@@ -5,8 +5,10 @@ import (
 	"strconv"
 
 	"github.com/A36J/Mcp-gateway/gateway/internal/guardrails"
+	"github.com/A36J/Mcp-gateway/gateway/internal/guardrails/regex"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/encrypt"
 	upstream "github.com/maximhq/bifrost/transports/v2/bifrost-http/server"
 	"gorm.io/gorm"
 )
@@ -17,7 +19,12 @@ import (
 const guardrailPluginOrder = 5
 
 func (h *Handler) installGuardrailPlugin(ctx context.Context, s *upstream.BifrostHTTPServer, logger schemas.Logger, db *gorm.DB) error {
-	p := &guardrails.Plugin{Reg: h.Guardrails, Mappings: redactionMappings, RoleOf: func(ctx context.Context, userID string) string {
+	// Hash-strategy tokens are keyed (HMAC) with the encryption key when
+	// one is set, so they stay stable across restarts; otherwise with a
+	// random per-process key.
+	regex.SetHashKey(encrypt.Key())
+	h.GuardrailCallbacks = guardrails.NewCallbacks()
+	p := &guardrails.Plugin{Reg: h.Guardrails, Callbacks: h.GuardrailCallbacks, RoleOf: func(ctx context.Context, userID string) string {
 		var u store.User
 		if db.WithContext(ctx).Select("role_id").Where("id = ?", userID).Take(&u).Error != nil || u.RoleID == nil {
 			return ""

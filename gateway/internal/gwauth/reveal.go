@@ -19,7 +19,13 @@ func (h *Handler) revealAfterUpstream(ctx *fasthttp.RequestCtx, p *Principal, me
 	if method != "GET" || ctx.Response.StatusCode() != fasthttp.StatusOK || p == nil {
 		return
 	}
+	// LLM logs and MCP tool logs, each with its own Reveal permission.
+	table, res := "logs", "Logs"
 	id, ok := strings.CutPrefix(path, "/api/logs/")
+	if !ok {
+		table, res = "mcp_tool_logs", "MCPLogs"
+		id, ok = strings.CutPrefix(path, "/api/mcp-logs/")
+	}
 	if !ok || id == "" || strings.Contains(id, "/") {
 		return
 	}
@@ -27,11 +33,11 @@ func (h *Handler) revealAfterUpstream(ctx *fasthttp.RequestCtx, p *Principal, me
 	if db == nil {
 		return
 	}
-	if p.ViewAs != nil || !(p.IsLocalAdmin() || h.RBAC.Allowed(p.RoleID, rbac.Permission{Resource: "Logs", Operation: store.OpReveal})) {
+	if p.ViewAs != nil || !(p.IsLocalAdmin() || h.RBAC.Allowed(p.RoleID, rbac.Permission{Resource: res, Operation: store.OpReveal})) {
 		return
 	}
 	var stored string
-	if db.Table("logs").Select("redaction_mapping").Where("id = ?", id).Scan(&stored).Error != nil || stored == "" {
+	if db.Table(table).Select("redaction_mapping").Where("id = ?", id).Scan(&stored).Error != nil || stored == "" {
 		return
 	}
 	m, err := guardrails.DecodeMapping(stored)
@@ -56,7 +62,7 @@ func (h *Handler) revealAfterUpstream(ctx *fasthttp.RequestCtx, p *Principal, me
 	if h.Audit != nil && h.Audit.Enabled() {
 		e := h.baseEvent(ctx, p, method, path, time.Now())
 		e.EventName, e.Action, e.Severity, e.Outcome = "log.redaction_revealed", "reveal", "high", "success"
-		e.TargetType, e.TargetID = "log", id
+		e.TargetType, e.TargetID = map[string]string{"logs": "log", "mcp_tool_logs": "mcp_log"}[table], id
 		h.recordEvent(&e)
 	}
 }

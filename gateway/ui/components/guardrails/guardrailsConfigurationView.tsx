@@ -57,10 +57,19 @@ const VARS: Record<string, string> = {
 };
 
 export default function GuardrailsConfigurationView() {
-	const canView = useRbac(RbacResource.GuardrailRules, RbacOperation.View);
-	const canCreate = useRbac(RbacResource.GuardrailRules, RbacOperation.Create);
-	const canUpdate = useRbac(RbacResource.GuardrailRules, RbacOperation.Update);
-	const canDelete = useRbac(RbacResource.GuardrailRules, RbacOperation.Delete);
+	// GuardrailsConfig is the older name of the same permission.
+	const viewRules = useRbac(RbacResource.GuardrailRules, RbacOperation.View);
+	const viewConfig = useRbac(RbacResource.GuardrailsConfig, RbacOperation.View);
+	const createRules = useRbac(RbacResource.GuardrailRules, RbacOperation.Create);
+	const createConfig = useRbac(RbacResource.GuardrailsConfig, RbacOperation.Create);
+	const updateRules = useRbac(RbacResource.GuardrailRules, RbacOperation.Update);
+	const updateConfig = useRbac(RbacResource.GuardrailsConfig, RbacOperation.Update);
+	const deleteRules = useRbac(RbacResource.GuardrailRules, RbacOperation.Delete);
+	const deleteConfig = useRbac(RbacResource.GuardrailsConfig, RbacOperation.Delete);
+	const canView = viewRules || viewConfig;
+	const canCreate = createRules || createConfig;
+	const canUpdate = updateRules || updateConfig;
+	const canDelete = deleteRules || deleteConfig;
 	const [rules, setRules] = useState<Rule[]>([]);
 	const [profiles, setProfiles] = useState<RegexProfile[]>([]);
 	const [loading, setLoading] = useState(true);

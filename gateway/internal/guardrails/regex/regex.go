@@ -6,6 +6,8 @@
 package regex
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	_ "embed"
 	"encoding/hex"
@@ -412,7 +414,7 @@ func Merge(spans []Span) []Span {
 			if s.End > last.End {
 				last.End = s.End
 			}
-			if rank[s.Action] > rank[last.Action] {
+			if stronger(s, *last) {
 				last.EntityType, last.Description, last.Action, last.Strategy, last.Mode = s.EntityType, s.Description, s.Action, s.Strategy, s.Mode
 			}
 			continue
@@ -420,6 +422,33 @@ func Merge(spans []Span) []Span {
 		out = append(out, s)
 	}
 	return out
+}
+
+// modeRank orders redaction modes when redact spans overlap: a span that
+// rewrites the payload wins over one that only redacts the logs.
+var modeRank = map[string]int{ModeLogsOnly: 0, ModeReversible: 1, ModeRuntime: 1, "": 1}
+
+func stronger(a, b Span) bool {
+	if rank[a.Action] != rank[b.Action] {
+		return rank[a.Action] > rank[b.Action]
+	}
+	return a.Action == ActionRedact && modeRank[a.Mode] > modeRank[b.Mode]
+}
+
+// HashKey keys the hash strategy's tokens (an HMAC, so a token can't be
+// reversed by hashing candidate values). SetHashKey sets it at startup;
+// until then a random per-process key is used.
+var HashKey = func() []byte {
+	k := make([]byte, 32)
+	_, _ = rand.Read(k)
+	return k
+}()
+
+// SetHashKey sets the key hash tokens are computed with.
+func SetHashKey(k []byte) {
+	if len(k) > 0 {
+		HashKey = append([]byte(nil), k...)
+	}
 }
 
 // Verdict is the strongest action among spans ("" when none).
@@ -465,8 +494,9 @@ func Redact(text string, spans []Span, modes []string, counter map[string]int) R
 		case s.Strategy == StrategyMask:
 			tok = "[" + s.EntityType + ":****]"
 		case s.Strategy == StrategyHash:
-			sum := sha256.Sum256([]byte(orig))
-			tok = "[" + s.EntityType + ":" + hex.EncodeToString(sum[:8]) + "]"
+			mac := hmac.New(sha256.New, HashKey)
+			mac.Write([]byte(orig))
+			tok = "[" + s.EntityType + ":" + hex.EncodeToString(mac.Sum(nil)[:8]) + "]"
 		default:
 			tok = "[" + s.EntityType + "]"
 		}

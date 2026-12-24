@@ -116,6 +116,9 @@ func FromRequest(req *schemas.BifrostRequest, o Options) *Built {
 	case req.ResponsesRequest != nil:
 		params = req.ResponsesRequest.Params
 		b.responses(llm, req.ResponsesRequest)
+	case req.CountTokensRequest != nil:
+		params = req.CountTokensRequest.Params
+		b.responses(llm, req.CountTokensRequest)
 	case req.TextCompletionRequest != nil:
 		params = req.TextCompletionRequest.Params
 		b.textCompletion(llm, req.TextCompletionRequest)
@@ -124,7 +127,8 @@ func FromRequest(req *schemas.BifrostRequest, o Options) *Built {
 		if raw, err := json.Marshal(params); err == nil {
 			_ = json.Unmarshal(raw, &llm.Params)
 		}
-		delete(llm.Params, "tools") // carried in llm.tools
+		delete(llm.Params, "tools")        // carried in llm.tools
+		delete(llm.Params, "instructions") // carried in llm.system
 	}
 	if o.MaxTurns > 0 && len(llm.Messages) > o.MaxTurns {
 		drop := llm.Messages[:len(llm.Messages)-o.MaxTurns]
@@ -251,6 +255,10 @@ func (b *builder) chatContent(prefix string, c *schemas.ChatMessageContent) []Pa
 }
 
 func (b *builder) responses(llm *LLM, r *schemas.BifrostResponsesRequest) {
+	if r.Params != nil && r.Params.Instructions != nil && !b.o.ExcludeSystem {
+		// The instructions are the request's system prompt.
+		llm.System = append(llm.System, b.text("si.p0", "text", &r.Params.Instructions))
+	}
 	for i := range r.Input {
 		item := &r.Input[i]
 		prefix := fmt.Sprintf("m%d", i)
