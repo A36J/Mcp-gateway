@@ -15,6 +15,7 @@ import (
 	"github.com/A36J/Mcp-gateway/gateway/internal/org"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/maximhq/bifrost/core/schemas"
+	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	upstream "github.com/maximhq/bifrost/transports/v2/bifrost-http/server"
@@ -51,6 +52,8 @@ func Install(ctx context.Context, s *upstream.BifrostHTTPServer, logger schemas.
 			return nil, fmt.Errorf("local admin: %w", err)
 		}
 	}
+
+	hideAuthStep(ctx, s.Config.ConfigStore, logger)
 
 	publicURL := strings.TrimRight(os.Getenv(EnvPublicURL), "/")
 	settings := func() Settings {
@@ -128,6 +131,20 @@ func Install(ctx context.Context, s *upstream.BifrostHTTPServer, logger schemas.
 	}
 	logger.Info("gateway: auth layer installed")
 	return h, nil
+}
+
+// hideAuthStep marks the dashboard checklist's "set up dashboard auth" step
+// as skipped: it is about upstream's own password, and the gateway's sign-in
+// is always on. A choice already stored is left alone.
+func hideAuthStep(ctx context.Context, cs configstore.ConfigStore, logger schemas.Logger) {
+	const key = "onboarding_skipped"
+	meta, err := cs.GetClientMetadata(ctx)
+	if _, set := meta[key]; err != nil || set {
+		return
+	}
+	if err := cs.UpdateClientMetadata(ctx, map[string]any{key: []string{"dashboard-auth"}}); err != nil {
+		logger.Debug("gateway: setup checklist: %v", err)
+	}
 }
 
 // upstreamReloader refreshes upstream's in-memory teams and customers after

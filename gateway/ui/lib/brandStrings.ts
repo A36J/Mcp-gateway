@@ -10,10 +10,15 @@ export const PRODUCT_NAME = "Gateway";
 
 const WORD = /\bBifrost\b/g;
 
+// Text about features the gateway has in another form.
+const REPLACED: Record<string, string> = {
+	"Configure SCIM provisioning": "Set up single sign-on",
+};
+
 type Catalog = { [key: string]: unknown };
 
 export function rebrandText(value: string): string {
-	return value.replace(WORD, PRODUCT_NAME);
+	return REPLACED[value] ?? value.replace(WORD, PRODUCT_NAME);
 }
 
 function rebrandCatalog(value: unknown): unknown {

@@ -164,7 +164,7 @@ func (h *Handler) listProviders(ctx *fasthttp.RequestCtx, _ *Principal, _ []stri
 	for _, r := range rows {
 		out = append(out, h.view(ctx, r))
 	}
-	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"providers": out})
+	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"providers": out, "callback_url": h.callbackURL(ctx)})
 }
 
 // providerInput is the create/update body. ClientSecret is write-only: an
