@@ -57,7 +57,7 @@ def test_failed_turn_prints_its_logs(gateway, home, tmp_path, capsys):
     assert result.exit_code != 0
     printed = capsys.readouterr().out
     assert "output.txt" in printed
-    assert result.output.strip() in printed
+    assert "Agent path not found" in printed
 
 
 def test_diagnostics_are_bounded(tmp_path):
