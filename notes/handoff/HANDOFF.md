@@ -4,6 +4,91 @@ Newest entry first. Each agent adds an entry before it stops.
 
 ---
 
+## 2026-12-24: update 17 (guardrails finished; gateway additions for the desktop client built)
+
+**On `claude/gateway-fork`.** Phases P4, P4b, the P1 follow-ups and the new
+phase P5 (what the desktop client needs) are done and reviewed. No pull
+request is open. CI runs only on pull requests or by hand, to save Actions
+minutes; it last ran on `1488b75ae`.
+
+| Commit | What |
+|---|---|
+| `1488b75ae`, `a73687bcc` | Custom code guardrails (P4b), P4 and P4b review fixes, CI trigger change |
+| `549b03ec3` | Content security policy, local Monaco, sign-out at the identity provider |
+| `1c8e9f84f` | SSO settings page, setup checklist |
+| `89e8820db` | App keys for people, session transcripts, requests attributed to key owners |
+| `bf45fe8e4` | Client rules, reported approvals and blocks, pages for sessions, approvals and rules |
+| `b5f4080fb` | Subscription keys: a person's own Claude or ChatGPT login |
+| `de2a12922` | Guardrail checks on the Codex and OpenAI Responses passthrough routes |
+| `e90ea3867` | Fixes for the review of `a73687bcc..de2a12922` |
+
+The route contract for the client is `gateway/client-routes-v1.md` in the
+project files, not in this repository.
+
+**How the passthrough checks work** (`guardrails/passthrough.go`):
+
+- Only Responses calls to OpenAI are read. Every other passthrough request
+  is still refused when a rule selects it.
+- Input: the body is parsed for the rules, and texts the parse doesn't map
+  are checked too. Replacements go into the original bytes, and the request
+  is refused if any original text is left. A body whose fields can be read
+  in two ways (repeated, or `input` beside `Input`) counts as unreadable.
+- Output over HTTP: each event goes through the Responses stream checks and
+  is rebuilt from its data. Fields and events we don't know are checked as
+  text.
+- Codex over WebSocket: input is checked. A turn that an acting answer rule
+  selects is refused, because the answer reaches the client before plugins.
+- Upstream governance skips passthrough requests in its pre-request hook, so
+  the plugin resolves access itself (`Plugin.Resolve`). Without that, rules
+  naming a user, team or key never selected them.
+
+**Subscription keys never open a gateway provider key** (`profiles/ownlogin.go`).
+Three guards: permits without provider keys, a check on every attempt, and a
+403 for WebSockets other than Codex's. The last one exists because the
+Responses socket dials the provider before any hook runs. Exception: if an
+operator turns on semantic caching or a classifier for routing, those
+internal calls use the operator's keys for these requests too, like a
+guardrail's judge.
+
+**Environment variables:** `GATEWAY_GUARDRAIL_ENV` (names custom guardrails
+may read), `GATEWAY_GUARDRAIL_WEBHOOK_HOSTS`, `GATEWAY_GUARDRAIL_WEBHOOK_HEADERS`,
+`GATEWAY_GUARDRAIL_CALLBACK_URL`.
+
+**Accepted limits**
+
+- Judge usage is display-only, and `per_turn` doesn't apply to custom guardrails.
+- Conflicting transforms block.
+- Responses streams are checked per finished text, so text arrives in pieces.
+- Raw provider logs are lost for guarded streams.
+- Not scanned: JSON numbers under 9 characters, argument keys of plain
+  letters, tool definitions, other request parameters, identifiers,
+  encrypted content.
+- Custom guardrails see the conversation as mapped. Passthrough fields we
+  don't know reach regex rules only on input.
+- A blocked request's input is logged as received.
+- Redacting signed reasoning may break replay.
+- Passthrough answers that aren't streamed stay refused when an answer rule acts.
+
+**Decisions on older open items**
+
+- R5 and the DAC census test are not built: a table nobody mapped is hidden
+  by default, so the failure is safe.
+- R7: view-as holds for the whole dashboard session. Accepted.
+- R8: the dashboard WebSocket leaks no data.
+
+**Checks run on the final code:** all Go tests on SQLite and Postgres 16,
+vet, gofmt, name check, UI stub check, and no upstream file changed. Live on
+Postgres: Codex over HTTP and WebSocket against a local stand-in for
+chatgpt.com (its address is fixed, so a hosts entry and a test certificate),
+and every review finding.
+**Not tested:** the real ChatGPT, Claude and OpenAI services. The dependency
+check, UI typecheck and build passed on the code before the review fixes,
+which touch no UI file or dependency.
+
+**Next:** nothing is queued. The desktop client is built in its own thread.
+
+---
+
 ## 2026-12-17: agent session 1, update 16 (P4 built; review running)
 
 **On `claude/gateway-fork`, `2ea205619`.**

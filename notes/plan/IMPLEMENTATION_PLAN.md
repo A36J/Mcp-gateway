@@ -16,7 +16,7 @@ ask a fresh Opus subagent and follow it (decision 13).
 - [x] P0.4 `.github/workflows/gateway-ci.yml`
 - [x] P0 verify: both binaries start, same responses, UI loads; reviewed, fixes in `fbb8e6749`
 - [x] P1 identity (steps 1–5 + verify; rebrand done). Reviewed; fixes in `c0bdd7e11`
-- [ ] P1 follow-ups: CSP `connect-src` for the dashboard's outbound calls (getbifrost.ai, jsdelivr); tailor the setup checklist (dashboard auth, SCIM items); IdP end-session on logout
+- [x] P1 follow-ups (`549b03ec3`, `1c8e9f84f`): CSP `connect-src` for the dashboard's outbound calls (getbifrost.ai, jsdelivr); tailor the setup checklist (dashboard auth, SCIM items); IdP end-session on logout
 - [x] P2a org hierarchy, RBAC, DAC (steps 1–6 + verify). Reviewed; fixes in `f8f4eda99`
   - [x] route table (`8cc055b4d`), checker + G-6 guard + DAC overrides (`f144e0f54`), RBAC enforced on every authenticated `/api` request (`5882b3c03`)
   - [x] role/permission endpoints with the guard (`8f87d5b56`)
@@ -24,7 +24,7 @@ ask a fresh Opus subagent and follow it (decision 13).
   - [x] DAC per `research/09-dac-integration.md` §10: core (`f50ee20d5`), enforcement + guards + late-bound resolvers + store callbacks (`9d9076c7a`), attribution (`246df3529`)
   - [x] view-as (`76ca4539d`)
   - [x] UI: users, business units, roles views (`586285c78`)
-  - [ ] DAC census test (09 §9.1: every ScopedDB table is in the predicate map); tailor the setup checklist
+  - [x] DAC census test: not built, unknown tables are hidden by default (handoff update 17); setup checklist tailored (`1c8e9f84f`)
   - [x] DAC matrix test (store level, SQLite + Postgres); Playwright Admin vs Viewer, live DAC on Postgres
   - [x] P2a review subagent: findings fixed (`f8f4eda99`); open items in handoff update 12
 - [x] P2b access profiles (steps 1–4 + verify): design `research/10-access-profiles-integration.md` (decision 18), 14-step list there
@@ -34,11 +34,16 @@ ask a fresh Opus subagent and follow it (decision 13).
 - [x] P3 audit (steps 1–4 + verify). Reviewed; fixes in `c48092d21`
   - [x] recorder, keys, chain, diff (`16fe3c809`); collector, auth events, our change records (`03f0a049c`)
   - [x] API (list, filterdata, export, detail, verify, chain verify), DAC on initiator, omit_ip, UI view (`d101cfc04`), review fixes (`c48092d21`)
-- [ ] P4 regex guardrails (steps 1–4 + verify; plugin built on the `Evaluator` interface, see 07 §9)
+- [x] P4 regex guardrails (steps 1–4 + verify; plugin built on the `Evaluator` interface, see 07 §9)
   - [x] regex engine + catalogue (`fecb1ff04`); store, rules, registry, API (`7b8c14e18`); evaluator (`12ed42286`)
   - [x] runtime plugin (`012a06e88`), Reveal (`48e477022`), UI (`2ea205619`), live e2e
-  - [ ] review subagent and fixes
-- [ ] P4b custom code guardrails: `webhook` profiles + `guardrail.v1` (`research/07-custom-guardrails.md` §9)
+  - [x] review subagent and fixes (`1488b75ae`, `a73687bcc`)
+- [x] P4b custom code guardrails: `webhook` profiles + `guardrail.v1` (`research/07-custom-guardrails.md` §9)
+- [x] P5 additions for the desktop client. Reviewed; fixes in `e90ea3867` (handoff update 17)
+  - [x] app keys and session transcripts (`89e8820db`)
+  - [x] client rules, reported approvals and blocks, their pages (`bf45fe8e4`)
+  - [x] keys for people's own Claude and ChatGPT logins (`b5f4080fb`)
+  - [x] guardrail checks on the Codex route (`de2a12922`)
 
 ---
 
