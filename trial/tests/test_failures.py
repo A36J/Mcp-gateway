@@ -24,7 +24,7 @@ def model_requests(gateway):
 def test_home_with_space_and_accent(gateway, tmp_path):
     home = tmp_path / "Zoë Test"
     # As on Windows, the temp folder is inside the home folder, so Pi's own
-    # configuration and credential helper get the awkward path too.
+    # configuration gets the awkward path too.
     temp = home / "AppData" / "Local" / "Temp"
     temp.mkdir(parents=True)
     env = {name: str(temp) for name in ("TMPDIR", "TMP", "TEMP")}

@@ -1,0 +1,55 @@
+Give Pi a fixed gateway key without a shell
+
+Omnigent has Pi fetch its key with a shell command, "!node '<path>'". On Windows
+without Git Bash that fails: cmd.exe takes the single quotes as part of the path,
+and WSL's bash.exe looks for the path inside Linux.
+
+A static api_key never changes, so Pi now reads it from its own environment, on
+every system. A key from an auth_command can change, and is still fetched with the
+command.
+
+Made for Omnigent 0.27.0 with 0002-pi-gateway-headers.patch applied.
+
+--- a/omnigent/inner/pi_executor.py
++++ b/omnigent/inner/pi_executor.py
+@@ -859,6 +859,8 @@
+ _PI_CONVERSATION_ID_ENV_VAR = "OMNIGENT_SESSION_ID"
+ # Tells a gateway which session a model request belongs to.
+ _GATEWAY_SESSION_ID_HEADER = "x-bf-session-id"
++# Carries a gateway key that never changes to Pi, which reads it without a shell.
++_PI_GATEWAY_KEY_ENV_VAR = "OMNIGENT_PI_GATEWAY_KEY"
+ _STREAM_READ_CHUNK_SIZE = 65536
+ # How long _PiRpcSession.close() waits for the Pi subprocess to exit on its own
+ # after SIGTERM before falling back to SIGKILL. The interrupt-slice budget in
+@@ -2425,6 +2427,7 @@
+                 "TMPDIR",
+                 "PI_CODING_AGENT_DIR",
+                 _PI_CONVERSATION_ID_ENV_VAR,
++                _PI_GATEWAY_KEY_ENV_VAR,
+             ],
+             extra_read_roots=_pi_bundle_resource_roots(bundle_dir, bundle_args),
+         )
+@@ -2843,9 +2846,21 @@
+         if self._gateway:
+             assert tool_server_port is not None and tool_server_token is not None
+             assert models_json is not None
+-            auth_client = _write_gateway_auth_client(tmp_dir, tool_server_port, tool_server_token)
++            static_key = (
++                static_printf_secret(self._gateway_auth_command)
++                if self._gateway_host_override is not None
++                else None
++            )
++            if static_key is not None:
++                env[_PI_GATEWAY_KEY_ENV_VAR] = static_key.strip()
++                api_key = f"${_PI_GATEWAY_KEY_ENV_VAR}"
++            else:
++                auth_client = _write_gateway_auth_client(
++                    tmp_dir, tool_server_port, tool_server_token
++                )
++                api_key = f"!node {shlex.quote(str(auth_client))}"
+             for provider in models_json["providers"].values():
+-                provider["apiKey"] = f"!node {shlex.quote(str(auth_client))}"
++                provider["apiKey"] = api_key
+             models_path = os.path.join(tmp_dir, "models.json")
+             with open(models_path, "w") as f:
+                 json.dump(models_json, f)
