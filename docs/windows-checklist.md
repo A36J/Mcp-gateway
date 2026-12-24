@@ -87,7 +87,8 @@ python3 -m venv .venv
 .venv/bin/python scripts/install_omnigent.py
 ```
 
-The last two lines should be `0001-pi-session-id.patch: applied` and `0002-pi-gateway-headers.patch: applied`.
+The last three lines should be `0001-pi-session-id.patch: applied`, `0002-pi-gateway-headers.patch: applied` and
+`0003-pi-static-key.patch: applied`.
 
 Result:
 
@@ -111,7 +112,7 @@ py -3.12 -m venv .venv
 npm.cmd ci
 ```
 
-Node must be 22.19 or later. You should see `applied` after the names of both patches, as in 1.4, and then npm
+Node must be 22.19 or later. You should see `applied` after the names of all three patches, as in 1.4, and then npm
 saying that it added packages.
 
 Result:
@@ -379,9 +380,9 @@ Remove-Item -Recurse -Force gateway-client, pi-trial, $env:TEMP\gateway-trial-om
 ```
 
 If you installed WSL only for this test, `wsl --unregister Ubuntu-24.04` removes that Linux system **with all its files**, and
-you are done.
+you are done. *Not tried yet.*
 
-If you keep WSL, run this in the WSL window instead. The first command removes what a gateway that wasn't stopped with Ctrl+C
+If you keep WSL, run this in the WSL window instead. *Not tried yet.* The first command removes what a gateway that wasn't stopped with Ctrl+C
 left behind, which can include your API key:
 
 ```bash

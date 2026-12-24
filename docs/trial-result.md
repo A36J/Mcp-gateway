@@ -1,5 +1,50 @@
 # Trial result
 
+**Outcome: Provisional** (24 December 2026). Nothing has run on Windows or macOS yet. The
+evidence so far supports no choice between the plan's three outcomes ("Go", "Go, with
+Pi in WSL on Windows", "Stop and rethink") until the Windows run.
+
+GitHub cost so far: $0. The workflow has not been run.
+
+| Check | Linux | Windows | macOS |
+|---|---|---|---|
+| Chat through the gateway with the person's key | Passed | Not run yet | Not run yet |
+| Gateway MCP tool call | Passed | Not run yet | Not run yet |
+| Editing a file | Passed | Not run yet | Not run yet |
+| The shell rule blocks a command | Passed | Not run yet | Not run yet |
+| A refused prompt shows the gateway's message | Passed | Not run yet | Not run yet |
+| Home folder with a space and an accent | Passed | Not run yet | Not run yet |
+| A refused key isn't replaced by another one | Passed | Not run yet | Not run yet |
+| A failing MCP tool leaves the session usable | Passed | Not run yet | Not run yet |
+| Offline gateway: clear error within 60 seconds | **Fails**, known problem below | Not run yet | Not run yet |
+| Pi starts without Git Bash | Windows only | Not run yet | Windows only |
+| Pi's launcher passes arguments unchanged | Passed | Not run yet | Not run yet |
+| The session ID is on every request | Passed | Not run yet | Not run yet |
+| An overdue turn leaves no process behind | Passed | Not run yet | Not run yet |
+| Real gateway: log, session, guardrail, MCP tools, subscription key | Passed | Not run yet | Not run yet |
+| Checklist: Claude Code with a real subscription, in WSL | Not applicable | Not run yet | Not applicable |
+| Checklist: 30 minutes of real work with Pi | Not applicable | Not run yet | Not applicable |
+
+"Passed" on Linux is an automated test with a scripted model, not a real one.
+
+What remains untested:
+
+- Everything on Windows and macOS. What this page says about Windows comes from reading the source.
+- Pi with a real model, and Claude Code with a real subscription.
+- The real gateway with Pi on Windows or macOS. The GitHub workflow has no gateway program
+  and skips those tests. The checklist covers it on Windows; nothing covers it on macOS.
+- That requests go to the gateway "and nowhere else". No test proves this. See the
+  downloads under "Omnigent connects to other addresses" below.
+
+## Known limits
+
+- A sub-agent gets its own session ID, so the gateway shows its requests as a separate session.
+- With more than 8 active sessions on one runner, Omnigent closes and reopens connections to
+  MCP servers more often.
+- After a refused prompt, every later prompt is refused until `/new`. Details are below.
+
+## Problems found
+
 Problems found with Omnigent 0.27.0, Pi 1.11.0 and the gateway. Each one says how it is
 tested, if at all. A test marked `xfail(strict=True)` fails the run once its problem is
 gone.
@@ -42,6 +87,27 @@ Unlike the problem above, this one has a fix here and no `xfail`: the runner
 starts Pi through `gateway-pi` (`pi_launcher/`), which runs Pi with `node` and
 no shell. `trial/tests/test_pi_launcher.py` checks that arguments arrive
 unchanged.
+
+## Windows: without Git Bash, Pi couldn't read its gateway key
+
+From source, not confirmed on Windows.
+
+Omnigent wrote Pi's key setting as a shell command, `!node '<path>'`
+(`omnigent/inner/pi_executor.py`, `_build_env_and_dir`), which Pi runs for each request:
+
+- Without any bash, Pi uses `cmd.exe`, which takes the single quotes as part of the path
+  (`pi-coding-agent/dist/core/resolve-config-value.js`).
+- With WSL installed, Pi finds `System32\bash.exe` and runs the command inside Linux, where
+  the path doesn't exist. It then never tries `cmd.exe` (`dist/utils/shell.js`, `getShellConfig`).
+
+This one has a fix here: with `patches/0003-pi-static-key.patch`, Pi reads a fixed key from its own
+environment (`OMNIGENT_PI_GATEWAY_KEY`), without a shell, on every system. The key isn't written
+to a file or put on a command line. Our provider's key is fixed. A key from an `auth_command`,
+which Omnigent refreshes, still uses the shell command and still has this problem.
+
+Tests: `trial/tests/test_pi_key.py`; on Windows also
+`trial/tests/test_failures.py::test_without_sh_on_path`, which has not run yet. In a turn watched
+by hand on Linux, Pi started no shell command at all.
 
 ## The gateway offers the model each MCP tool a second time, under a name Pi can't run
 
@@ -89,7 +155,20 @@ What happens: the refused prompt stays in the conversation. Pi sends the whole
 conversation each time, so the gateway finds the same text again and refuses
 "hello" as well. `/new` starts a conversation that works.
 
-## Omnigent's chat screen breaks when it can't download a file from openaipublic.blob.core.windows.net
+## Omnigent connects to other addresses
+
+Neither connection is a model or MCP request. No test proves that there are no others.
+
+### A model catalogue from github.com/mlflow: turned off
+
+Omnigent downloads a list of models from `github.com/mlflow`
+(`omnigent/onboarding/providers/__init__.py`, `_MLFLOW_CATALOG_URL`). The runner now sets
+`OMNIGENT_DISABLE_CATALOG_LOOKUP=1`. Checked by hand on Linux with a proxy that logs and refuses
+every connection: turns tried `github.com` once or twice without the setting, and never with it.
+Turns work with it. The proxy sees only programs that use the proxy settings, so this doesn't
+rule out other connections.
+
+### A word list from openaipublic.blob.core.windows.net: breaks the chat screen when blocked
 
 Seen on Linux by hand, on a computer that blocks this address. It has no test.
 
@@ -97,5 +176,3 @@ After a refused prompt, the chat screen counts tokens itself
 (`omnigent/repl/_repl.py`, `_update_context_ring_estimate`). The library it uses,
 `tiktoken`, first downloads a word list from that address. If it can't, a Python error
 fills the screen with "Press ENTER to continue...". The conversation goes on after that.
-This is also a connection to somewhere other than the gateway, although not a model
-or MCP request.
