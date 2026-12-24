@@ -174,13 +174,18 @@ def write_files(files: dict[Path, list[str]]) -> None:
             for cached in (path.parent / "__pycache__").glob(f"{path.stem}.*.pyc"):
                 cached.unlink()
     except OSError as error:
+        failed = []
         for path in moved:
-            with suppress(OSError):  # Restore the others even so.
+            try:
                 os.replace(originals[path], path)
+            except OSError:  # Restore the others even so.
+                failed.append(path)
         for replacement in replacements.values():
             with suppress(OSError):
                 replacement.unlink(missing_ok=True)
-        raise PatchError(f"The patched files can't be written: {error}") from error
+        message = f"The patched files can't be written: {error}"
+        message += "".join(f"\nNot restored: {path}" for path in failed)
+        raise PatchError(message) from error
     for original in originals.values():
         with suppress(OSError):  # A leftover copy does no harm.
             original.unlink()

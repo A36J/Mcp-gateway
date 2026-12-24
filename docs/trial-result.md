@@ -1,7 +1,8 @@
 # Trial result
 
-Problems found with Omnigent 0.27.0, Pi 1.11.0 and the gateway. One that is still open has a
-test marked `xfail(strict=True)`, which fails the run once the problem is gone.
+Problems found with Omnigent 0.27.0, Pi 1.11.0 and the gateway. Each one says how it is
+tested, if at all. A test marked `xfail(strict=True)` fails the run once its problem is
+gone.
 
 ## An offline gateway takes over 3 minutes and gives no clear error
 

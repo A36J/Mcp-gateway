@@ -13,6 +13,7 @@ import secrets
 import socket
 import subprocess
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,18 @@ PERSON_EMAIL = "person@trial.test"
 MCP_SERVER = "tools"  # The gateway puts it before each tool's name: tools-echo.
 BLOCKED = "SECRET-123"
 START_TIMEOUT = 60
+# All the gateway gets from the shell: what a program needs to run. It sets up
+# every provider whose key it finds there, and would send real keys out.
+INHERITED = frozenset(
+    "PATH PATHEXT HOME USERPROFILE APPDATA LOCALAPPDATA PROGRAMDATA "
+    "TEMP TMP TMPDIR SYSTEMROOT SYSTEMDRIVE WINDIR COMSPEC".split()
+)
+
+
+def gateway_environment(environ: Mapping[str, str], password: str) -> dict[str, str]:
+    """The environment the gateway under test runs with."""
+    env = {name: value for name, value in environ.items() if name.upper() in INHERITED}
+    return env | {"GATEWAY_ADMIN_EMAIL": ADMIN_EMAIL, "GATEWAY_ADMIN_PASSWORD": password}
 
 
 class RealGateway:
@@ -42,15 +55,16 @@ class RealGateway:
         self._upstream = upstream
         self._password = secrets.token_urlsafe(24)
         self._identity_provider = IdentityProvider()
+        self._process: subprocess.Popen | None = None
         # trust_env: never through a proxy. Origin: the gateway asks for it on writes.
         self._admin = httpx.Client(
             base_url=self.url, headers={"Origin": self.url}, timeout=30, trust_env=False
         )
 
     def __enter__(self) -> RealGateway:
-        self._start_process()
         self._identity_provider.start()
         try:
+            self._start_process()
             self._wait_until_healthy()
             self._set_up()
         except BaseException:
@@ -60,12 +74,13 @@ class RealGateway:
 
     def __exit__(self, *exc_info: object) -> None:
         self._admin.close()
-        self._process.terminate()
-        try:
-            self._process.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            self._process.kill()
-            self._process.wait()
+        if self._process is not None:  # None when the program couldn't be run.
+            self._process.terminate()
+            try:
+                self._process.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+                self._process.wait()
         self._identity_provider.stop()
 
     def log_entries(self) -> list[dict]:
@@ -89,9 +104,7 @@ class RealGateway:
         config = {"framework": {"pricing": pricing}}
         (self._data / "config.json").write_text(json.dumps(config), encoding="utf-8")
 
-        inherited = ("GATEWAY_", "BIFROST_")
-        env = {name: value for name, value in os.environ.items() if not name.startswith(inherited)}
-        env.update(GATEWAY_ADMIN_EMAIL=ADMIN_EMAIL, GATEWAY_ADMIN_PASSWORD=self._password)
+        env = gateway_environment(os.environ, self._password)
         address = httpx.URL(self.url)
         command = [self._binary, "-host", address.host, "-port", str(address.port)]
         command += ["-app-dir", self._data]

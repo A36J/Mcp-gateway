@@ -68,6 +68,7 @@ def test_guardrail_blocks_pi(gateway, upstream, home):
 
     assert result.exit_code != 0
     assert "Blocked by guardrail" in result.output
+    assert "Trial secret" in result.output  # This rule's own reason.
     assert not [request for request in upstream.requests if BLOCKED in str(request.body)]
 
 

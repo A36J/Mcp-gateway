@@ -151,6 +151,29 @@ def test_failed_write_leaves_the_package_as_it_was(root, patches, monkeypatch, o
     assert sorted(path.name for path in (root / "pkg").iterdir()) == ["one.py", "two.py"]
 
 
+def test_failed_restore_names_the_files(root, patches, monkeypatch):
+    original = os.replace
+    calls = []
+
+    def replace(source, target):
+        calls.append(target)
+        # 4 puts the second new file in place, 5 restores the first file.
+        if len(calls) in (4, 5):
+            raise OSError("No space left on device")
+        original(source, target)
+
+    monkeypatch.setattr(os, "replace", replace)
+
+    with pytest.raises(install_omnigent.PatchError) as raised:
+        install_omnigent.apply_patches(patches, root)
+
+    message = str(raised.value)
+    assert "No space left" in message
+    assert f"Not restored: {root / 'pkg' / 'one.py'}" in message
+    assert "two.py" not in message
+    assert contents(root)["two.py"] == 'value = "old"\n'
+
+
 def test_leaves_no_extra_files(root, patches):
     install_omnigent.apply_patches(patches, root)
 
