@@ -18,7 +18,7 @@ permissions:
 jobs:
   trial:
     runs-on: ${{ inputs.system }}
-    timeout-minutes: 20
+    timeout-minutes: ${{ inputs.system == 'windows-2025' && 30 || 20 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -43,5 +43,12 @@ jobs:
       - run: pip install -r requirements.txt
       - run: python scripts/install_omnigent.py
       - run: npm ci
+      # Helps to explain a failure: Pi may use any bash it finds. None is fine.
+      - name: Show bash on PATH
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          where.exe bash
+          exit 0
       # Stop after a few failures, so their tracebacks are printed before any timeout.
-      - run: pytest trial -v --maxfail=3
+      - run: pytest trial -v --maxfail=3 --durations=0

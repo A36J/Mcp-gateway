@@ -19,6 +19,9 @@ REPO = Path(__file__).resolve().parent.parent
 AGENT_DIR = REPO / "trial" / "agent"
 PI_ENTRY = REPO / "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
 MODEL = "claude-sonnet-4-6"
+# Limits of diagnostics(): the newest log files, and the end of each.
+FILES_SHOWN = 8
+TAIL_BYTES = 8000
 
 
 @dataclass
@@ -41,7 +44,8 @@ def run_turn(
     """Run ``omnigent run <agent> -p <prompt>`` with ``home`` as the home folder.
 
     ``env`` entries are applied last. A turn over ``timeout`` seconds is killed
-    with its whole process tree and raises ``subprocess.TimeoutExpired``.
+    with its whole process tree and raises ``subprocess.TimeoutExpired``, with the
+    end of its logs as a note. A turn that fails prints the same.
     """
     # Each turn gets its own Omnigent folders, so nothing carries over.
     turn_dir = Path(tempfile.mkdtemp(prefix="turn-", dir=home))
@@ -80,13 +84,32 @@ def run_turn(
             stdout=output,
             stderr=subprocess.STDOUT,
         )
-        exit_code = _wait_and_clean_up(process, timeout, data_dir)
+        try:
+            exit_code = _wait_and_clean_up(process, timeout, data_dir)
+        except subprocess.TimeoutExpired as error:
+            error.add_note(diagnostics(turn_dir))
+            raise
 
+    if exit_code != 0:
+        print(diagnostics(turn_dir))
     return TurnResult(
         exit_code=exit_code,
         output=log.read_text(encoding="utf-8", errors="replace"),
         seconds=time.monotonic() - started,
     )
+
+
+def diagnostics(turn_dir: Path) -> str:
+    """The end of a turn's output and of its newest log files."""
+    logs = sorted((turn_dir / "data").rglob("*.log"), key=lambda path: path.stat().st_mtime)
+    parts = []
+    for path in [turn_dir / "output.txt", *logs[-FILES_SHOWN:]]:
+        try:
+            text = path.read_bytes()[-TAIL_BYTES:].decode("utf-8", errors="replace")
+        except OSError as error:  # It must not hide what went wrong with the turn.
+            text = str(error)
+        parts.append(f"--- {path.relative_to(turn_dir)} (end) ---\n{text}")
+    return "\n".join(parts)
 
 
 def write_provider_config(path: Path, gateway_url: str) -> None:
@@ -129,6 +152,7 @@ def environment(home: Path, timeout: float) -> dict[str, str]:
         # Omnigent filters Pi's environment; this list is how a name gets through.
         OMNIGENT_RUNNER_ENV_PASSTHROUGH="GATEWAY_PI_ENTRY",
         OMNIGENT_NO_UPDATE_CHECK="1",
+        OMNIGENT_DISABLE_CATALOG_LOOKUP="1",  # A model list from github.com/mlflow.
         OMNIGENT_HEADLESS_TIMEOUT_S=str(timeout),
         DO_NOT_TRACK="1",
         PYTHONUTF8="1",  # Omnigent's output is decoded as UTF-8, on Windows too.
