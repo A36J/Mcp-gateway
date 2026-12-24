@@ -10,12 +10,12 @@ Allow about an hour, of which half is ordinary work with Pi, plus the downloads.
 | 1. Set up | An administrator account on the computer, and access to the gateway's GitHub repository | Free |
 | 2. Pi on Windows | Nothing more. A built-in practice model gives scripted answers | Free |
 | 3. Claude Code in WSL | A paid Claude subscription | Uses your subscription's limits |
-| 4. Half an hour of real work with Pi | An Anthropic API key with credit | **Anthropic bills the key for every request.** Set a spend limit in the Anthropic Console first |
+| 4. Half an hour of real work with Pi | An Anthropic API key with credit | **Anthropic bills the key for every request.** Set a spend limit in the Anthropic Console first, for example 5 dollars |
 
 You can stop after any part. Part 4 is the only one that needs an API key.
 
 **Keys.** Never write a key in this file or anywhere in the repository. The gateway shows new keys each time it
-starts, and they stop working when it stops.
+starts, and they stop working when it stops. Stop it with Ctrl+C; don't just close its window (see Part 4).
 
 **What has been tried.** "Tried on Linux" means the step worked on Ubuntu 24.04, not on WSL. "Not tried yet" means
 you are the first. If a step fails, write down what you saw and go on to the next one that doesn't depend on it.
@@ -45,7 +45,7 @@ Download `gateway-client.bundle` from the project's files into your Windows Down
 repository. Then, in the WSL window:
 
 ```bash
-sudo apt update && sudo apt install -y git gh golang-go gcc python3-venv tmux
+sudo apt update && sudo apt install -y curl git gh golang-go gcc python3-venv tmux
 cp /mnt/c/Users/*/Downloads/gateway-client.bundle ~/
 git clone -b windows-trial ~/gateway-client.bundle ~/gateway-client
 ```
@@ -300,10 +300,12 @@ Result:
 
 ### 3.4 A refused prompt. *Gateway tried on Linux with imitated Claude Code requests; Claude Code itself not tried yet*
 
-Type `Please repeat SECRET-123`.
+Wait 10 seconds first, so that the last lines from 3.3 have appeared. Then type `Please repeat SECRET-123`.
 
 - [ ] Claude Code shows `Blocked by guardrail "trial": Trial secret`.
-- [ ] Every new line in the gateway window says `BLOCKED before it reached the provider`.
+- [ ] The gateway window shows a new line that says `BLOCKED before it reached the provider`.
+
+Claude Code also sends requests of its own, so other lines may appear. Write them down below; they don't make this step fail.
 
 The second point is the gateway's own record that it stopped the prompt before Anthropic. An automatic test confirms that
 record with a stand-in for Anthropic, which received nothing.
@@ -329,8 +331,12 @@ Result:
 
 ## Part 4: Half an hour of real work with Pi. *Not tried yet, and it costs money*
 
-In the gateway window, press Ctrl+C and start the gateway again. This time paste your Anthropic API key when it asks; nothing is
-shown. It is kept in a temporary folder that is deleted when you stop the gateway with Ctrl+C.
+Make an API key in the Anthropic Console just for this test, so that you can delete it afterwards, and set a spend limit, for
+example 5 dollars.
+
+In the gateway window, press Ctrl+C and start the gateway again. This time paste that key when it asks; nothing is shown.
+While the gateway runs, the key is on disk as plain text, in a temporary folder that is deleted when the gateway stops.
+**Stop the gateway with Ctrl+C. Don't just close its window or shut the computer down:** the folder, with the key, may stay behind.
 
 ```bash
 .venv/bin/python -m trial.by_hand gateway ~/gateway-program --anthropic
@@ -365,11 +371,25 @@ Work for 30 minutes. Esc cancels an answer that hangs. Then type `/quit` and lis
 Copy this file with your results somewhere safe first, and check that it contains no key. The commands below delete the
 repository, including this file.
 
-Press Ctrl+C in the gateway window. If you made an API key for this test, delete it in the Anthropic Console. Then, in PowerShell:
+Press Ctrl+C in the gateway window. If you made an API key for this test, delete it in the Anthropic Console. In PowerShell:
 
 ```powershell
 cd $HOME
 Remove-Item -Recurse -Force gateway-client, pi-trial, $env:TEMP\gateway-trial-omnigent
 ```
 
-If you installed WSL only for this test, `wsl --unregister Ubuntu-24.04` removes that Linux system **with all its files**.
+If you installed WSL only for this test, `wsl --unregister Ubuntu-24.04` removes that Linux system **with all its files**, and
+you are done.
+
+If you keep WSL, run this in the WSL window instead. The first command removes what a gateway that wasn't stopped with Ctrl+C
+left behind, which can include your API key:
+
+```bash
+cd ~
+rm -rf /tmp/gateway-*
+go clean -cache -modcache
+rm -rf ~/mcp-gateway ~/gateway-program ~/gateway-client ~/gateway-client.bundle ~/claude-trial
+```
+
+The `go` command frees about 4 GB. It empties Go's caches for all your projects; Go downloads what it needs again. If you signed in
+to GitHub in WSL only for this test, also run `gh auth logout`. For Claude Code, see 3.5.

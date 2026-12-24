@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -19,9 +20,11 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import httpx
+
 from trial.mock_gateway import MockGateway
 from trial.real_gateway import RealGateway
-from trial.runner import AGENT_DIR, _environment, _find_program, _write_provider_config
+from trial.runner import AGENT_DIR, environment, find_program, write_provider_config
 
 PORT = 8080
 GATEWAY_URL = f"http://localhost:{PORT}"
@@ -49,7 +52,9 @@ def run_gateway(program: Path, anthropic: bool) -> None:
     if anthropic:
         print("Anthropic API key for Pi (paid). Press Enter for none: Claude Code needs none.")
         provider_key = getpass.getpass("Key: ").strip()
-    # The folder, with the provider key in the gateway's database, goes away at the end.
+    # The folder, with the provider key in the gateway's database, goes away at the end,
+    # also when the window is closed.
+    exit_on_signals()
     with (
         tempfile.TemporaryDirectory(prefix="gateway-") as data,
         MockGateway() as mock,
@@ -60,22 +65,46 @@ def run_gateway(program: Path, anthropic: bool) -> None:
         print(f"Key for Claude Code: {gateway.create_key('subscription')}")
         print("Each request appears below about 5 seconds after it ends. Ctrl+C stops the gateway.")
         try:
-            print_log(gateway)
+            print_log(gateway, practice=not anthropic)
         except KeyboardInterrupt:
             print("\nStopping the gateway.")
 
 
-def print_log(gateway: RealGateway) -> None:
+def exit_on_signals() -> None:
+    """Make a closed window or a plain ``kill`` a normal exit, so that ``with`` cleans up."""
+    # Windows has no SIGHUP.
+    signals = [getattr(signal, name) for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)]
+
+    def leave(*_: object) -> None:
+        # A closed window can send more than one; the next must not stop the clean-up.
+        for number in signals:
+            signal.signal(number, signal.SIG_IGN)
+        sys.exit()
+
+    for number in signals:
+        signal.signal(number, leave)
+
+
+def print_log(gateway: RealGateway, practice: bool) -> None:
     printed = set()
+    failing = False
     while True:
-        for entry in gateway.log_entries():
-            if entry["id"] not in printed and entry["status"] != "processing":
-                printed.add(entry["id"])
-                print(describe(entry), flush=True)
+        try:
+            entries = gateway.log_entries()
+        except (httpx.HTTPError, RuntimeError) as error:
+            if not failing:  # One line, not one every 2 seconds.
+                print(f"The gateway's log can't be read, still trying: {error}", flush=True)
+            failing = True
+        else:
+            failing = False
+            for entry in entries:
+                if entry["id"] not in printed and entry["status"] != "processing":
+                    printed.add(entry["id"])
+                    print(describe(entry, practice), flush=True)
         time.sleep(2)
 
 
-def describe(entry: dict) -> str:
+def describe(entry: dict, practice: bool = False) -> str:
     """One line: time, person, app, what was asked for, how it ended and who paid."""
     at = datetime.fromisoformat(entry["timestamp"]).astimezone().strftime("%H:%M:%S")
     who = entry.get("user_email") or "unknown person"
@@ -87,6 +116,8 @@ def describe(entry: dict) -> str:
     elif entry["status"] != "success":
         error = (entry.get("error_details") or {}).get("error") or {}
         end = f"{entry['status']}: {error.get('message', 'the app shows the reason')}"
+    elif practice:
+        end = "success, practice model"
     elif entry["selected_key_name"]:
         end = "success, paid with the gateway's provider key"
     else:
@@ -103,14 +134,14 @@ def run_pi(folder: Path) -> None:
     # and sessions are kept apart, from those of an Omnigent they already use.
     state = Path(tempfile.gettempdir()) / "gateway-trial-omnigent"
     (state / "config").mkdir(parents=True, exist_ok=True)
-    _write_provider_config(state / "config" / "config.yaml", GATEWAY_URL)
-    env = _environment(Path.home(), timeout=120) | {
+    write_provider_config(state / "config" / "config.yaml", GATEWAY_URL)
+    env = environment(Path.home(), timeout=120) | {
         "OMNIGENT_CONFIG_HOME": str(state / "config"),
         "OMNIGENT_DATA_DIR": str(state / "data"),
         "GATEWAY_URL": GATEWAY_URL,
         "GATEWAY_KEY": key,
     }
-    omnigent = _find_program("omnigent", Path(sys.executable).parent)
+    omnigent = find_program("omnigent", Path(sys.executable).parent)
     # After the session, stop what Omnigent keeps running in the background.
     try:
         subprocess.run([omnigent, "run", str(AGENT_DIR)], cwd=folder, env=env)

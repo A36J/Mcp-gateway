@@ -47,10 +47,10 @@ def run_turn(
     turn_dir = Path(tempfile.mkdtemp(prefix="turn-", dir=home))
     config_home = turn_dir / "config"
     config_home.mkdir()
-    _write_provider_config(config_home / "config.yaml", gateway_url)
+    write_provider_config(config_home / "config.yaml", gateway_url)
 
     data_dir = str(turn_dir / "data")  # unique to this turn
-    child_env = _environment(home, timeout)
+    child_env = environment(home, timeout)
     child_env.update(
         OMNIGENT_CONFIG_HOME=str(config_home),
         OMNIGENT_DATA_DIR=data_dir,
@@ -60,7 +60,7 @@ def run_turn(
     child_env.update(env or {})
 
     command = [
-        _find_program("omnigent", Path(sys.executable).parent),
+        find_program("omnigent", Path(sys.executable).parent),
         "run",
         str(agent),
         "--no-session",
@@ -89,7 +89,7 @@ def run_turn(
     )
 
 
-def _write_provider_config(path: Path, gateway_url: str) -> None:
+def write_provider_config(path: Path, gateway_url: str) -> None:
     """Omnigent doesn't expand variables in ``base_url``, so write the real address."""
     provider = {
         "kind": "gateway",
@@ -103,7 +103,7 @@ def _write_provider_config(path: Path, gateway_url: str) -> None:
     path.write_text(yaml.safe_dump({"providers": {"gateway": provider}}), encoding="utf-8")
 
 
-def _environment(home: Path, timeout: float) -> dict[str, str]:
+def environment(home: Path, timeout: float) -> dict[str, str]:
     """This process's environment, without provider settings and with a private home."""
     # XDG_*_HOME would send files to the real home despite HOME. Inherited
     # OMNIGENT_* and PI_* settings would change which agent and gateway run.
@@ -120,7 +120,7 @@ def _environment(home: Path, timeout: float) -> dict[str, str]:
         PATH=os.pathsep.join([str(pi_dir), env.get("PATH", "")]),
         # gateway-pi instead of pi: on Windows npm's pi.cmd would lose all of
         # Omnigent's command line after the first newline.
-        OMNIGENT_PI_PATH=_find_program("gateway-pi", Path(sys.executable).parent),
+        OMNIGENT_PI_PATH=find_program("gateway-pi", Path(sys.executable).parent),
         GATEWAY_PI_ENTRY=str(PI_ENTRY),
         # Omnigent filters Pi's environment; this list is how a name gets through.
         OMNIGENT_RUNNER_ENV_PASSTHROUGH="GATEWAY_PI_ENTRY",
@@ -137,7 +137,7 @@ def _environment(home: Path, timeout: float) -> dict[str, str]:
     return env
 
 
-def _find_program(name: str, folder: Path) -> str:
+def find_program(name: str, folder: Path) -> str:
     """The full path of ``name`` in ``folder``; on Windows also ``.exe`` or ``.cmd``."""
     path = shutil.which(name, path=str(folder))
     if path is None:
