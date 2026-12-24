@@ -2,6 +2,7 @@ package guardrails
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -68,6 +69,12 @@ func (e *evaluation) customProfiles(matches []match) map[string]string {
 		m := &matches[i]
 		for _, f := range results[i] {
 			if f.err != nil {
+				if errors.Is(f.err, webhook.ErrTooLarge) && !m.monitor {
+					// The sender controls the size, so this can't be a way
+					// around the check, whatever the rule's fail_closed.
+					e.block(m.rule, f.profile, fmt.Sprintf("Blocked by guardrail %q: the content is too large to be checked", f.profile.Name), []string{"GUARDRAIL_UNAVAILABLE"}, codeUnavailable)
+					break
+				}
 				if e.unavailable(m, f.profile, f.err.Error()) {
 					break
 				}
@@ -277,18 +284,42 @@ func (e *evaluation) runProfile(m *match, p *CompiledProfile, v *view) (f findin
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	for _, c := range e.req.Calls(m.rule, p) {
-		seen := map[string]piece{} // what the service sees of each text part
-		slots := c.Slots
+	// The calls (one per answer) run at once, within one timeout; their
+	// verdicts are merged in order.
+	type result struct {
+		slots   map[string]gv1.Slot
+		seen    map[string]piece // what the service sees of each text part
+		verdict *gv1.Verdict
+		err     error
+	}
+	calls := e.req.Calls(m.rule, p)
+	results := make([]result, len(calls))
+	var wg sync.WaitGroup
+	for i, c := range calls {
+		res := &results[i]
+		res.slots, res.seen = c.Slots, map[string]piece{}
 		if v != nil {
-			slots = e.applyView(c, v, seen)
+			res.slots = e.applyView(c, v, res.seen)
 		}
-		verdict, _, err := e.req.Caller.Call(ctx, &cfg, c.Payload, slots)
-		if c.Done != nil {
-			c.Done()
-		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if c.Done != nil {
+				defer c.Done()
+			}
+			defer func() {
+				if r := recover(); r != nil {
+					res.err = fmt.Errorf("internal error: %v", r)
+				}
+			}()
+			res.verdict, _, res.err = e.req.Caller.Call(ctx, &cfg, c.Payload, res.slots)
+		}()
+	}
+	wg.Wait()
+	for _, res := range results {
+		err := res.err
 		if err == nil {
-			err = e.collect(&f, &cfg, verdict, slots, seen, v)
+			err = e.collect(&f, &cfg, res.verdict, res.slots, res.seen, v)
 		}
 		if err != nil {
 			f.err = err

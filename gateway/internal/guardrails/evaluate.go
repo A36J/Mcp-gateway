@@ -58,6 +58,9 @@ type Outcome struct {
 	// Parts maps the previous JSON of transformed tool-call arguments to
 	// the new JSON (their leaves aren't in Runtime).
 	Parts map[string]string
+	// Withheld are the texts of a blocked output (or tool result): they
+	// must not be exported in traces either.
+	Withheld []string
 	// Rewritten reports that the payload's text was changed.
 	Rewritten bool
 	// Spans are the redact spans per text, when Request.FindOnly is set.
@@ -123,21 +126,30 @@ func monitorOnly(r *CompiledRule, phase string) bool {
 // runtime (streams are held or scanned only then).
 func (s *Set) CanAct(target, phase string) (block, redact bool) {
 	for _, r := range s.Applicable(target, phase) {
-		if monitorOnly(r, phase) {
-			continue
-		}
-		if r.Row.FailClosed {
-			block = true
-		}
-		for _, p := range r.Profiles {
-			if !p.Enabled {
-				continue
-			}
+		b, rd := r.can(phase)
+		block, redact = block || b, redact || rd
+	}
+	return
+}
+
+// can is CanAct for one rule.
+func (r *CompiledRule) can(phase string) (block, redact bool) {
+	if monitorOnly(r, phase) {
+		return false, false
+	}
+	block = r.Row.FailClosed
+	for _, p := range r.Profiles {
+		if p.Enabled {
 			b, rd := p.can()
 			block, redact = block || b, redact || rd
 		}
 	}
 	return
+}
+
+func (r *CompiledRule) acts(phase string) bool {
+	block, redact := r.can(phase)
+	return block || redact
 }
 
 // Custom reports whether any rule for the target and phase runs a custom
@@ -269,6 +281,11 @@ func (s *Set) Evaluate(req Request) Outcome {
 	if !e.out.Blocked {
 		e.apply(matches, transforms)
 	}
+	if e.out.Blocked && (req.Phase == PhaseOutput || req.Phase == PhaseMCPOutput) {
+		for i, t := range e.orig {
+			e.out.Withheld = append(e.out.Withheld, req.Texts[i].Prefix+t)
+		}
+	}
 	return e.out
 }
 
@@ -320,7 +337,7 @@ func (e *evaluation) match(s *Set) []match {
 			continue
 		}
 		m := match{rule: r, monitor: monitorOnly(r, e.req.Phase)}
-		ok, err := Matches(r.Program, Vars(e.req.Target, e.req.Vars))
+		ok, err := r.matches(e.req.Target, e.req.Vars)
 		if err != nil {
 			// A condition that can't be evaluated (a missing header, a
 			// type error) doesn't select the rule, unless the rule fails
@@ -552,6 +569,17 @@ func redactRuntime(text string, spans []regex.Span, red regex.Redaction, applied
 	}
 	b.WriteString(text[at:])
 	return b.String()
+}
+
+// observed turns a verdict that couldn't be enforced (the text has already
+// left) into detections, so the logs don't claim a block.
+func (o *Outcome) observed() {
+	for _, iv := range o.Interventions {
+		o.Detections = append(o.Detections, schemas.BifrostGuardrailDetection{Phase: iv.Phase, RuleID: iv.RuleID, RuleName: iv.RuleName,
+			ProfileID: iv.ProfileID, GuardrailName: iv.GuardrailName, GuardrailProvider: iv.GuardrailProvider, Reason: iv.Reason,
+			Assessments: iv.Assessments, Action: schemas.GuardrailDetectionActionBlock, Enforced: schemas.Ptr(false)})
+	}
+	o.Interventions, o.Withheld, o.Blocked = nil, nil, false
 }
 
 // tokenOf is the non-reversible replacement of orig under s's strategy.

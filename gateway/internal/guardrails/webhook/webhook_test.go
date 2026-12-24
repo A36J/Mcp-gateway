@@ -3,6 +3,7 @@ package webhook
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -38,15 +39,15 @@ func TestCall(t *testing.T) {
 	}))
 	defer srv.Close()
 	u, _ := url.Parse(srv.URL)
-	t.Setenv("GW_TEST_SIGNING", "s3cret")
+	t.Setenv("GUARDRAIL_TEST_SIGNING", "s3cret")
 	c := NewClient()
 	c.Allowed = func() []string { return []string{u.Host} }
 	c.Now = func() time.Time { return time.Unix(1700000000, 0) }
 	text := "hello"
 	slots := map[string]gv1.Slot{"m0.p0": {Get: func() string { return text }}}
 	p := &gv1.Payload{Version: "v1", Phase: "input"}
-	cfg := &Config{URL: srv.URL + "/ok", SigningSecret: "env.GW_TEST_SIGNING", Auth: &Auth{Header: "X-Api-Key", Value: "k1"}, Timeout: 1,
-		Params: map[string]any{"topic": "x"}, SecretParams: map[string]string{"llm_key": "env.GW_TEST_SIGNING"}}
+	cfg := &Config{URL: srv.URL + "/ok", SigningSecret: "env.GUARDRAIL_TEST_SIGNING", Auth: &Auth{Header: "X-Api-Key", Value: "k1"}, Timeout: 1,
+		Params: map[string]any{"topic": "x"}, SecretParams: map[string]string{"llm_key": "env.GUARDRAIL_TEST_SIGNING"}}
 	if err := cfg.Normalize(); err != nil {
 		t.Fatal(err)
 	}
@@ -76,13 +77,13 @@ func TestCall(t *testing.T) {
 }
 
 func TestConfigSecrets(t *testing.T) {
-	c := Config{URL: "https://guard.local/check", SigningSecret: "literal", Auth: &Auth{Header: "X-Key", Value: "env.KEY"},
+	c := Config{URL: "https://guard.local/check", SigningSecret: "literal", Auth: &Auth{Header: "X-Key", Value: "env.GUARDRAIL_KEY"},
 		SecretParams: map[string]string{"api": "lit2"}, Capabilities: []string{"block"}}
 	if err := c.Normalize(); err != nil {
 		t.Fatal(err)
 	}
 	r := c.Redacted()
-	if r.URL != Redacted || r.SigningSecret != Redacted || r.Auth.Value != "env.KEY" || r.SecretParams["api"] != Redacted {
+	if r.URL != Redacted || r.SigningSecret != Redacted || r.Auth.Value != "env.GUARDRAIL_KEY" || r.SecretParams["api"] != Redacted {
 		t.Errorf("redacted: %+v", r)
 	}
 	if c.SigningSecret != "literal" {
@@ -99,7 +100,7 @@ func TestConfigSecrets(t *testing.T) {
 	if err := in.Seal(&c); err == nil {
 		t.Error("kept secrets were sent along to a new URL")
 	}
-	if _, err := resolve("env.GW_TEST_NOT_SET"); err == nil {
+	if _, err := resolve("env.GUARDRAIL_NOT_SET"); err == nil {
 		t.Error("an unset variable resolved to an empty secret")
 	}
 	for _, bad := range []Config{{URL: "ftp://x"}, {URL: "https://u:p@x"}, {URL: "https://x", Capabilities: []string{"fly"}}, {URL: "vault.x"}, {URL: "https://x", Auth: &Auth{Header: "Host"}}} {
@@ -111,5 +112,38 @@ func TestConfigSecrets(t *testing.T) {
 	u2, _ := url.Parse("https://guard/x")
 	if !hostAllowed(u1, []string{"guard:8080"}) || hostAllowed(u1, []string{"guard:9090"}) || !hostAllowed(u2, []string{"guard"}) {
 		t.Error("hostAllowed")
+	}
+}
+
+// A profile can't name the gateway's own variables, and an env URL's value
+// doesn't show in errors.
+func TestEnvAllowlist(t *testing.T) {
+	t.Setenv("OPENAI_KEY_X", "sk-real")
+	t.Setenv("OTHER_URL", "http://internal-db.corp:99")
+	c := Config{URL: "https://x", SecretParams: map[string]string{"k": "env.OPENAI_KEY_X"}}
+	if err := c.Normalize(); err == nil {
+		t.Fatal("env.OPENAI_KEY_X accepted")
+	}
+	if _, err := resolve("env.OPENAI_KEY_X"); err == nil {
+		t.Fatal("env.OPENAI_KEY_X resolved")
+	}
+	t.Setenv(EnvAllowedVars, "OPENAI_KEY_X, OTHER_*")
+	if v, err := resolve("env.OPENAI_KEY_X"); err != nil || v != "sk-real" {
+		t.Fatalf("listed variable: %q %v", v, err)
+	}
+	cl := NewClient()
+	cl.Allowed = func() []string { return []string{"guard"} }
+	_, _, err := cl.Call(context.Background(), &Config{URL: "env.OTHER_URL"}, &gv1.Payload{}, nil)
+	if err == nil || strings.Contains(err.Error(), "internal-db") {
+		t.Fatalf("error %v", err)
+	}
+	big := strings.Repeat("a", MaxRequestBytes)
+	cl.Allowed = func() []string { return []string{"x"} }
+	if _, _, err = cl.Call(context.Background(), &Config{URL: "https://x"}, &gv1.Payload{RequestID: big}, nil); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("large payload: %v", err)
+	}
+	c = Config{URL: "https://x"}
+	if c.Normalize() != nil || !c.Can(CapBlock) || !c.Can(CapTransform) {
+		t.Error("undeclared capabilities should mean all of them")
 	}
 }

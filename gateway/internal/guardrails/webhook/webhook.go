@@ -31,8 +31,18 @@ import (
 // (comma-separated "host" or "host:port"). Empty allows none.
 const EnvAllowedHosts = "GATEWAY_GUARDRAIL_WEBHOOK_HOSTS"
 
+// EnvAllowedVars lists more environment variables profiles may refer to as
+// env.NAME (comma-separated; "PREFIX*" allows a prefix). Names starting
+// with EnvPrefix always may. Anything else is refused: a profile's author
+// chooses where its secrets are sent, so provider keys and the gateway's
+// own settings must stay out of reach.
 const (
-	MaxRequestBytes  = 4 << 20
+	EnvAllowedVars = "GATEWAY_GUARDRAIL_ENV"
+	EnvPrefix      = "GUARDRAIL_"
+)
+
+const (
+	MaxRequestBytes  = 16 << 20
 	MaxResponseBytes = 1 << 20
 	DefaultTimeout   = 5 // seconds
 	DefaultEvalChars = 512
@@ -82,6 +92,9 @@ func (c *Config) Normalize() error {
 		if strings.HasPrefix(*s, "vault.") {
 			return errors.New("vault references are not supported; use env.NAME or a literal")
 		}
+		if name, ok := strings.CutPrefix(*s, "env."); ok && !envAllowed(name) {
+			return envError(name)
+		}
 	}
 	if !strings.HasPrefix(c.URL, "env.") && !strings.HasPrefix(c.URL, prefixSealed) && c.URL != Redacted {
 		if err := checkURL(c.URL); err != nil {
@@ -94,7 +107,8 @@ func (c *Config) Normalize() error {
 		}
 	}
 	if c.Capabilities == nil {
-		c.Capabilities = []string{}
+		// Not declared: assume it may do anything, so streams wait for it.
+		c.Capabilities = []string{CapBlock, CapRedact, CapTransform}
 	}
 	if c.Timeout <= 0 {
 		c.Timeout = DefaultTimeout
@@ -127,6 +141,26 @@ func (c *Config) Normalize() error {
 		}
 	}
 	return nil
+}
+
+func envAllowed(name string) bool {
+	if strings.HasPrefix(name, EnvPrefix) {
+		return true
+	}
+	for _, a := range strings.Split(os.Getenv(EnvAllowedVars), ",") {
+		a = strings.TrimSpace(a)
+		if prefix, ok := strings.CutSuffix(a, "*"); ok && prefix != "" && strings.HasPrefix(name, prefix) {
+			return true
+		}
+		if a != "" && a == name {
+			return true
+		}
+	}
+	return false
+}
+
+func envError(name string) error {
+	return fmt.Errorf("env.%s can't be used: name the variable %s…, or add it to %s", name, EnvPrefix, EnvAllowedVars)
 }
 
 // Can reports whether the profile may block, redact or transform.
@@ -164,6 +198,9 @@ func resolve(v string) (string, error) {
 	switch {
 	case strings.HasPrefix(v, "env."):
 		name := strings.TrimPrefix(v, "env.")
+		if !envAllowed(name) {
+			return "", envError(name)
+		}
 		val, ok := os.LookupEnv(name)
 		if !ok || val == "" {
 			// Never sign or authenticate with an empty secret.
@@ -359,7 +396,11 @@ type Client struct {
 // NewClient returns a client that never follows redirects (a redirect
 // could leave the allowlist).
 func NewClient() *Client {
-	return &Client{HTTP: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
+	// No proxy from the environment: the conversation and the profile's
+	// secrets go to the allowed host only.
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = nil
+	return &Client{HTTP: &http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return errors.New("redirects are not followed")
 	}}}
 }
@@ -368,6 +409,9 @@ func NewClient() *Client {
 type Error struct{ Reason string }
 
 func (e *Error) Error() string { return "custom guardrail: " + e.Reason }
+
+// ErrTooLarge is a payload over MaxRequestBytes.
+var ErrTooLarge = &Error{Reason: fmt.Sprintf("the content is larger than %d bytes", MaxRequestBytes)}
 
 func callErr(format string, a ...any) error { return &Error{Reason: fmt.Sprintf(format, a...)} }
 
@@ -388,7 +432,11 @@ func (c *Client) Call(ctx context.Context, cfg *Config, p *gv1.Payload, slots ma
 		allowed = c.Allowed()
 	}
 	if !hostAllowed(u, allowed) {
-		return nil, 0, callErr("host %s is not in %s", u.Host, EnvAllowedHosts)
+		host := u.Host
+		if strings.HasPrefix(cfg.URL, "env.") {
+			host = "of " + cfg.URL // not the variable's value
+		}
+		return nil, 0, callErr("host %s is not in %s", host, EnvAllowedHosts)
 	}
 	params, err := cfg.ResolvedParams()
 	if err != nil {
@@ -401,7 +449,7 @@ func (c *Client) Call(ctx context.Context, cfg *Config, p *gv1.Payload, slots ma
 		return nil, 0, callErr("payload: %v", err)
 	}
 	if len(body) > MaxRequestBytes {
-		return nil, 0, callErr("payload is larger than %d bytes", MaxRequestBytes)
+		return nil, 0, ErrTooLarge
 	}
 	timeout := time.Duration(cfg.Timeout) * time.Second
 	if timeout <= 0 {

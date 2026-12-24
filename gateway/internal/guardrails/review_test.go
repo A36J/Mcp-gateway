@@ -120,13 +120,14 @@ func TestResponsesStreamPart(t *testing.T) {
 	}
 	txt := "mail bob@corp.com"
 	r, _, _ = p.PostLLMHook(ctx, ev(&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputTextDone, Text: &txt}), nil)
-	if *r.ResponsesStreamResponse.Text != "mail [EMAIL]" {
-		t.Errorf("done text %q", *r.ResponsesStreamResponse.Text)
+	// The text leaves as one delta; its .done event follows in the place of content_part.done.
+	if e := r.ResponsesStreamResponse; e.Type != schemas.ResponsesStreamResponseTypeOutputTextDelta || *e.Delta != "mail [EMAIL]" || e.Text != nil {
+		t.Errorf("held text: %+v", e)
 	}
 	t2 := "mail bob@corp.com"
 	r, _, _ = p.PostLLMHook(ctx, ev(&schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeContentPartDone, Part: &schemas.ResponsesMessageContentBlock{Text: &t2}}), nil)
-	if *r.ResponsesStreamResponse.Part.Text != "mail [EMAIL]" {
-		t.Errorf("part text %q", *r.ResponsesStreamResponse.Part.Text)
+	if e := r.ResponsesStreamResponse; e.Type != schemas.ResponsesStreamResponseTypeOutputTextDone || *e.Text != "mail [EMAIL]" || e.Part != nil {
+		t.Errorf("done: %+v", e)
 	}
 }
 

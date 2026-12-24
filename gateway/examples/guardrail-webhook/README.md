@@ -41,6 +41,7 @@ the profile's timeout: a model call often takes longer than 5 seconds.
 | Variable | Meaning |
 | --- | --- |
 | `GATEWAY_GUARDRAIL_WEBHOOK_HOSTS` | Hosts custom guardrails may call: `host` or `host:port`, comma-separated. Empty allows none |
+| `GATEWAY_GUARDRAIL_ENV` | More variables that `env.NAME` may name, comma-separated; `PREFIX*` allows a prefix. Names starting with `GUARDRAIL_` always may; any other name is refused |
 | `GATEWAY_GUARDRAIL_CALLBACK_URL` | Where services reach the gateway (`callback.base_url`). Default `http://127.0.0.1:<port>`; set it when the service runs in another container |
 | `GATEWAY_GUARDRAIL_WEBHOOK_HEADERS` | Request headers passed on, comma-separated. Default `user-agent,accept-language,x-request-id`. Credential headers never pass |
 
@@ -85,7 +86,7 @@ is logged under the request being checked. The token ends with the check.
 | --- | --- |
 | block or transform | The answer is held, checked once at the end (`stream.state` is `final`), then released |
 | only redact | Released in pieces: a `partial` call with the answer so far every `stream_eval_chars` characters, then a `final` one |
-| neither | Passed through and checked at the end, for the logs |
+| neither (`capabilities: []`) | Passed through and checked at the end, for the logs |
 
 Responses-API streams are checked per finished text instead.
 
@@ -101,3 +102,4 @@ blocked. `evaluationMode: per_turn` has no effect on custom guardrails.
 A timeout (the profile's `timeout`, default 5 s), a non-2xx response or an
 invalid verdict is a guardrail error. The rule's `fail_closed` decides
 whether the request is blocked, with code `guardrail_unavailable`, or passes.
+Content over 16 MB always blocks: its size is the sender's choice.

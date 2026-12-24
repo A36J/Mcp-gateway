@@ -27,7 +27,7 @@ func TestWebhookGuardrailAPI(t *testing.T) {
 	e := newEnv(t)
 	e.h.Guardrails = &guardrails.Registry{DB: e.acc.DB}
 	_, admin := e.userWithKey(t, e.adminID)
-	_, viewer := e.userWithKey(t, e.customRole(t, "gr_view", store.DACAll, [2]string{"GuardrailsProviders", "View"}))
+	_, viewer := e.userWithKey(t, e.customRole(t, "gr_view", store.DACAll, [2]string{"GuardrailsProviders", "View"}, [2]string{"GuardrailRules", "View"}))
 
 	cfg := `{"url":"` + srv.URL + `","signing_secret":"s3cret","capabilities":["block"],"secret_params":{"k":"lit"}}`
 	c, body := status(t, e, "POST", "/api/guardrails/webhook", admin, `{"name":"judge","enabled":true,"config":`+cfg+`}`)
@@ -72,6 +72,9 @@ func TestWebhookGuardrailAPI(t *testing.T) {
 	}
 	if _, b := status(t, e, "POST", "/api/guardrails/rules/test", admin, `{"rule":`+rule+`,"sample":{"phase":"input","text":"the Zeppelin plan"}}`); !strings.Contains(b, `"verdict":"block"`) || !strings.Contains(b, "code name") {
 		t.Errorf("rule test: %s", b)
+	}
+	if _, b := status(t, e, "POST", "/api/guardrails/rules/test", viewer, `{"rule":`+rule+`,"sample":{"phase":"input","text":"the Zeppelin plan"}}`); strings.Contains(b, `"verdict":"block"`) || !strings.Contains(b, "were not run") {
+		t.Errorf("viewer's rule test called the service: %s", b)
 	}
 	if c, _ := status(t, e, "DELETE", "/api/guardrails/webhook", admin, `{"id":`+pid+`}`); c != 409 {
 		t.Errorf("deleted a profile in use: %d", c)

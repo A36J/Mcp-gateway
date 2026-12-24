@@ -245,6 +245,17 @@ func (b *builder) chatMessage(prefix string, m *schemas.ChatMessage) []Part {
 	if a.Reasoning != nil {
 		parts = append(parts, b.text(next(), "reasoning", &a.Reasoning))
 	}
+	for j := range a.ReasoningDetails {
+		d := &a.ReasoningDetails[j]
+		for _, f := range []**string{&d.Text, &d.Summary} {
+			if *f != nil && **f != "" {
+				parts = append(parts, b.text(next(), "reasoning", f))
+			}
+		}
+	}
+	if a.Audio != nil && a.Audio.Transcript != "" {
+		parts = append(parts, b.str(next(), "text", &a.Audio.Transcript))
+	}
 	for j := range a.ToolCalls {
 		tc := &a.ToolCalls[j]
 		path := next()
@@ -264,23 +275,22 @@ func (b *builder) chatContent(prefix string, c *schemas.ChatMessageContent) []Pa
 	}
 	for k := range c.ContentBlocks {
 		blk := &c.ContentBlocks[k]
+		// Whatever the block's type says: providers forward these fields.
+		if blk.Text != nil {
+			out = append(out, b.text(fmt.Sprintf("%s.p%d", prefix, len(out)), "text", &blk.Text))
+		}
+		if blk.Refusal != nil {
+			out = append(out, b.text(fmt.Sprintf("%s.p%d", prefix, len(out)), "refusal", &blk.Refusal))
+		}
 		path := fmt.Sprintf("%s.p%d", prefix, len(out))
 		switch blk.Type {
-		case schemas.ChatContentBlockTypeText:
-			if blk.Text != nil {
-				out = append(out, b.text(path, "text", &blk.Text))
-			}
-		case schemas.ChatContentBlockTypeRefusal:
-			if blk.Refusal != nil {
-				out = append(out, b.text(path, "refusal", &blk.Refusal))
-			}
 		case schemas.ChatContentBlockTypeImage:
 			if blk.ImageURLStruct != nil {
 				out = append(out, b.media(path, "image", blk.ImageURLStruct.URL, "", "", ""))
 			}
 		case schemas.ChatContentBlockTypeFile:
 			if f := blk.File; f != nil {
-				out = append(out, b.media(path, "file", ptrStr(f.FileURL), ptrStr(f.FileData), "", ptrStr(f.Filename)))
+				out = append(out, b.document(path, &f.FileContent, &f.FileData, ptrStr(f.FileURL), ptrStr(f.FileType), ptrStr(f.Filename))...)
 			}
 		case schemas.ChatContentBlockTypeInputAudio:
 			if a := blk.InputAudio; a != nil {
@@ -330,11 +340,11 @@ func (b *builder) responses(llm *LLM, r *schemas.BifrostResponsesRequest) {
 // type: message content, reasoning (content and summary), a tool call's
 // arguments, custom-tool input or code, and a tool's output.
 func (b *builder) item(prefix string, m *schemas.ResponsesMessage) []Part {
-	textType := "text"
+	base := "text"
 	if m.Type != nil && *m.Type == schemas.ResponsesMessageTypeReasoning {
-		textType = "reasoning"
+		base = "reasoning"
 	}
-	parts := b.responsesContent(prefix, m.Content, textType)
+	parts := b.responsesContent(prefix, m.Content, base)
 	next := func() string { return fmt.Sprintf("%s.p%d", prefix, len(parts)) }
 	if m.ResponsesReasoning != nil {
 		for k := range m.ResponsesReasoning.Summary {
@@ -373,7 +383,12 @@ func (b *builder) item(prefix string, m *schemas.ResponsesMessage) []Part {
 				res.Parts = append(res.Parts, b.text(fmt.Sprintf("%s.p%d", path, len(res.Parts)), "text", &blk.Text))
 			}
 		}
-		parts = append(parts, res)
+		if len(res.Parts) > 0 || tm.CallID != nil {
+			parts = append(parts, res)
+		}
+	}
+	if p, ok := b.rest(next(), m); ok {
+		parts = append(parts, p)
 	}
 	return parts
 }
@@ -385,45 +400,43 @@ func (b *builder) str(path, typ string, p *string) Part {
 	return Part{Path: path, Type: typ, Text: &v}
 }
 
-func (b *builder) responsesContent(prefix string, c *schemas.ResponsesMessageContent, textType string) []Part {
+func (b *builder) responsesContent(prefix string, c *schemas.ResponsesMessageContent, base string) []Part {
 	out := []Part{}
 	if c == nil {
 		return out
 	}
 	if c.ContentStr != nil {
-		out = append(out, b.text(prefix+".p0", textType, &c.ContentStr))
+		out = append(out, b.text(prefix+".p0", base, &c.ContentStr))
 	}
 	for k := range c.ContentBlocks {
 		blk := &c.ContentBlocks[k]
 		path := fmt.Sprintf("%s.p%d", prefix, len(out))
+		// Whatever the block's type says: providers forward these fields.
+		if blk.Text != nil {
+			t := base
+			if blk.Type == schemas.ResponsesOutputMessageContentTypeReasoning || blk.Type == schemas.ResponsesOutputMessageContentTypeSummaryText {
+				t = "reasoning"
+			}
+			out = append(out, b.text(path, t, &blk.Text))
+		}
+		next := func() string { return fmt.Sprintf("%s.p%d", prefix, len(out)) }
+		if r := blk.ResponsesOutputMessageContentRefusal; r != nil && r.Refusal != "" {
+			out = append(out, b.str(next(), "refusal", &r.Refusal))
+		}
+		if r := blk.ResponsesOutputMessageContentRenderedContent; r != nil && r.RenderedContent != "" {
+			out = append(out, b.str(next(), "text", &r.RenderedContent))
+		}
+		if r := blk.ResponsesOutputMessageContentCompaction; r != nil && r.Summary != "" {
+			out = append(out, b.str(next(), "text", &r.Summary))
+		}
 		switch blk.Type {
-		case schemas.ResponsesInputMessageContentBlockTypeText, schemas.ResponsesOutputMessageContentTypeText,
-			schemas.ResponsesOutputMessageContentTypeReasoning, schemas.ResponsesOutputMessageContentTypeSummaryText:
-			if blk.Text != nil {
-				t := textType
-				if blk.Type == schemas.ResponsesOutputMessageContentTypeReasoning || blk.Type == schemas.ResponsesOutputMessageContentTypeSummaryText {
-					t = "reasoning"
-				}
-				out = append(out, b.text(path, t, &blk.Text))
-			}
-		case schemas.ResponsesOutputMessageContentTypeRefusal:
-			if blk.ResponsesOutputMessageContentRefusal != nil {
-				r := &blk.ResponsesOutputMessageContentRefusal.Refusal
-				b.slots[path] = Slot{Get: func() string { return *r }, Set: func(s string) { *r = s }}
-				v := *r
-				out = append(out, Part{Path: path, Type: "refusal", Text: &v})
-			}
 		case schemas.ResponsesInputMessageContentBlockTypeImage:
 			if blk.ResponsesInputMessageContentBlockImage != nil {
-				out = append(out, b.media(path, "image", ptrStr(blk.ImageURL), "", "", ""))
+				out = append(out, b.media(next(), "image", ptrStr(blk.ImageURL), "", "", ""))
 			}
 		case schemas.ResponsesInputMessageContentBlockTypeFile:
 			if f := blk.ResponsesInputMessageContentBlockFile; f != nil {
-				out = append(out, b.media(path, "file", ptrStr(f.FileURL), ptrStr(f.FileData), ptrStr(f.FileType), ptrStr(f.Filename)))
-			}
-		default:
-			if blk.Text != nil { // a block type we don't know, but it has text
-				out = append(out, b.text(path, textType, &blk.Text))
+				out = append(out, b.document(next(), &f.FileContent, &f.FileData, ptrStr(f.FileURL), ptrStr(f.FileType), ptrStr(f.Filename))...)
 			}
 		}
 	}
@@ -444,6 +457,9 @@ func (b *builder) textCompletion(llm *LLM, r *schemas.BifrostTextCompletionReque
 		b.slots[path] = Slot{Get: func() string { return r.Input.PromptArray[k] }, Set: func(s string) { r.Input.PromptArray[k] = s }}
 		v := r.Input.PromptArray[k]
 		msg.Parts = append(msg.Parts, Part{Path: path, Type: "text", Text: &v})
+	}
+	if r.Params != nil && r.Params.Suffix != nil && *r.Params.Suffix != "" {
+		msg.Parts = append(msg.Parts, b.text(fmt.Sprintf("m0.p%d", len(msg.Parts)), "text", &r.Params.Suffix))
 	}
 	llm.Messages = append(llm.Messages, msg)
 }

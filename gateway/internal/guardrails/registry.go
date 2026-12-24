@@ -90,10 +90,21 @@ func CompileProfile(p store.GuardrailProfile) (*CompiledProfile, error) {
 }
 
 // CompiledRule is an enabled rule with its program and profiles in order.
+// One whose condition no longer compiles carries Err.
 type CompiledRule struct {
 	Row      store.GuardrailRule
 	Program  cel.Program
 	Profiles []*CompiledProfile
+	Err      error
+}
+
+// matches evaluates the rule's condition. An error selects the rule only
+// when it fails closed (the callers decide).
+func (r *CompiledRule) matches(target string, vars map[string]any) (bool, error) {
+	if r.Err != nil {
+		return false, r.Err
+	}
+	return Matches(r.Program, Vars(target, vars))
 }
 
 // Set is every enabled rule, compiled.
@@ -116,7 +127,7 @@ func (r *Registry) Get() *Set {
 }
 
 // Reload compiles every enabled rule and the profiles it names. A rule
-// that no longer compiles is left out and reported.
+// that no longer compiles is reported, and left out unless it fails closed.
 func (r *Registry) Reload(ctx context.Context) error {
 	db := r.DB.WithContext(ctx).Session(&gorm.Session{NewDB: true})
 	var rows []store.GuardrailRule
@@ -145,9 +156,11 @@ func (r *Registry) Reload(ctx context.Context) error {
 		prg, err := CompileCEL(row.Target, row.CELExpression)
 		if err != nil {
 			r.report("guardrail rule "+row.Name, err)
-			continue
+			if !row.FailClosed {
+				continue
+			}
 		}
-		cr := &CompiledRule{Row: row, Program: prg}
+		cr := &CompiledRule{Row: row, Program: prg, Err: err}
 		for _, l := range links {
 			if l.RuleID == row.ID {
 				if p := byID[l.ProfileID]; p != nil {

@@ -294,7 +294,7 @@ export default function CustomGuardrailsSection({
 						<div className="flex flex-col gap-1">
 							<SheetTitle>{draft?.id ? "Edit custom guardrail" : "New custom guardrail"}</SheetTitle>
 							<SheetDescription>
-								The service's host must be listed in GATEWAY_GUARDRAIL_WEBHOOK_HOSTS. Secret fields take a value or env.NAME, read from the
+								The service's host must be listed in GATEWAY_GUARDRAIL_WEBHOOK_HOSTS. Secret fields take a value or env.GUARDRAIL_NAME, read from the
 								gateway's environment.
 							</SheetDescription>
 						</div>
@@ -478,7 +478,7 @@ export default function CustomGuardrailsSection({
 										/>
 										<Input
 											autoComplete="off"
-											placeholder="env.NAME or a value"
+											placeholder="env.GUARDRAIL_NAME or a value"
 											aria-label="Secret parameter value"
 											value={s.value}
 											onChange={(e) => setSecret(i, { value: e.target.value })}

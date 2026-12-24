@@ -457,7 +457,7 @@ func (h *Handler) testRegex(ctx *fasthttp.RequestCtx, _ *Principal, _ []string) 
 }
 
 // testRule evaluates a rule against sample metadata and text.
-func (h *Handler) testRule(ctx *fasthttp.RequestCtx, _ *Principal, _ []string) {
+func (h *Handler) testRule(ctx *fasthttp.RequestCtx, pr *Principal, _ []string) {
 	var in struct {
 		Rule   guardrails.Rule `json:"rule"`
 		Sample struct {
@@ -482,7 +482,10 @@ func (h *Handler) testRule(ctx *fasthttp.RequestCtx, _ *Principal, _ []string) {
 		res["celError"] = evalErr.Error()
 	}
 	if matched {
-		h.runRuleTest(ctx, in.Rule, ids, in.Sample.Phase, in.Sample.Text, res)
+		// A custom profile's service is called with its real secrets: that
+		// takes the right to write rules, not only to view them.
+		mayCall := h.can(pr, "GuardrailRules", "Create") || h.can(pr, "GuardrailRules", "Update")
+		h.runRuleTest(ctx, in.Rule, ids, in.Sample.Phase, in.Sample.Text, mayCall, res)
 	}
 	writeJSON(ctx, fasthttp.StatusOK, res)
 }
@@ -490,7 +493,7 @@ func (h *Handler) testRule(ctx *fasthttp.RequestCtx, _ *Principal, _ []string) {
 // runRuleTest runs a rule's profiles over a sample text: the regex ones
 // for their findings, then the whole rule (custom profiles included) as a
 // request would.
-func (h *Handler) runRuleTest(ctx *fasthttp.RequestCtx, rule guardrails.Rule, ids []uint, phase, text string, res map[string]any) {
+func (h *Handler) runRuleTest(ctx *fasthttp.RequestCtx, rule guardrails.Rule, ids []uint, phase, text string, mayCall bool, res map[string]any) {
 	var cfgs []regex.Config
 	cr := &guardrails.CompiledRule{}
 	rule.SamplingRate = nil // a test always runs
@@ -521,6 +524,10 @@ func (h *Handler) runRuleTest(ctx *fasthttp.RequestCtx, rule guardrails.Rule, id
 		res["redacted"] = redacted
 	}
 	if !custom || verdict == regex.ActionBlock {
+		return
+	}
+	if !mayCall {
+		res["error"] = "custom guardrails were not run: that needs permission to create or edit rules"
 		return
 	}
 	rate := 100

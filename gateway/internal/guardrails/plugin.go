@@ -124,7 +124,7 @@ type streamState struct {
 	// Responses streams: replacements made when a text was evaluated,
 	// applied to the later events that repeat it.
 	applied map[string]string
-	checked map[string]bool // texts already evaluated, or their rewrite
+	checked map[string]bool // content already evaluated, or its rewrite (gv1.PieceKey)
 	done    bool
 	// parts are transformed tool-call arguments, by their original JSON.
 	parts map[string]string
@@ -134,7 +134,14 @@ type streamState struct {
 	seq int
 	// blocked is a Responses stream's block, answered in its last event.
 	blocked *schemas.BifrostError
+	// calls are the tool calls a Responses stream announced, by item.
+	calls map[string]streamCall
+	// textDone are output_text.done events that wait for their part's end
+	// (see heldText), by item and content index.
+	textDone map[string]*schemas.BifrostResponsesStreamResponse
 }
+
+type streamCall struct{ id, name string }
 
 const (
 	streamPass = iota
@@ -168,9 +175,14 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 	}
 	st := newState(p.llmVars(ctx, req), req.RequestType)
 	ctx.SetValue(stateKey{}, st)
+	if unreadableOutput(req.RequestType) {
+		if st.block = p.refuseUnreadable(set, st, req.RequestType, PhaseOutput); st.block != nil {
+			return nil
+		}
+	}
 	if !textRequest(req.RequestType) {
 		if contentRequest(req.RequestType) {
-			st.block = p.refuseUnreadable(set, st, req.RequestType)
+			st.block = p.refuseUnreadable(set, st, req.RequestType, PhaseInput)
 		}
 		return nil
 	}
@@ -197,6 +209,11 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 	if outCustom {
 		st.convo = gv1.FromRequest(req, full) // what the model gets
 	}
+	if req.RequestType == schemas.WebSocketResponsesRequest {
+		// This route sends the client's own bytes to the provider.
+		st.block = interventionError(req.RequestType, "Blocked by guardrail: content can't be redacted on a WebSocket connection; send the request over HTTP", codeUnavailable)
+		return nil
+	}
 	if rawBody(ctx, req) != nil {
 		// Raw passthrough sends the client's bytes, not the rewritten
 		// request: carry the replacements into them, or refuse. Rewritten
@@ -210,15 +227,22 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 
 // refuseUnreadable fails closed for a content-bearing request the plugin
 // can't read (passthrough, embeddings, realtime, …) when an input rule
-// selects it.
-func (p *Plugin) refuseUnreadable(set *Set, st *reqState, t schemas.RequestType) *schemas.BifrostError {
-	for _, r := range set.Applicable(TargetLLM, PhaseInput) {
+// selects it, or when an output rule that could act on the answer does.
+func (p *Plugin) refuseUnreadable(set *Set, st *reqState, t schemas.RequestType, phase string) *schemas.BifrostError {
+	for _, r := range set.Applicable(TargetLLM, phase) {
+		if phase == PhaseOutput && !r.acts(phase) {
+			continue
+		}
 		if !sampled(st.draws, fmt.Sprintf("r%d", r.Row.ID), r.Row.SamplingRate, defaultDraw) {
 			continue
 		}
-		ok, err := Matches(r.Program, Vars(TargetLLM, st.vars))
+		ok, err := r.matches(TargetLLM, st.vars)
 		if ok || (err != nil && r.Row.FailClosed) {
-			return interventionError(t, fmt.Sprintf("Blocked by guardrail rule %q: %s requests can't be inspected", r.Row.Name, t), "guardrail_unavailable")
+			msg := fmt.Sprintf("Blocked by guardrail rule %q: %s requests can't be inspected", r.Row.Name, t)
+			if t == schemas.WebSocketResponsesRequest {
+				msg = fmt.Sprintf("Blocked by guardrail rule %q: answers on a WebSocket connection can't be checked; send the request over HTTP", r.Row.Name)
+			}
+			return interventionError(t, msg, codeUnavailable)
 		}
 	}
 	return nil
@@ -226,7 +250,14 @@ func (p *Plugin) refuseUnreadable(set *Set, st *reqState, t schemas.RequestType)
 
 // PreLLMHook answers a blocked request.
 func (p *Plugin) PreLLMHook(ctx *schemas.BifrostContext, req *schemas.BifrostRequest) (*schemas.BifrostRequest, *schemas.LLMPluginShortCircuit, error) {
-	if st := stateOf(ctx); st != nil && st.block != nil {
+	st := stateOf(ctx)
+	if st == nil {
+		// Routes that skip the pre-request hooks (Responses over WebSocket).
+		// It does nothing when there are no rules or for a guardrail's own call.
+		_ = p.PreRequestHook(ctx, req)
+		st = stateOf(ctx)
+	}
+	if st != nil && st.block != nil {
 		return req, &schemas.LLMPluginShortCircuit{Error: st.block}, nil
 	}
 	return req, nil, nil
@@ -255,7 +286,84 @@ func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 	if out.Blocked {
 		return nil, blockedOutput(st.reqType, out, resp), nil
 	}
+	if out.Rewritten {
+		dropCopies(resp, out)
+	}
 	return resp, bErr, nil
+}
+
+// dropCopies removes what else in a rewritten answer still holds the
+// original text: the provider's raw answer, token logprobs and citations'
+// quotes.
+func dropCopies(resp *schemas.BifrostResponse, out Outcome) {
+	if x := resp.GetExtraFields(); x != nil {
+		x.RawResponse = nil
+	}
+	if r := resp.ChatResponse; r != nil {
+		for i := range r.Choices {
+			r.Choices[i].LogProbs = nil
+		}
+	}
+	if r := resp.TextCompletionResponse; r != nil {
+		for i := range r.Choices {
+			r.Choices[i].LogProbs = nil
+		}
+	}
+	if r := resp.ResponsesResponse; r != nil {
+		for i := range r.Output {
+			cleanItem(&r.Output[i], out.Runtime)
+		}
+	}
+}
+
+// cleanItem drops an item's logprobs and redacts its citations.
+func cleanItem(m *schemas.ResponsesMessage, repl map[string]string) {
+	if m.Content == nil {
+		return
+	}
+	for i := range m.Content.ContentBlocks {
+		cleanPart(&m.Content.ContentBlocks[i], repl)
+	}
+}
+
+func cleanPart(b *schemas.ResponsesMessageContentBlock, repl map[string]string) {
+	t := b.ResponsesOutputMessageContentText
+	if t == nil {
+		return
+	}
+	if t.LogProbs != nil {
+		t.LogProbs = []schemas.ResponsesOutputMessageContentTextLogProb{}
+	}
+	for i := range t.Annotations {
+		cleanAnnotation(&t.Annotations[i], repl)
+	}
+}
+
+func cleanAnnotation(a *schemas.ResponsesOutputMessageContentTextAnnotation, repl map[string]string) {
+	for _, f := range []**string{&a.Text, &a.Title, &a.Filename, &a.URL, &a.Source} {
+		if *f != nil {
+			v := schemas.ApplyLiteralReplacements(**f, repl)
+			*f = &v
+		}
+	}
+	for j := range a.SourceContent {
+		a.SourceContent[j] = schemas.ApplyLiteralReplacements(a.SourceContent[j], repl)
+	}
+}
+
+// dropRaw keeps a guarded stream's provider frames from reaching the
+// client: some routes forward them instead of the event.
+func dropRaw(ctx *schemas.BifrostContext, resp *schemas.BifrostResponse) {
+	if resp != nil {
+		if x := resp.GetExtraFields(); x != nil {
+			x.RawResponse = nil
+		}
+	}
+	if use, _ := ctx.Value(schemas.BifrostContextKeyUseRawRequestBody).(bool); use {
+		// The request has been sent; from here the key only tells the route
+		// to forward frames.
+		ctx.SetValue(schemas.BifrostContextKeyUseRawRequestBody, false)
+	}
 }
 
 // choiceUnits turns mapped answers into the texts, slots and call units
@@ -422,7 +530,8 @@ func isFinal(ctx *schemas.BifrostContext) bool {
 
 func (p *Plugin) newStream(ctx *schemas.BifrostContext) *streamState {
 	set := p.Reg.Get()
-	ss := &streamState{set: set, attempt: attemptOf(ctx), counter: map[string]int{}, choices: map[int]*choiceAcc{}, applied: map[string]string{}, parts: map[string]string{}, checked: map[string]bool{}}
+	ss := &streamState{set: set, attempt: attemptOf(ctx), counter: map[string]int{}, choices: map[int]*choiceAcc{}, applied: map[string]string{}, parts: map[string]string{}, checked: map[string]bool{},
+		calls: map[string]streamCall{}, textDone: map[string]*schemas.BifrostResponsesStreamResponse{}}
 	if set == nil || len(set.Applicable(TargetLLM, PhaseOutput)) == 0 {
 		ss.set = nil
 		return ss
@@ -464,6 +573,9 @@ func (p *Plugin) postStream(ctx *schemas.BifrostContext, st *reqState, resp *sch
 	ss := st.out
 	if ss.done || ss.set == nil {
 		return resp, bErr, nil
+	}
+	if ss.mode != streamPass {
+		dropRaw(ctx, resp)
 	}
 	final := isFinal(ctx)
 	if resp != nil && resp.ResponsesStreamResponse != nil {
@@ -541,6 +653,7 @@ func (p *Plugin) postStream(ctx *schemas.BifrostContext, st *reqState, resp *sch
 		if c.ChatStreamResponseChoice != nil && c.Delta != nil {
 			c.Delta.Content = &release
 			c.Delta.Refusal, c.Delta.Reasoning, c.Delta.ReasoningDetails, c.Delta.ToolCalls = nil, nil, nil, nil
+			c.Delta.Audio, c.Delta.Annotations, c.Delta.Context = nil, nil, nil
 		}
 	}
 	return resp, nil, nil
@@ -648,10 +761,12 @@ func (p *Plugin) finishStream(ctx *schemas.BifrostContext, st *reqState, resp *s
 	_, slots, units := choiceUnits(choices)
 	out := p.evaluate(ctx, ss.set, Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Draws: st.draws, Counter: ss.counter, Texts: texts, Slots: slots,
 		Calls: p.calls(ctx, st, PhaseOutput, ss.next("final", chars), units)})
-	record(ctx, out, schemas.RedactionPhaseOutput)
 	if ss.mode == streamPass {
+		out.observed()
+		record(ctx, out, schemas.RedactionPhaseOutput)
 		return nil, nil
 	}
+	record(ctx, out, schemas.RedactionPhaseOutput)
 	if out.Blocked {
 		return nil, blockedOutput(st.reqType, out, resp)
 	}
@@ -706,12 +821,12 @@ func (p *Plugin) finishStream(ctx *schemas.BifrostContext, st *reqState, resp *s
 
 // postResponsesStream: Responses-API streams. With rules that may act,
 // every delta (text, refusal, reasoning, tool input) goes out blank and
-// without logprobs; a text is evaluated at its .done event, which the
-// client receives rewritten, and the later events repeating it
-// (content_part.done, output_item.done, response.completed) get the same
-// replacements. An item whose text came with no .done event of its own is
-// evaluated when it completes. After a block every event goes out blank and
-// the stream's last event is the error, which carries the usage.
+// without logprobs; content is evaluated at its .done event, which the
+// client receives rewritten (see heldDone), and the later events repeating
+// it (content_part.done, output_item.done, response.completed) get the same
+// replacements. An item whose content came with no .done event of its own
+// is evaluated when it completes. After a block every event goes out blank
+// and the stream's last event is the error, which carries the usage.
 func (p *Plugin) postResponsesStream(ctx *schemas.BifrostContext, st *reqState, resp *schemas.BifrostResponse, final bool) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
 	ss := st.out
 	ev := resp.ResponsesStreamResponse
@@ -730,7 +845,7 @@ func (p *Plugin) postResponsesStream(ctx *schemas.BifrostContext, st *reqState, 
 	}
 	evaluate := func(c gv1.Choice) bool {
 		texts, slots, units := choiceUnits([]gv1.Choice{c})
-		if len(texts) == 0 {
+		if len(c.Response.Message.Parts) == 0 {
 			return false
 		}
 		if !enforce {
@@ -742,11 +857,14 @@ func (p *Plugin) postResponsesStream(ctx *schemas.BifrostContext, st *reqState, 
 				slots[k] = sl
 			}
 		}
-		for _, t := range texts {
-			ss.checked[t.Get()] = true
+		for _, k := range c.Contents() {
+			ss.checked[k] = true
 		}
 		out := p.evaluate(ctx, ss.set, Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Draws: st.draws, Counter: ss.counter, Texts: texts, Slots: slots,
 			Calls: p.calls(ctx, st, PhaseOutput, ss.next("final", 0), units)})
+		if !enforce {
+			out.observed()
+		}
 		record(ctx, out, schemas.RedactionPhaseOutput)
 		for k, v := range out.Runtime {
 			ss.applied[k] = v
@@ -754,13 +872,13 @@ func (p *Plugin) postResponsesStream(ctx *schemas.BifrostContext, st *reqState, 
 		for k, v := range out.Parts {
 			ss.parts[k] = v
 		}
-		if out.Blocked && enforce {
+		if out.Blocked {
 			ss.blocked = interventionError(st.reqType, out.Message, out.Code)
 			return true
 		}
 		// What the client gets now has been checked too.
-		for _, t := range slotTexts(slots) {
-			ss.checked[t.Get()] = true
+		for _, k := range c.Contents() {
+			ss.checked[k] = true
 		}
 		return false
 	}
@@ -771,13 +889,29 @@ func (p *Plugin) postResponsesStream(ctx *schemas.BifrostContext, st *reqState, 
 			ev.Delta, ev.ShellOutputDelta, ev.Obfuscation = &empty, nil, nil // held until the .done event
 			return resp, nil, nil
 		}
+		if ev.Annotation != nil {
+			// It may quote text that hasn't been checked; the finished part
+			// repeats it.
+			ev.Annotation = &schemas.ResponsesOutputMessageContentTextAnnotation{Type: ev.Annotation.Type}
+		}
+	}
+	key := itemKey(ev)
+	if ev.Item != nil && ev.Item.ResponsesToolMessage != nil {
+		tm := ev.Item.ResponsesToolMessage
+		ss.calls[key] = streamCall{id: deref(tm.CallID), name: deref(tm.Name)}
 	}
 	// Evaluate the complete values .done events carry.
-	if strings.HasSuffix(string(ev.Type), ".done") {
+	done := strings.HasSuffix(string(ev.Type), ".done")
+	if done {
 		var pieces []gv1.Piece
+		call := ss.calls[key]
 		add := func(typ string, f **string, json bool) {
 			if *f != nil {
-				pieces = append(pieces, gv1.Piece{Type: typ, Slot: gv1.Slot{JSON: json, Get: func() string { return **f }, Set: func(s string) { *f = &s }}})
+				pc := gv1.Piece{Type: typ, Slot: gv1.Slot{JSON: json, Get: func() string { return **f }, Set: func(s string) { *f = &s }}}
+				if typ == "tool_call" {
+					pc.ID, pc.Name = call.id, call.name
+				}
+				pieces = append(pieces, pc)
 			}
 		}
 		textType := "text"
@@ -790,7 +924,14 @@ func (p *Plugin) postResponsesStream(ctx *schemas.BifrostContext, st *reqState, 
 		add("tool_call", &ev.Input, false)
 		add("tool_call", &ev.Command, false)
 		add("tool_call", &ev.Diff, false)
+		for i := range ev.Output { // shell_call_output_content.done
+			o := &ev.Output[i]
+			for _, f := range []*string{&o.Stdout, &o.Stderr} {
+				pieces = append(pieces, gv1.Piece{Type: "text", Slot: gv1.Slot{Get: func() string { return *f }, Set: func(s string) { *f = s }}})
+			}
+		}
 		if ev.Type == schemas.ResponsesStreamResponseTypeCodeInterpreterCallCodeDone {
+			call.name = "code_interpreter"
 			add("tool_call", &ev.Code, false)
 		}
 		if len(pieces) > 0 && evaluate(gv1.FromPieces(0, nil, pieces)) {
@@ -809,25 +950,30 @@ func (p *Plugin) postResponsesStream(ctx *schemas.BifrostContext, st *reqState, 
 		}
 	}
 	if enforce && ev.Part != nil {
+		cleanPart(ev.Part, ss.applied)
 		for _, t := range blockTexts(ev.Part) {
 			if v := schemas.ApplyLiteralReplacements(t.Get(), ss.applied); v != t.Get() {
 				t.Set(v)
 			}
-			if t.Get() != "" && !ss.checked[t.Get()] &&
+			if t.Get() != "" && !ss.checked[gv1.PieceKey("text", "", t.Get())] &&
 				evaluate(gv1.FromPieces(0, nil, []gv1.Piece{{Type: "text", Slot: gv1.Slot{Get: t.Get, Set: t.Set}}})) {
 				return blocked()
 			}
 		}
 	}
 	for _, it := range items {
+		if ev.Type == schemas.ResponsesStreamResponseTypeOutputItemAdded && it.ResponsesToolMessage != nil && deref(it.ResponsesToolMessage.Arguments) == "" {
+			continue // announced; its arguments follow
+		}
 		c := gv1.FromItem(it)
 		if enforce {
 			ss.reapply(c.Slots)
+			cleanItem(it, ss.applied)
 			c = gv1.FromItem(it)
 		}
 		fresh := false
-		for _, t := range slotTexts(c.Slots) {
-			fresh = fresh || (t.Get() != "" && !ss.checked[t.Get()])
+		for _, k := range c.Contents() {
+			fresh = fresh || !ss.checked[k]
 		}
 		if fresh && evaluate(c) {
 			return blocked()
@@ -836,7 +982,83 @@ func (p *Plugin) postResponsesStream(ctx *schemas.BifrostContext, st *reqState, 
 	if final {
 		ss.done = true
 	}
+	if enforce {
+		resp.ResponsesStreamResponse = ss.heldDone(ctx, ev, key)
+	}
 	return resp, nil, nil
+}
+
+// itemKey names the output item an event belongs to.
+func itemKey(ev *schemas.BifrostResponsesStreamResponse) string {
+	if ev.OutputIndex != nil {
+		return fmt.Sprintf("#%d", *ev.OutputIndex)
+	}
+	if ev.Item != nil {
+		return deref(ev.Item.ID)
+	}
+	return deref(ev.ItemID)
+}
+
+// heldDone delivers held content where clients and the other API formats'
+// converters read it. Most of them only read deltas, and those went out
+// blank, so a finished text leaves as one delta; its .done event takes the
+// place of the content_part.done that follows. Tool-call arguments leave
+// as a delta on the routes whose converters ignore the .done event.
+func (ss *streamState) heldDone(ctx *schemas.BifrostContext, ev *schemas.BifrostResponsesStreamResponse, key string) *schemas.BifrostResponsesStreamResponse {
+	if ev.ContentIndex != nil {
+		key += fmt.Sprintf(".%d", *ev.ContentIndex)
+	}
+	delta := func(t schemas.ResponsesStreamResponseType, v *string) *schemas.BifrostResponsesStreamResponse {
+		out := *ev
+		out.Type, out.Delta = t, v
+		out.Text, out.Refusal, out.Arguments = nil, nil, nil
+		return &out
+	}
+	switch ev.Type {
+	case schemas.ResponsesStreamResponseTypeOutputTextDone:
+		if ev.Text != nil {
+			ss.textDone[key] = ev
+			return delta(schemas.ResponsesStreamResponseTypeOutputTextDelta, ev.Text)
+		}
+	case schemas.ResponsesStreamResponseTypeContentPartDone:
+		if held := ss.textDone[key]; held != nil {
+			delete(ss.textDone, key)
+			out := *held
+			out.SequenceNumber, out.ExtraFields = ev.SequenceNumber, ev.ExtraFields
+			return &out
+		}
+	case schemas.ResponsesStreamResponseTypeRefusalDone:
+		if ev.Refusal != nil {
+			return delta(schemas.ResponsesStreamResponseTypeRefusalDelta, ev.Refusal)
+		}
+	case schemas.ResponsesStreamResponseTypeReasoningSummaryTextDone:
+		if ev.Text != nil {
+			return delta(schemas.ResponsesStreamResponseTypeReasoningSummaryTextDelta, ev.Text)
+		}
+	case schemas.ResponsesStreamResponseTypeReasoningTextDone:
+		if ev.Text != nil {
+			return delta(schemas.ResponsesStreamResponseTypeReasoningTextDelta, ev.Text)
+		}
+	case schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDone, schemas.ResponsesStreamResponseTypeMCPCallArgumentsDone:
+		if ev.Arguments == nil || !argsAsDelta(strVal(ctx, schemas.BifrostContextKeyIntegrationType)) {
+			break
+		}
+		if ev.Type == schemas.ResponsesStreamResponseTypeMCPCallArgumentsDone {
+			return delta(schemas.ResponsesStreamResponseTypeMCPCallArgumentsDelta, ev.Arguments)
+		}
+		return delta(schemas.ResponsesStreamResponseTypeFunctionCallArgumentsDelta, ev.Arguments)
+	}
+	return ev
+}
+
+// argsAsDelta reports the integrations that build a tool call from its
+// argument deltas only.
+func argsAsDelta(integration string) bool {
+	switch integration {
+	case "anthropic", "bedrock", "cohere", "cursor":
+		return true
+	}
+	return false
 }
 
 // reapply gives a repeated item the replacements its texts already got.
@@ -881,16 +1103,23 @@ func (p *Plugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.BifrostMCP
 		return req, nil, nil
 	}
 	args, ok := mcpArgs(req)
+	tool := req.GetToolName()
+	if !ok {
+		var name string
+		if name, args, ok = gv1.MCPReadArgs(req); ok {
+			tool = name
+		}
+	}
 	raw := ""
 	if ok {
 		raw = args.Get()
 	}
-	st := newState(p.mcpVars(ctx, req, raw), schemas.MCPToolExecutionRequest)
+	st := newState(p.mcpVars(ctx, req, tool, raw), schemas.MCPToolExecutionRequest)
 	ctx.SetValue(stateKey{}, st)
 	if !ok {
 		args = gv1.Slot{Get: func() string { return "" }, Set: func(string) {}}
 	}
-	call, slots := gv1.FromMCPArgs(req.ClientName, req.GetToolName(), args)
+	call, slots := gv1.FromMCPArgs(req.ClientName, tool, args)
 	st.mcp = call
 	if len(set.Applicable(TargetMCP, PhaseMCPInput)) == 0 {
 		return req, nil, nil
@@ -902,7 +1131,7 @@ func (p *Plugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.BifrostMCP
 		return req, &schemas.MCPPluginShortCircuit{Error: interventionError(schemas.MCPToolExecutionRequest, out.Message, out.Code)}, nil
 	}
 	if out.Rewritten {
-		st.mcp, _ = gv1.FromMCPArgs(req.ClientName, req.GetToolName(), args) // what the tool gets
+		st.mcp, _ = gv1.FromMCPArgs(req.ClientName, tool, args) // what the tool gets
 	}
 	return req, nil, nil
 }
@@ -917,11 +1146,14 @@ func (p *Plugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schemas.BifrostM
 	if set == nil || len(set.Applicable(TargetMCP, PhaseMCPOutput)) == 0 {
 		return resp, bErr, nil
 	}
-	if resp.ChatMessage == nil && resp.ResponsesMessage == nil {
-		return resp, bErr, nil
-	}
 	call := *st.mcp
-	slots := gv1.FromMCPResult(&call, resp.ChatMessage, resp.ResponsesMessage)
+	slots := gv1.FromMCPRead(&call, resp)
+	if slots == nil {
+		if resp.ChatMessage == nil && resp.ResponsesMessage == nil {
+			return resp, bErr, nil // a listing or a ping
+		}
+		slots = gv1.FromMCPResult(&call, resp.ChatMessage, resp.ResponsesMessage)
+	}
 	out := p.evaluate(ctx, set, Request{Target: TargetMCP, Phase: PhaseMCPOutput, Vars: st.vars, Texts: slotTexts(slots), Slots: slots, Draws: st.draws,
 		Calls: p.calls(ctx, st, PhaseMCPOutput, nil, []unit{{mcp: &call, slots: slots}})})
 	record(ctx, out, schemas.RedactionPhaseOutput)
@@ -954,7 +1186,8 @@ func (p *Plugin) callbackCall(ctx *schemas.BifrostContext) bool {
 func textRequest(t schemas.RequestType) bool {
 	switch t {
 	case schemas.ChatCompletionRequest, schemas.ChatCompletionStreamRequest, schemas.TextCompletionRequest,
-		schemas.TextCompletionStreamRequest, schemas.ResponsesRequest, schemas.ResponsesStreamRequest, schemas.CountTokensRequest:
+		schemas.TextCompletionStreamRequest, schemas.ResponsesRequest, schemas.ResponsesStreamRequest, schemas.CountTokensRequest,
+		schemas.WebSocketResponsesRequest:
 		return true
 	}
 	return false
@@ -970,14 +1203,34 @@ func contentRequest(t schemas.RequestType) bool {
 		schemas.FileUploadRequest, schemas.CachedContentCreateRequest, schemas.CachedContentUpdateRequest,
 		schemas.ContainerFileCreateRequest, schemas.DecisionRequest, schemas.OCRRequest, schemas.CompactionRequest,
 		schemas.RelayRequest, schemas.PassthroughRequest, schemas.PassthroughStreamRequest, schemas.UnknownRequest,
-		schemas.WebSocketResponsesRequest, schemas.RealtimeRequest, schemas.LiveRequest, schemas.LiveContentRequest, schemas.LiveSidebandRequest:
+		schemas.TranscriptionRequest, schemas.TranscriptionStreamRequest, schemas.ImageVariationRequest,
+		schemas.RealtimeRequest, schemas.LiveRequest, schemas.LiveContentRequest, schemas.LiveSidebandRequest:
+		return true
+	}
+	return false
+}
+
+// unreadableOutput lists the request types whose answer is text the plugin
+// can't check (or, over WebSocket, can't change); an output rule that could
+// act on it refuses the request.
+func unreadableOutput(t schemas.RequestType) bool {
+	switch t {
+	case schemas.PassthroughRequest, schemas.PassthroughStreamRequest, schemas.UnknownRequest, schemas.WebSocketResponsesRequest,
+		schemas.RealtimeRequest, schemas.LiveRequest, schemas.LiveContentRequest, schemas.LiveSidebandRequest,
+		schemas.TranscriptionRequest, schemas.TranscriptionStreamRequest, schemas.OCRRequest, schemas.CompactionRequest,
+		schemas.BatchCreateRequest, schemas.BatchResultsRequest, schemas.RelayRequest, schemas.DecisionRequest:
 		return true
 	}
 	return false
 }
 
 func isStream(t schemas.RequestType) bool {
-	return t == schemas.ChatCompletionStreamRequest || t == schemas.TextCompletionStreamRequest || t == schemas.ResponsesStreamRequest
+	switch t {
+	case schemas.ChatCompletionStreamRequest, schemas.TextCompletionStreamRequest, schemas.ResponsesStreamRequest,
+		schemas.ResponsesRetrieveStreamRequest, schemas.WebSocketResponsesRequest:
+		return true
+	}
+	return false
 }
 
 // interventionError is the 400 guardrail_intervention answer (note 05
@@ -1007,6 +1260,7 @@ func record(ctx *schemas.BifrostContext, out Outcome, phase schemas.RedactionPha
 	for _, i := range out.Interventions {
 		schemas.AppendGuardrailInterventionOnContext(ctx, i)
 	}
+	redactTrace(ctx, out, phase)
 	if len(out.Literal) == 0 && len(out.Reversible) == 0 {
 		return
 	}
@@ -1015,6 +1269,42 @@ func record(ctx *schemas.BifrostContext, out Outcome, phase schemas.RedactionPha
 	data.LiteralReplacements.MergePhase(phase, out.Literal)
 	data.ReversibleMappings.MergePhase(phase, out.Reversible)
 	schemas.SetRedactionDataOnContext(ctx, data)
+}
+
+// redactTrace gives the trace exporters the same replacements as the logs,
+// and withholds a blocked answer: its span was filled in before the
+// guardrails ran.
+func redactTrace(ctx *schemas.BifrostContext, out Outcome, phase schemas.RedactionPhase) {
+	tracer, _ := ctx.Value(schemas.BifrostContextKeyTracer).(schemas.Tracer)
+	id := strVal(ctx, schemas.BifrostContextKeyTraceID)
+	if tracer == nil || id == "" {
+		return
+	}
+	repl := map[string]string{}
+	add := func(from, to string) {
+		if from == "" {
+			return
+		}
+		repl[from] = to
+		// Span attributes hold messages as JSON.
+		if b, err := json.Marshal(from); err == nil {
+			if esc := string(b[1 : len(b)-1]); esc != from {
+				repl[esc] = to
+			}
+		}
+	}
+	for k, v := range out.Literal {
+		add(k, v)
+	}
+	for placeholder, orig := range out.Reversible {
+		add(orig, placeholder)
+	}
+	for _, t := range out.Withheld {
+		add(t, "[BLOCKED]")
+	}
+	if len(repl) > 0 {
+		tracer.SetTraceRedactionReplacements(id, phase, repl)
+	}
 }
 
 func deref(p *string) string {
@@ -1082,9 +1372,9 @@ func (p *Plugin) llmVars(ctx *schemas.BifrostContext, req *schemas.BifrostReques
 	return v
 }
 
-func (p *Plugin) mcpVars(ctx *schemas.BifrostContext, req *schemas.BifrostMCPRequest, rawArgs string) map[string]any {
+func (p *Plugin) mcpVars(ctx *schemas.BifrostContext, req *schemas.BifrostMCPRequest, tool, rawArgs string) map[string]any {
 	v := p.baseVars(ctx)
-	v["mcp_client"], v["mcp_tool"] = req.ClientName, req.GetToolName()
+	v["mcp_client"], v["mcp_tool"] = req.ClientName, tool
 	m := map[string]any{}
 	_ = json.Unmarshal([]byte(rawArgs), &m)
 	v["mcp_arguments"] = m

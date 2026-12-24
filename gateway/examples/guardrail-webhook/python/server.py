@@ -62,12 +62,33 @@ def text_parts(payload):
     yield from walk((mcp.get("result") or {}).get("parts"))
 
 
+def call_arguments(payload):
+    """Yield the arguments of every tool call being checked, as JSON text.
+
+    A span can't redact inside them; block, or return a replacement for the
+    call's path (action "transform").
+    """
+
+    def walk(parts):
+        for p in parts or []:
+            if p.get("type") == "tool_call":
+                yield p.get("text") or json.dumps(p.get("arguments"), ensure_ascii=False)
+            yield from walk(p.get("parts"))
+
+    if payload["phase"] == "input":
+        for m in (payload.get("llm") or {}).get("messages") or []:
+            yield from walk(m.get("parts"))
+    yield from walk(((payload.get("response") or {}).get("message") or {}).get("parts"))
+    if payload["phase"] == "mcp-input":
+        yield json.dumps(payload["mcp"].get("arguments"), ensure_ascii=False)
+
+
 def llm_blocks(payload):
     """Ask a model through the gateway. The callback token keeps this call
     from being guarded itself; it stops working when this check returns.
     """
     callback = payload["callback"]
-    content = "\n".join(text for _, text in text_parts(payload))
+    content = "\n".join([text for _, text in text_parts(payload)] + list(call_arguments(payload)))
     body = {
         "model": LLM_MODEL,
         "messages": [
@@ -95,6 +116,9 @@ def evaluate(payload):
         for m in DIGITS.finditer(text):
             # Python str offsets are already code points.
             spans.append({"path": path, "start": m.start(), "end": m.end(), "entity_type": "CARD_NUMBER", "action": "redact"})
+    for args in call_arguments(payload):
+        if any(word in args.lower() for word in BLOCKED) or DIGITS.search(args):
+            return {"version": "v1", "action": "block", "reason": "A tool call contains blocked content."}
     if LLM_MODEL and llm_blocks(payload):
         return {"version": "v1", "action": "block", "reason": "This request is against our policy."}
     if spans:

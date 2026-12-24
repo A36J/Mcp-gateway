@@ -26,10 +26,13 @@ import (
 )
 
 type part struct {
-	Path  string  `json:"path"`
-	Type  string  `json:"type"`
-	Text  *string `json:"text,omitempty"`
-	Parts []part  `json:"parts,omitempty"`
+	Path string  `json:"path"`
+	Type string  `json:"type"`
+	Text *string `json:"text,omitempty"`
+	// Arguments of a tool_call part. Spans can't redact inside them: block,
+	// or return a replacement for the part (action "transform").
+	Arguments json.RawMessage `json:"arguments,omitempty"`
+	Parts     []part          `json:"parts,omitempty"`
 }
 
 type message struct {
@@ -47,7 +50,8 @@ type payload struct {
 		Message message `json:"message"`
 	} `json:"response"`
 	MCP *struct {
-		Result *struct {
+		Arguments json.RawMessage `json:"arguments"`
+		Result    *struct {
 			Parts []part `json:"parts"`
 		} `json:"result"`
 	} `json:"mcp"`
@@ -80,19 +84,48 @@ func texts(ps []part, out map[string]string) {
 	}
 }
 
+// calls collects the arguments of tool calls.
+func calls(ps []part) string {
+	var b strings.Builder
+	for _, p := range ps {
+		if p.Type == "tool_call" {
+			b.Write(p.Arguments)
+			if p.Text != nil {
+				b.WriteString(*p.Text)
+			}
+			b.WriteByte('\n')
+		}
+		b.WriteString(calls(p.Parts))
+	}
+	return b.String()
+}
+
 func evaluate(p payload, blocked []string) verdict {
-	all := map[string]string{}
+	all, args := map[string]string{}, ""
 	if p.LLM != nil && p.Response == nil { // behind an answer it is only context
 		texts(p.LLM.System, all)
 		for _, m := range p.LLM.Messages {
 			texts(m.Parts, all)
+			args += calls(m.Parts)
 		}
 	}
 	if p.Response != nil {
 		texts(p.Response.Message.Parts, all)
+		args += calls(p.Response.Message.Parts)
 	}
 	if p.MCP != nil && p.MCP.Result != nil {
 		texts(p.MCP.Result.Parts, all)
+	}
+	if p.Phase == "mcp-input" && p.MCP != nil {
+		args += string(p.MCP.Arguments)
+	}
+	for _, w := range blocked {
+		if strings.Contains(strings.ToLower(args), w) {
+			return verdict{Version: "v1", Action: "block", Reason: "A tool call contains blocked content."}
+		}
+	}
+	if email.MatchString(args) {
+		return verdict{Version: "v1", Action: "block", Reason: "A tool call contains an email address."}
 	}
 	var spans []span
 	for path, t := range all {

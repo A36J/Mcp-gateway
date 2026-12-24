@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/A36J/Mcp-gateway/gateway/internal/guardrails/gv1"
 	"github.com/maximhq/bifrost/core/schemas"
@@ -22,59 +23,64 @@ func strText(p **string) Text {
 	}, Set: func(s string) { *p = &s }}
 }
 
-// jsonTexts exposes the string values of a JSON document (tool-call
-// arguments) as texts, so patterns see them decoded (an escaped "\u002d"
-// is a "-") and a redaction can't break the JSON: a changed leaf
-// re-encodes the document. Text that isn't JSON is exposed as it is.
+// jsonTexts exposes the strings of a JSON document (tool-call arguments) as
+// texts: values, object keys, and numbers long enough to be a card or
+// account number. Patterns see them decoded (an escaped "\u002d" is a "-")
+// and a redaction can't break the JSON: a changed leaf re-encodes the
+// document. Text that isn't JSON is exposed as it is.
 func jsonTexts(get func() string, set func(string)) []Text {
 	raw := get()
 	var root any
-	if strings.TrimSpace(raw) == "" || json.Unmarshal([]byte(raw), &root) != nil {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber() // large ids must survive re-encoding
+	if strings.TrimSpace(raw) == "" || dec.Decode(&root) != nil || dec.More() {
 		return []Text{{Get: get, Set: set}}
 	}
-	if s, ok := root.(string); ok {
-		// A bare JSON string: one leaf.
-		v := s
-		return []Text{{Get: func() string { return v }, Set: func(n string) {
-			v = n
-			b, _ := json.Marshal(v)
-			set(string(b))
-		}}}
-	}
 	commit := func() {
-		b, err := json.Marshal(root)
-		if err == nil {
+		if b, err := json.Marshal(root); err == nil {
 			set(string(b))
 		}
 	}
 	var out []Text
-	var walk func(node any)
-	walk = func(node any) {
+	leaf := func(val string, put func(string)) {
+		out = append(out, Text{Get: func() string { return val }, Set: func(x string) { val = x; put(x); commit() }})
+	}
+	var walk func(node any, put func(any))
+	walk = func(node any, put func(any)) {
 		switch n := node.(type) {
+		case string:
+			leaf(n, func(x string) { put(x) })
+		case json.Number:
+			if len(n) >= minNumber {
+				leaf(string(n), func(x string) { put(x) })
+			}
 		case map[string]any:
 			for _, k := range slices.Sorted(maps.Keys(n)) {
-				v := n[k]
-				if s, ok := v.(string); ok {
-					val := s
-					out = append(out, Text{Get: func() string { return val }, Set: func(x string) { val = x; n[k] = x; commit() }})
-					continue
+				key := k
+				if strings.ContainsFunc(k, func(r rune) bool { return !unicode.IsLetter(r) && r != '_' }) {
+					leaf(k, func(x string) {
+						if _, taken := n[x]; taken {
+							x += "_2"
+						}
+						v := n[key]
+						delete(n, key)
+						n[x], key = v, x
+					})
 				}
-				walk(v)
+				walk(n[k], func(v any) { n[key] = v })
 			}
 		case []any:
 			for i, v := range n {
-				if s, ok := v.(string); ok {
-					i, val := i, s
-					out = append(out, Text{Get: func() string { return val }, Set: func(x string) { val = x; n[i] = x; commit() }})
-					continue
-				}
-				walk(v)
+				walk(v, func(v any) { n[i] = v })
 			}
 		}
 	}
-	walk(root)
+	walk(root, func(v any) { root = v })
 	return out
 }
+
+// minNumber is the shortest JSON number scanned as text.
+const minNumber = 9
 
 // slotTexts turns mapped conversation slots into texts, in path order:
 // JSON slots by their string leaves, system parts ("s…") marked.

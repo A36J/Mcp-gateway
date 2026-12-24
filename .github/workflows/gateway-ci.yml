@@ -1,13 +1,17 @@
 # CI for the gateway layer. Upstream's own workflows are left as they are.
 name: gateway-ci
 
+# Runs on pull requests and by hand, not on every push, to spare Actions
+# minutes; a newer run cancels the one before it.
 on:
-  push:
-    branches: ["claude/gateway-fork"]
   # No path filter: the add-only check must also run when a change touches
   # only upstream files, which is exactly what it exists to catch.
   pull_request:
   workflow_dispatch:
+
+concurrency:
+  group: gateway-ci-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
