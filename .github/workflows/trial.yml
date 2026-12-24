@@ -1,0 +1,42 @@
+name: trial
+
+# Manual only: the free plan's runner minutes are shared with the gateway.
+on:
+  workflow_dispatch:
+    inputs:
+      system:
+        description: Runner to test on
+        required: true
+        type: choice
+        options:
+          - windows-2025
+          - macos-15
+
+permissions:
+  contents: read
+
+jobs:
+  trial:
+    runs-on: ${{ inputs.system }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          cache: npm
+      # The runner looks for omnigent beside python, which on Windows holds only
+      # in a virtual environment. Its programs are in Scripts there, bin elsewhere.
+      - name: Create a virtual environment
+        shell: bash
+        run: |
+          python -m venv .venv
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
+          echo "$GITHUB_WORKSPACE/.venv/Scripts" >> "$GITHUB_PATH"
+      - run: pip install -r requirements.txt
+      - run: npm ci
+      - run: pytest trial -v
