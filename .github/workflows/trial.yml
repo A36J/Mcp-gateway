@@ -39,4 +39,5 @@ jobs:
           echo "$GITHUB_WORKSPACE/.venv/Scripts" >> "$GITHUB_PATH"
       - run: pip install -r requirements.txt
       - run: npm ci
-      - run: pytest trial -v
+      # Stop at the first failure, so its traceback is printed before any timeout.
+      - run: pytest trial -v --maxfail=1

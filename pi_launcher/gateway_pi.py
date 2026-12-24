@@ -12,14 +12,34 @@ import sys
 
 
 def main() -> None:
-    # node.exe by name: a node.cmd would bring cmd.exe back.
-    node = shutil.which("node.exe" if os.name == "nt" else "node")
+    if os.name == "nt":
+        node = find_node_exe(os.environ.get("PATH", ""))
+    else:
+        node = shutil.which("node")
     if node is None:
         sys.exit("gateway-pi: node is not on PATH")
-    command = [node, os.environ["GATEWAY_PI_ENTRY"], *sys.argv[1:]]
+    entry = os.environ.get("GATEWAY_PI_ENTRY")
+    if not entry:
+        sys.exit("gateway-pi: GATEWAY_PI_ENTRY is not set")
+    command = [node, entry, *sys.argv[1:]]
     if os.name != "nt":
         os.execv(node, command)  # node takes over this process.
     sys.exit(_run_on_windows(command))
+
+
+def find_node_exe(path: str) -> str | None:
+    """The ``node.exe`` in the first absolute folder of ``path`` that has one.
+
+    ``shutil.which`` looks in the current folder first on Windows, even when given
+    a path, and Pi's current folder is the person's workspace. Only ``node.exe``
+    will do: a ``node.cmd`` would bring cmd.exe back.
+    """
+    for entry in path.split(os.pathsep):
+        folder = entry.strip('"')
+        node = os.path.join(folder, "node.exe")
+        if os.path.isabs(folder) and os.path.isfile(node):
+            return node
+    return None
 
 
 def _run_on_windows(command: list[str]) -> int:
