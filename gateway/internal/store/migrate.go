@@ -97,6 +97,10 @@ func migrations() []*migrator.Migration {
 				return migrator.AddColumnIfNotExists(tx, nil, &VirtualKeyUser{}, "ClientName")
 			},
 		},
+		{
+			ID:      "gw_0012_client_rules",
+			Migrate: func(tx *gorm.DB) error { return tx.AutoMigrate(&ClientRules{}) },
+		},
 	}
 }
 

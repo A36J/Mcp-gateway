@@ -310,7 +310,7 @@ export default function AuditLogsView() {
 				</div>
 			)}
 			<Sheet open={!!selected} onOpenChange={(o) => !o && setSelected(null)}>
-				<SheetContent className="w-full overflow-y-auto sm:max-w-xl" data-testid="gw-audit-detail">
+				<SheetContent className="w-full overflow-y-auto p-6 sm:max-w-xl" data-testid="gw-audit-detail">
 					{selected && (
 						<>
 							<SheetHeader>
@@ -321,7 +321,7 @@ export default function AuditLogsView() {
 									</SheetDescription>
 								</div>
 							</SheetHeader>
-							<div className="space-y-4 px-4 pb-6 text-sm">
+							<div className="space-y-4 text-sm">
 								<dl className="grid grid-cols-[8rem_1fr] gap-x-3 gap-y-1">
 									<dt className="text-muted-foreground">Initiator</dt>
 									<dd>

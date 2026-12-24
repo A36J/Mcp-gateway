@@ -239,7 +239,7 @@ export default function SCIMView() {
 
 			<Sheet open={!!draft} onOpenChange={(v) => !v && setDraft(null)}>
 				<SheetContent className="w-full overflow-y-auto p-6 sm:max-w-2xl">
-					<SheetHeader className="p-0">
+					<SheetHeader className="flex-col items-start p-0">
 						<SheetTitle>{draft?.id ? draft.name : "Add an identity provider"}</SheetTitle>
 						<SheetDescription>The provider must be reachable from the gateway over https.</SheetDescription>
 					</SheetHeader>

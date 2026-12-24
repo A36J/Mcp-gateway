@@ -290,12 +290,12 @@ export default function CustomGuardrailsSection({
 
 			<Sheet open={draft !== null} onOpenChange={(o) => !o && setDraft(null)}>
 				<SheetContent className="w-full overflow-y-auto sm:max-w-2xl">
-					<SheetHeader>
+					<SheetHeader className="flex-col items-start">
 						<div className="flex flex-col gap-1">
 							<SheetTitle>{draft?.id ? "Edit custom guardrail" : "New custom guardrail"}</SheetTitle>
 							<SheetDescription>
-								The service's host must be listed in GATEWAY_GUARDRAIL_WEBHOOK_HOSTS. Secret fields take a value or env.GUARDRAIL_NAME, read from the
-								gateway's environment.
+								The service's host must be listed in GATEWAY_GUARDRAIL_WEBHOOK_HOSTS. Secret fields take a value or env.GUARDRAIL_NAME, read
+								from the gateway's environment.
 							</SheetDescription>
 						</div>
 					</SheetHeader>

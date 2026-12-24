@@ -68,6 +68,10 @@ var table = []rule{
 	{prefix: "/api/relay-logs", res: "RelayLogs"},
 	{prefix: "/api/agents/history", res: "AgentLogs"},
 
+	// Rules for agents on people's computers, and what they reported.
+	{prefix: "/api/client-rules/events", res: "Inventory"},
+	{prefix: "/api/client-rules", exact: true, res: "EdgeConfig"},
+
 	// Gateway configuration.
 	{prefix: "/api/providers", res: "ModelProvider"},
 	{prefix: "/api/keys", res: "ModelProvider"},

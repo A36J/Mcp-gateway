@@ -220,7 +220,7 @@ func actionOf(eventName, method, path string) string {
 
 // auditRequest records an authenticated management request after it ran.
 func (h *Handler) auditRequest(ctx *fasthttp.RequestCtx, p *Principal, method, path string, start time.Time) {
-	if !h.Audit.Enabled() {
+	if !h.Audit.Enabled() || ctx.UserValue(reportedKey) != nil {
 		return
 	}
 	status := ctx.Response.StatusCode()

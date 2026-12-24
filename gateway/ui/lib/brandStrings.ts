@@ -15,6 +15,22 @@ const REPLACED: Record<string, string> = {
 	"Configure SCIM provisioning": "Set up single sign-on",
 };
 
+// Pages the gateway uses for something else than upstream does, by key:
+// words like "Devices" are right elsewhere. In English in every language, as
+// the pages themselves are.
+const RELABELLED: Record<string, Record<string, Record<string, string>>> = {
+	shell: {
+		nav: { edgeControl: "Client Apps", devices: "Sessions", edgeSettings: "Client Rules" },
+		navDesc: {
+			edgeControl: "Desktop app sessions, approvals and rules",
+			devices: "Read a conversation's requests and tool calls",
+			approvals: "What agents were allowed or refused",
+			edgeSettings: "What agents may do on people's computers",
+		},
+		titles: { edgeDevices: "Sessions", edgeApprovals: "Approvals", edgeSettings: "Client Rules" },
+	},
+};
+
 type Catalog = { [key: string]: unknown };
 
 export function rebrandText(value: string): string {
@@ -37,6 +53,7 @@ function patch(lng: string, ns: string) {
 	if (!bundle) return;
 	// deep + overwrite: the patched strings replace the originals in place.
 	i18n.addResourceBundle(lng, ns, rebrandCatalog(bundle) as Catalog, true, true);
+	if (RELABELLED[ns]) i18n.addResourceBundle(lng, ns, RELABELLED[ns], true, true);
 }
 
 function patchAll() {
