@@ -1,7 +1,10 @@
 package guardrails
 
 import (
+	"cmp"
 	"encoding/json"
+	"maps"
+	"slices"
 	"strings"
 
 	"github.com/A36J/Mcp-gateway/gateway/internal/guardrails/gv1"
@@ -49,9 +52,10 @@ func jsonTexts(get func() string, set func(string)) []Text {
 	walk = func(node any) {
 		switch n := node.(type) {
 		case map[string]any:
-			for k, v := range n {
+			for _, k := range slices.Sorted(maps.Keys(n)) {
+				v := n[k]
 				if s, ok := v.(string); ok {
-					k, val := k, s
+					val := s
 					out = append(out, Text{Get: func() string { return val }, Set: func(x string) { val = x; n[k] = x; commit() }})
 					continue
 				}
@@ -72,96 +76,26 @@ func jsonTexts(get func() string, set func(string)) []Text {
 	return out
 }
 
-// slotTexts turns mapped conversation slots into texts: JSON slots by
-// their string leaves, system parts ("s…") marked.
+// slotTexts turns mapped conversation slots into texts, in path order:
+// JSON slots by their string leaves, system parts ("s…") marked.
 func slotTexts(slots map[string]gv1.Slot) []Text {
+	paths := slices.Collect(maps.Keys(slots))
+	slices.SortFunc(paths, func(a, b string) int {
+		// Shorter first, so p2 comes before p10.
+		return cmp.Or(cmp.Compare(len(a), len(b)), cmp.Compare(a, b))
+	})
 	var out []Text
-	for path, sl := range slots {
+	for _, path := range paths {
+		sl := slots[path]
 		system := strings.HasPrefix(path, "s")
 		if sl.JSON {
 			for _, t := range jsonTexts(sl.Get, sl.Set) {
-				t.System = system
+				t.System, t.Path, t.Leaf = system, path, true
 				out = append(out, t)
 			}
 			continue
 		}
-		out = append(out, Text{Get: sl.Get, Set: sl.Set, System: system})
-	}
-	return out
-}
-
-// requestTexts is every text of a request's conversation: system prompt
-// (and Responses instructions), every turn, refusals, reasoning, tool
-// calls' arguments and tool results.
-func requestTexts(req *schemas.BifrostRequest) []Text {
-	return slotTexts(gv1.FromRequest(req, gv1.Options{IncludeReasoning: true}).Slots)
-}
-
-func chatContentTexts(c *schemas.ChatMessageContent) []Text {
-	if c == nil {
-		return nil
-	}
-	var out []Text
-	if c.ContentStr != nil {
-		out = append(out, strText(&c.ContentStr))
-	}
-	for i := range c.ContentBlocks {
-		b := &c.ContentBlocks[i]
-		if b.Text != nil {
-			out = append(out, strText(&b.Text))
-		}
-		if b.Refusal != nil {
-			out = append(out, strText(&b.Refusal))
-		}
-	}
-	return out
-}
-
-func chatMessageTexts(m *schemas.ChatMessage) []Text {
-	if m == nil {
-		return nil
-	}
-	out := chatContentTexts(m.Content)
-	if a := m.ChatAssistantMessage; a != nil {
-		if a.Refusal != nil {
-			out = append(out, strText(&a.Refusal))
-		}
-		if a.Reasoning != nil {
-			out = append(out, strText(&a.Reasoning))
-		}
-		for j := range a.ToolCalls {
-			tc := &a.ToolCalls[j]
-			out = append(out, jsonTexts(func() string { return tc.Function.Arguments }, func(s string) { tc.Function.Arguments = s })...)
-		}
-	}
-	return out
-}
-
-func responsesMessageTexts(m *schemas.ResponsesMessage) []Text {
-	if m == nil {
-		return nil
-	}
-	var out []Text
-	if c := m.Content; c != nil {
-		if c.ContentStr != nil {
-			out = append(out, strText(&c.ContentStr))
-		}
-		for i := range c.ContentBlocks {
-			out = append(out, blockTexts(&c.ContentBlocks[i])...)
-		}
-	}
-	if tm := m.ResponsesToolMessage; tm != nil {
-		if tm.Arguments != nil {
-			out = append(out, jsonTexts(func() string { return *tm.Arguments }, func(s string) { tm.Arguments = &s })...)
-		}
-		if o := tm.Output; o != nil {
-			if o.ResponsesToolCallOutputStr != nil {
-				out = append(out, strText(&o.ResponsesToolCallOutputStr))
-			}
-			for i := range o.ResponsesFunctionToolCallOutputBlocks {
-				out = append(out, blockTexts(&o.ResponsesFunctionToolCallOutputBlocks[i])...)
-			}
-		}
+		out = append(out, Text{Get: sl.Get, Set: sl.Set, System: system, Path: path})
 	}
 	return out
 }
@@ -177,41 +111,14 @@ func blockTexts(b *schemas.ResponsesMessageContentBlock) []Text {
 	return out
 }
 
-// responseTexts is every text of a whole (non-streamed) response, every
-// choice included.
-func responseTexts(resp *schemas.BifrostResponse) []Text {
-	var out []Text
-	switch {
-	case resp.ChatResponse != nil:
-		for i := range resp.ChatResponse.Choices {
-			c := &resp.ChatResponse.Choices[i]
-			if c.ChatNonStreamResponseChoice != nil {
-				out = append(out, chatMessageTexts(c.Message)...)
-			}
-		}
-	case resp.TextCompletionResponse != nil:
-		for i := range resp.TextCompletionResponse.Choices {
-			c := &resp.TextCompletionResponse.Choices[i]
-			if c.TextCompletionResponseChoice != nil && c.TextCompletionResponseChoice.Text != nil {
-				out = append(out, strText(&c.TextCompletionResponseChoice.Text))
-			}
-		}
-	case resp.ResponsesResponse != nil:
-		for i := range resp.ResponsesResponse.Output {
-			out = append(out, responsesMessageTexts(&resp.ResponsesResponse.Output[i])...)
-		}
-	}
-	return out
-}
-
-// mcpArgTexts are a tool call's arguments as texts (nil when the request
-// carries none), and the raw arguments for CEL.
-func mcpArgTexts(req *schemas.BifrostMCPRequest) ([]Text, string) {
+// mcpArgs is the slot of a tool call's arguments; false when the request
+// carries none.
+func mcpArgs(req *schemas.BifrostMCPRequest) (gv1.Slot, bool) {
 	if tc := req.ChatAssistantMessageToolCall; tc != nil {
-		return jsonTexts(func() string { return tc.Function.Arguments }, func(s string) { tc.Function.Arguments = s }), tc.Function.Arguments
+		return gv1.Slot{JSON: true, Get: func() string { return tc.Function.Arguments }, Set: func(s string) { tc.Function.Arguments = s }}, true
 	}
 	if tm := req.ResponsesToolMessage; tm != nil && tm.Arguments != nil {
-		return jsonTexts(func() string { return *tm.Arguments }, func(s string) { tm.Arguments = &s }), *tm.Arguments
+		return gv1.Slot{JSON: true, Get: func() string { return *tm.Arguments }, Set: func(s string) { tm.Arguments = &s }}, true
 	}
-	return nil, ""
+	return gv1.Slot{}, false
 }

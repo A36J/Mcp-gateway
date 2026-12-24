@@ -97,6 +97,12 @@ func TestVerdictValidate(t *testing.T) {
 	if err := ok.Validate(slots); err != nil || len(ok.Reason) != MaxReason || ok.Spans[0].Action != "redact" || ok.Spans[0].EntityType != "CUSTOM" {
 		t.Fatalf("valid verdict: %v %+v", err, ok)
 	}
+	// Findings on the conversation behind an answer are dropped.
+	pl := &Payload{Response: &Response{}, LLM: &LLM{Messages: []Message{{Parts: []Part{{Path: "m7.p0"}}}}}}
+	ctx := Verdict{Version: "v1", Action: "redact", Spans: []Span{{Path: "m7.p0", Start: 0, End: 1}}}
+	if err := ctx.Check(pl, slots); err != nil || ctx.Action != "allow" {
+		t.Errorf("context span: %v %+v", err, ctx)
+	}
 	if ByteOffset(text, 6) != 7 {
 		t.Errorf("byte offset: %d", ByteOffset(text, 6))
 	}

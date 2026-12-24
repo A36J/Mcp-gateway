@@ -23,7 +23,9 @@ func collect(r *schemas.BifrostResponse) string {
 	return b.String()
 }
 
-func ptext(s *string) Text { return Text{Get: func() string { return *s }, Set: func(x string) { *s = x }} }
+func ptext(s *string) Text {
+	return Text{Get: func() string { return *s }, Set: func(x string) { *s = x }}
+}
 
 func llmRule(t *testing.T, id uint, applyTo string, cfg regex.Config) *CompiledRule {
 	return compiled(t, store.GuardrailRule{ID: id, Name: "r", Target: "llm", ApplyTo: applyTo, SamplingRate: 100, CELExpression: "true", OutputMode: "enforce"}, cfg)

@@ -216,8 +216,8 @@ func (r *Rule) Validate(lookup ProfileLookup) ([]uint, error) {
 		if !ok || err != nil {
 			return nil, fieldErr("selectedGuardrailProfiles", "%q is not <provider>:<id>", ref)
 		}
-		if prov != "regex" || lookup == nil || !lookup(prov, uint(id)) {
-			return nil, fieldErr("selectedGuardrailProfiles", "%q names no regex profile", ref)
+		if (prov != ProviderRegex && prov != ProviderWebhook) || lookup == nil || !lookup(prov, uint(id)) {
+			return nil, fieldErr("selectedGuardrailProfiles", "%q names no guardrail profile", ref)
 		}
 		if slices.Contains(ids, uint(id)) {
 			return nil, fieldErr("selectedGuardrailProfiles", "%q is listed twice", ref)
@@ -243,8 +243,9 @@ func (r *Rule) ToRow(row *store.GuardrailRule) {
 	row.InputTiming, row.FailClosed, row.ProfileExecutionMode = r.InputTiming, r.FailClosed, r.ProfileExecutionMode
 }
 
-// FromRow renders a stored rule.
-func FromRow(row store.GuardrailRule, profiles []uint) Rule {
+// FromRow renders a stored rule; profiles are its "<provider>:<id>"
+// references in order.
+func FromRow(row store.GuardrailRule, profiles []string) Rule {
 	enabled, rate, timeout := row.Enabled, row.SamplingRate, row.Timeout
 	r := Rule{ID: row.ID, Name: row.Name, Description: row.Description, Enabled: &enabled, Target: row.Target,
 		CELExpression: row.CELExpression, ApplyTo: row.ApplyTo, SamplingRate: &rate, Timeout: &timeout,
@@ -253,12 +254,9 @@ func FromRow(row store.GuardrailRule, profiles []uint) Rule {
 		StreamReplayEventIntervalMs: row.StreamReplayEventIntervalMs, OutputMode: row.OutputMode,
 		InputTiming: row.InputTiming, FailClosed: row.FailClosed, ProfileExecutionMode: row.ProfileExecutionMode,
 		CreatedAt: row.CreatedAt.UTC().Format("2006-01-02T15:04:05Z"), UpdatedAt: row.UpdatedAt.UTC().Format("2006-01-02T15:04:05Z"),
-		CreatedBy: row.CreatedBy, SelectedGuardrailProfiles: []string{}}
+		CreatedBy: row.CreatedBy, SelectedGuardrailProfiles: append([]string{}, profiles...)}
 	if row.Query != "" {
 		r.Query = json.RawMessage(row.Query)
-	}
-	for _, id := range profiles {
-		r.SelectedGuardrailProfiles = append(r.SelectedGuardrailProfiles, "regex:"+strconv.Itoa(int(id)))
 	}
 	return r
 }

@@ -3,11 +3,17 @@ package guardrails
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
+	"github.com/A36J/Mcp-gateway/gateway/internal/guardrails/gv1"
+	"github.com/A36J/Mcp-gateway/gateway/internal/guardrails/regex"
+	"github.com/A36J/Mcp-gateway/gateway/internal/guardrails/webhook"
 	"github.com/maximhq/bifrost/core/schemas"
 )
 
@@ -27,7 +33,7 @@ const DefaultHoldback = 64
 // a type the plugin can't read are refused when an input rule selects
 // them (fail closed). Output is evaluated in PostLLMHook: whole responses
 // directly; streams by the strategy the matched rules need:
-//   - rules that may block: the stream is held (chunks go out with their
+//   - rules that may block or transform: the stream is held (chunks go out with their
 //     text, tool calls and logprobs removed) and everything is released in
 //     the final chunk, or the stream ends with the block error;
 //   - rules that may only redact: content is released as it is scanned,
@@ -47,6 +53,16 @@ type Plugin struct {
 	// Callbacks checks the tokens custom guardrails send when they call
 	// the gateway themselves; nil accepts none.
 	Callbacks *Callbacks
+	// Caller runs custom guardrails; nil skips them (a rule that fails
+	// closed then blocks).
+	Caller Caller
+	// CallbackURL is the base URL custom guardrails reach the gateway at.
+	CallbackURL string
+	// Headers are the request headers custom guardrails receive
+	// (lower-case).
+	Headers []string
+	// OnError reports a custom guardrail that couldn't be evaluated.
+	OnError func(error)
 }
 
 var (
@@ -69,6 +85,11 @@ type reqState struct {
 	// draws keeps the request's sampling decisions for every evaluation.
 	draws map[string]bool
 	out   *streamState
+	// convo is the conversation as the model received it, for custom
+	// output guardrails; nil when there are none.
+	convo *gv1.Built
+	// mcp is the tool call being guarded.
+	mcp *gv1.MCP
 }
 
 func newState(vars map[string]any, t schemas.RequestType) *reqState {
@@ -77,6 +98,8 @@ func newState(vars map[string]any, t schemas.RequestType) *reqState {
 
 // choiceAcc is what a stream choice has produced so far.
 type choiceAcc struct {
+	released strings.Builder // holdback: the original of what has left
+
 	content   strings.Builder // all of it (pass, hold) or the unreleased tail (holdback)
 	refusal   strings.Builder
 	reasoning strings.Builder
@@ -100,9 +123,17 @@ type streamState struct {
 	order   []int
 	// Responses streams: replacements made when a text was evaluated,
 	// applied to the later events that repeat it.
-	applied   map[string]string
-	evaluated bool
-	done      bool
+	applied map[string]string
+	checked map[string]bool // texts already evaluated, or their rewrite
+	done    bool
+	// parts are transformed tool-call arguments, by their original JSON.
+	parts map[string]string
+	// every is how many new characters custom redactors wait for.
+	every int
+	// seq counts the calls made for the stream.
+	seq int
+	// blocked is a Responses stream's block, answered in its last event.
+	blocked *schemas.BifrostError
 }
 
 const (
@@ -143,21 +174,35 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 		}
 		return nil
 	}
+	_, mediaIn := set.Custom(TargetLLM, PhaseInput)
+	outCustom, mediaOut := set.Custom(TargetLLM, PhaseOutput)
+	full := gv1.Options{IncludeReasoning: true, IncludeMedia: mediaIn || mediaOut}
+	convo := gv1.FromRequest(req, full)
+	if outCustom {
+		st.convo = convo
+	}
 	if len(set.Applicable(TargetLLM, PhaseInput)) == 0 {
 		return nil
 	}
-	texts := requestTexts(req)
-	out := set.Evaluate(Request{Target: TargetLLM, Phase: PhaseInput, Vars: st.vars, Texts: texts, Draws: st.draws})
+	out := p.evaluate(ctx, set, Request{Target: TargetLLM, Phase: PhaseInput, Vars: st.vars, Texts: slotTexts(convo.Slots), Slots: convo.Slots, Draws: st.draws,
+		Calls: p.calls(ctx, st, PhaseInput, nil, []unit{{input: convo}})})
 	record(ctx, out, schemas.RedactionPhaseInput)
 	if out.Blocked {
 		st.block = interventionError(req.RequestType, out.Message, out.Code)
 		return nil
 	}
-	if out.Rewritten && rawBody(ctx, req) != nil {
+	if !out.Rewritten {
+		return nil
+	}
+	if outCustom {
+		st.convo = gv1.FromRequest(req, full) // what the model gets
+	}
+	if rawBody(ctx, req) != nil {
 		// Raw passthrough sends the client's bytes, not the rewritten
-		// request: carry the replacements into them, or refuse.
-		if err := rewriteRaw(ctx, req, out.Runtime); err != nil {
-			st.block = interventionError(req.RequestType, "Blocked by guardrail: the request's content could not be redacted", "guardrail_unavailable")
+		// request: carry the replacements into them, or refuse. Rewritten
+		// tool-call arguments can't be carried over.
+		if len(out.Parts) > 0 || rewriteRaw(ctx, req, out.Runtime) != nil {
+			st.block = interventionError(req.RequestType, "Blocked by guardrail: the request's content could not be redacted", codeUnavailable)
 		}
 	}
 	return nil
@@ -200,16 +245,174 @@ func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 	if resp == nil || set == nil || len(set.Applicable(TargetLLM, PhaseOutput)) == 0 {
 		return resp, bErr, nil
 	}
-	texts := responseTexts(resp)
-	if len(texts) == 0 {
+	texts, slots, units := choiceUnits(gv1.FromResponse(resp))
+	if len(units) == 0 {
 		return resp, bErr, nil
 	}
-	out := set.Evaluate(Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Texts: texts, Draws: st.draws})
+	out := p.evaluate(ctx, set, Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Texts: texts, Slots: slots, Draws: st.draws,
+		Calls: p.calls(ctx, st, PhaseOutput, nil, units)})
 	record(ctx, out, schemas.RedactionPhaseOutput)
 	if out.Blocked {
-		return nil, interventionError(st.reqType, out.Message, out.Code), nil
+		return nil, blockedOutput(st.reqType, out, resp), nil
 	}
 	return resp, bErr, nil
+}
+
+// choiceUnits turns mapped answers into the texts, slots and call units
+// of one evaluation.
+func choiceUnits(choices []gv1.Choice) (texts []Text, slots map[string]gv1.Slot, units []unit) {
+	slots = map[string]gv1.Slot{}
+	for i := range choices {
+		for k, v := range choices[i].Slots {
+			slots[k] = v
+		}
+		units = append(units, unit{output: &choices[i]})
+	}
+	return slotTexts(slots), slots, units
+}
+
+// blockedOutput is the block error for an answer the provider already
+// produced: it carries the answer's usage, so the tokens are still charged.
+func blockedOutput(t schemas.RequestType, out Outcome, resp *schemas.BifrostResponse) *schemas.BifrostError {
+	e := interventionError(t, out.Message, out.Code)
+	e.ExtraFields.BilledUsage = usageOf(resp)
+	return e
+}
+
+func usageOf(resp *schemas.BifrostResponse) *schemas.BifrostLLMUsage {
+	if resp == nil {
+		return nil
+	}
+	switch {
+	case resp.ChatResponse != nil:
+		return resp.ChatResponse.Usage
+	case resp.TextCompletionResponse != nil:
+		return resp.TextCompletionResponse.Usage
+	case resp.ResponsesResponse != nil:
+		return resp.ResponsesResponse.Usage.ToBifrostLLMUsage()
+	case resp.ResponsesStreamResponse != nil && resp.ResponsesStreamResponse.Response != nil:
+		return resp.ResponsesStreamResponse.Response.Usage.ToBifrostLLMUsage()
+	}
+	return nil
+}
+
+// unit is one thing a custom guardrail is asked about: a request's
+// conversation, one answer, or a tool call.
+type unit struct {
+	input  *gv1.Built
+	output *gv1.Choice
+	mcp    *gv1.MCP
+	slots  map[string]gv1.Slot // mcp
+}
+
+// calls builds the payloads custom guardrails receive (note 07 §3).
+func (p *Plugin) calls(ctx *schemas.BifrostContext, st *reqState, phase string, stream *gv1.Stream, units []unit) func(*CompiledRule, *CompiledProfile) []Call {
+	return func(r *CompiledRule, prof *CompiledProfile) []Call {
+		cfg := prof.Webhook
+		opts := gv1.Options{IncludeMedia: cfg.IncludeMedia, IncludeReasoning: cfg.IncludeReasoning, ExcludeSystem: r.Row.ExcludeSystemPrompt}
+		if all := r.Row.SendAllConversationTurns; all != nil && !*all {
+			opts.MaxTurns = 1 // the current input
+			if n := r.Row.MaxTurnsToSend; n != nil {
+				opts.MaxTurns += *n
+			}
+		}
+		mode := "enforce"
+		if monitorOnly(r, phase) {
+			mode = "monitor"
+		}
+		reqID := strVal(ctx, schemas.BifrostContextKeyRequestID)
+		var out []Call
+		for _, u := range units {
+			pl := &gv1.Payload{Version: gv1.Version, Phase: phase, RequestID: reqID, Rule: gv1.Ref{ID: r.Row.ID, Name: r.Row.Name},
+				Profile: gv1.ProfileRef{ID: prof.ID, Name: prof.Name}, Mode: mode, Identity: identityOf(ctx, st.vars), Headers: p.headers(ctx), Stream: stream}
+			c := Call{Payload: pl, Slots: u.slots}
+			switch {
+			case u.input != nil:
+				b := u.input.Shape(opts)
+				pl.LLM, c.Slots = b.LLM, b.Slots
+			case u.output != nil:
+				ch := u.output.ShapeResponse(opts.IncludeReasoning)
+				pl.Response, c.Slots = ch.Response, ch.Slots
+				if st.convo != nil {
+					pl.LLM = st.convo.Shape(opts).LLM
+				}
+			case u.mcp != nil:
+				pl.MCP = u.mcp
+			}
+			if p.Callbacks != nil && p.CallbackURL != "" {
+				tok, exp := p.Callbacks.Issue(reqID, prof.ID, time.Duration(cfg.Timeout)*time.Second)
+				pl.Callback = &gv1.Callback{BaseURL: p.CallbackURL, Token: tok, ExpiresAt: exp}
+				c.Done = func() { p.Callbacks.Revoke(tok) }
+			}
+			out = append(out, c)
+		}
+		return out
+	}
+}
+
+func identityOf(ctx *schemas.BifrostContext, vars map[string]any) gv1.Identity {
+	str := func(k string) string { s, _ := vars[k].(string); return s }
+	list := func(k string) []string { l, _ := vars[k].([]string); return append([]string{}, l...) }
+	userName := strVal(ctx, schemas.BifrostContextKeyUserName)
+	keyName := strVal(ctx, schemas.BifrostContextKeyGovernanceVirtualKeyName)
+	customerName := strVal(ctx, schemas.BifrostContextKeyGovernanceCustomerName)
+	teamNames := listVal(ctx, schemas.BifrostContextKeyGovernanceTeamNames)
+	unitNames := listVal(ctx, schemas.BifrostContextKeyGovernanceBusinessUnitNames)
+	return gv1.Identity{
+		UserID: str("user"), UserName: userName, VirtualKeyID: str("virtual_key"), VirtualKeyName: keyName,
+		TeamIDs: list("teams"), TeamNames: teamNames, BusinessUnitIDs: list("business_units"), BusinessUnitNames: unitNames,
+		CustomerID: str("customer"), CustomerName: customerName, RoleID: str("role"),
+	}
+}
+
+// headers are the allowlisted request headers. Credentials never pass,
+// even when listed.
+func (p *Plugin) headers(ctx *schemas.BifrostContext) map[string]string {
+	out := map[string]string{}
+	in, _ := ctx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
+	for k, v := range in {
+		k = strings.ToLower(k)
+		if slices.Contains(p.Headers, k) && !secretHeader(k) {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func secretHeader(k string) bool {
+	for _, s := range []string{"authorization", "cookie", "key", "token", "secret", "password", "signature", "x-bf-vk"} {
+		if strings.Contains(k, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// evaluate runs an evaluation with custom guardrails, and reports the
+// ones that failed.
+func (p *Plugin) evaluate(ctx *schemas.BifrostContext, set *Set, req Request) Outcome {
+	req.Ctx, req.Caller = ctx, p.Caller
+	if req.Caller == nil {
+		req.Caller = noCaller{}
+	}
+	out := set.Evaluate(req)
+	if p.OnError != nil {
+		for _, d := range out.Detections {
+			if d.GuardrailProvider == ProviderWebhook && slices.Contains(d.Assessments, "GUARDRAIL_UNAVAILABLE") {
+				p.OnError(fmt.Errorf("custom guardrail %q (rule %q) %s", d.GuardrailName, d.RuleName, d.Reason))
+			}
+		}
+		if out.Code == codeUnavailable {
+			p.OnError(errors.New(out.Message))
+		}
+	}
+	return out
+}
+
+type noCaller struct{}
+
+func (noCaller) Call(context.Context, *webhook.Config, *gv1.Payload, map[string]gv1.Slot) (*gv1.Verdict, time.Duration, error) {
+	return nil, 0, errors.New("custom guardrails are not available")
 }
 
 func isFinal(ctx *schemas.BifrostContext) bool {
@@ -219,7 +422,7 @@ func isFinal(ctx *schemas.BifrostContext) bool {
 
 func (p *Plugin) newStream(ctx *schemas.BifrostContext) *streamState {
 	set := p.Reg.Get()
-	ss := &streamState{set: set, attempt: attemptOf(ctx), counter: map[string]int{}, choices: map[int]*choiceAcc{}, applied: map[string]string{}}
+	ss := &streamState{set: set, attempt: attemptOf(ctx), counter: map[string]int{}, choices: map[int]*choiceAcc{}, applied: map[string]string{}, parts: map[string]string{}, checked: map[string]bool{}}
 	if set == nil || len(set.Applicable(TargetLLM, PhaseOutput)) == 0 {
 		ss.set = nil
 		return ss
@@ -231,6 +434,7 @@ func (p *Plugin) newStream(ctx *schemas.BifrostContext) *streamState {
 	case redact:
 		ss.mode = streamHoldback
 	}
+	ss.every = set.StreamEvery(TargetLLM, PhaseOutput)
 	ss.hold = max(p.Holdback, DefaultHoldback, set.Holdback(TargetLLM, PhaseOutput))
 	return ss
 }
@@ -326,7 +530,10 @@ func (p *Plugin) postStream(ctx *schemas.BifrostContext, st *reqState, resp *sch
 		c.LogProbs = nil
 		release := ""
 		if ss.mode == streamHoldback {
-			release = p.releaseContent(ctx, st, ss.choice(c.Index))
+			var e *schemas.BifrostError
+			if release, e = p.releaseContent(ctx, st, c.Index, ss.choice(c.Index)); e != nil {
+				return nil, e, nil
+			}
 		}
 		if c.TextCompletionResponseChoice != nil {
 			c.Text = &release
@@ -341,27 +548,49 @@ func (p *Plugin) postStream(ctx *schemas.BifrostContext, st *reqState, resp *sch
 
 // releaseContent returns the part of a choice's unreleased content that
 // can leave now: all but the holdback tail, cut before any match that
-// straddles it, redacted.
-func (p *Plugin) releaseContent(ctx *schemas.BifrostContext, st *reqState, acc *choiceAcc) string {
+// straddles it, redacted. Custom redactors are asked every ss.every
+// characters, with the whole answer so far.
+func (p *Plugin) releaseContent(ctx *schemas.BifrostContext, st *reqState, index int, acc *choiceAcc) (string, *schemas.BifrostError) {
 	ss := st.out
 	pending := acc.content.String()
 	n := utf8.RuneCountInString(pending)
-	if n <= ss.hold {
-		return ""
+	if n <= ss.hold+ss.every {
+		return "", nil
+	}
+	var found []regex.Span
+	if ss.every > 0 {
+		prefix := acc.released.String()
+		text := Text{Path: gv1.ChoicePrefix(index) + ".p0", Prefix: prefix, Get: func() string { return pending }, Set: func(string) {}}
+		c := gv1.FromPieces(index, nil, []gv1.Piece{{Type: "text", Slot: gv1.Slot{Get: func() string { return prefix + pending }, Set: func(string) {}}}})
+		out := p.evaluate(ctx, ss.set, Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Draws: st.draws, FindOnly: true,
+			Texts: []Text{text}, Slots: c.Slots,
+			Calls: p.calls(ctx, st, PhaseOutput, ss.next("partial", utf8.RuneCountInString(prefix)), []unit{{output: &c}})})
+		if out.Blocked {
+			record(ctx, out, schemas.RedactionPhaseOutput)
+			ss.done = true
+			return "", interventionError(st.reqType, out.Message, out.Code)
+		}
+		found = regex.Merge(out.Spans[0])
 	}
 	cut := runeOffset(pending, n-ss.hold)
-	cut = ss.set.SafeCut(TargetLLM, PhaseOutput, pending, cut)
+	cut = ss.set.SafeCut(TargetLLM, PhaseOutput, pending, cut, found)
 	if cut <= 0 {
-		return ""
+		return "", nil
 	}
 	release := pending[:cut]
+	found = slices.DeleteFunc(slices.Clone(found), func(s regex.Span) bool { return s.Start >= cut })
 	out := ss.set.Evaluate(Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Draws: st.draws, Counter: ss.counter,
-		Texts: []Text{{Get: func() string { return release }, Set: func(v string) { release = v }}}})
+		Texts: []Text{{Get: func() string { return release }, Set: func(v string) { release = v }}}, Extra: [][]regex.Span{found}})
 	record(ctx, out, schemas.RedactionPhaseOutput)
-	rest := pending[cut:]
+	acc.released.WriteString(pending[:cut])
 	acc.content.Reset()
-	acc.content.WriteString(rest)
-	return release
+	acc.content.WriteString(pending[cut:])
+	return release, nil
+}
+
+func (ss *streamState) next(state string, released int) *gv1.Stream {
+	ss.seq++
+	return &gv1.Stream{State: state, Seq: ss.seq, ReleasedChars: released}
 }
 
 func runeOffset(s string, n int) int {
@@ -388,26 +617,43 @@ func (p *Plugin) finishStream(ctx *schemas.BifrostContext, st *reqState, resp *s
 	}
 	rel := map[int]*released{}
 	var texts []Text
+	var choices []gv1.Choice
+	chars := 0
 	for _, i := range ss.order {
 		acc := ss.choices[i]
 		r := &released{content: acc.content.String(), refusal: acc.refusal.String(), reasoning: acc.reasoning.String(), args: map[int]string{}}
 		rel[i] = r
-		texts = append(texts, Text{Get: func() string { return r.content }, Set: func(v string) { r.content = v }},
-			Text{Get: func() string { return r.refusal }, Set: func(v string) { r.refusal = v }},
-			Text{Get: func() string { return r.reasoning }, Set: func(v string) { r.reasoning = v }})
+		prefix := acc.released.String()
+		chars += utf8.RuneCountInString(prefix)
+		pieces := []gv1.Piece{
+			{Type: "text", Slot: gv1.Slot{Get: func() string { return prefix + r.content }, Set: func(v string) { r.content = v }}},
+			{Type: "refusal", Slot: gv1.Slot{Get: func() string { return r.refusal }, Set: func(v string) { r.refusal = v }}},
+			{Type: "reasoning", Slot: gv1.Slot{Get: func() string { return r.reasoning }, Set: func(v string) { r.reasoning = v }}},
+		}
 		for _, ti := range acc.order {
-			ti := ti
-			r.args[ti] = acc.tools[ti].args.String()
-			texts = append(texts, jsonTexts(func() string { return r.args[ti] }, func(v string) { r.args[ti] = v })...)
+			t := acc.tools[ti]
+			r.args[ti] = t.args.String()
+			pieces = append(pieces, gv1.Piece{Type: "tool_call", ID: deref(t.id), Name: deref(t.name),
+				Slot: gv1.Slot{JSON: true, Get: func() string { return r.args[ti] }, Set: func(v string) { r.args[ti] = v }}})
+		}
+		c := gv1.FromPieces(i, acc.finish, pieces)
+		choices = append(choices, c)
+		for _, t := range slotTexts(c.Slots) {
+			if t.Path == gv1.ChoicePrefix(i)+".p0" {
+				t.Prefix, t.Get = prefix, func() string { return r.content }
+			}
+			texts = append(texts, t)
 		}
 	}
-	out := ss.set.Evaluate(Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Draws: st.draws, Counter: ss.counter, Texts: texts})
+	_, slots, units := choiceUnits(choices)
+	out := p.evaluate(ctx, ss.set, Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Draws: st.draws, Counter: ss.counter, Texts: texts, Slots: slots,
+		Calls: p.calls(ctx, st, PhaseOutput, ss.next("final", chars), units)})
 	record(ctx, out, schemas.RedactionPhaseOutput)
 	if ss.mode == streamPass {
 		return nil, nil
 	}
 	if out.Blocked {
-		return nil, interventionError(st.reqType, out.Message, out.Code)
+		return nil, blockedOutput(st.reqType, out, resp)
 	}
 	if resp == nil {
 		resp = &schemas.BifrostResponse{}
@@ -459,18 +705,31 @@ func (p *Plugin) finishStream(ctx *schemas.BifrostContext, st *reqState, resp *s
 }
 
 // postResponsesStream: Responses-API streams. With rules that may act,
-// every delta (text, refusal, reasoning, function-call arguments) goes out
-// blank and without logprobs; the text is evaluated at its .done event,
-// which the client receives rewritten, and the later events repeating it
+// every delta (text, refusal, reasoning, tool input) goes out blank and
+// without logprobs; a text is evaluated at its .done event, which the
+// client receives rewritten, and the later events repeating it
 // (content_part.done, output_item.done, response.completed) get the same
-// replacements. A stream that never sent a .done event is evaluated on
-// its completed response.
+// replacements. An item whose text came with no .done event of its own is
+// evaluated when it completes. After a block every event goes out blank and
+// the stream's last event is the error, which carries the usage.
 func (p *Plugin) postResponsesStream(ctx *schemas.BifrostContext, st *reqState, resp *schemas.BifrostResponse, final bool) (*schemas.BifrostResponse, *schemas.BifrostError, error) {
 	ss := st.out
 	ev := resp.ResponsesStreamResponse
 	enforce := ss.mode != streamPass
-	var blockMsg, blockCode string
-	evaluate := func(texts []Text) bool {
+	blocked := func() (*schemas.BifrostResponse, *schemas.BifrostError, error) {
+		if final || strings.HasPrefix(string(ev.Type), "response.completed") {
+			ss.done = final
+			ss.blocked.ExtraFields.BilledUsage = usageOf(resp)
+			return nil, ss.blocked, nil
+		}
+		resp.ResponsesStreamResponse = blankEvent(ev)
+		return resp, nil, nil
+	}
+	if ss.blocked != nil {
+		return blocked()
+	}
+	evaluate := func(c gv1.Choice) bool {
+		texts, slots, units := choiceUnits([]gv1.Choice{c})
 		if len(texts) == 0 {
 			return false
 		}
@@ -478,64 +737,118 @@ func (p *Plugin) postResponsesStream(ctx *schemas.BifrostContext, st *reqState, 
 			for i := range texts {
 				texts[i].Set = func(string) {}
 			}
+			for k, sl := range slots {
+				sl.Set = func(string) {}
+				slots[k] = sl
+			}
 		}
-		ss.evaluated = true
-		out := ss.set.Evaluate(Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Draws: st.draws, Counter: ss.counter, Texts: texts})
+		for _, t := range texts {
+			ss.checked[t.Get()] = true
+		}
+		out := p.evaluate(ctx, ss.set, Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Draws: st.draws, Counter: ss.counter, Texts: texts, Slots: slots,
+			Calls: p.calls(ctx, st, PhaseOutput, ss.next("final", 0), units)})
 		record(ctx, out, schemas.RedactionPhaseOutput)
 		for k, v := range out.Runtime {
 			ss.applied[k] = v
 		}
-		blockMsg, blockCode = out.Message, out.Code
-		return out.Blocked && enforce
-	}
-	blocked := func() (*schemas.BifrostResponse, *schemas.BifrostError, error) {
-		ss.done = true
-		return nil, interventionError(st.reqType, blockMsg, blockCode), nil
-	}
-	if enforce && ev.Delta != nil {
-		empty := ""
-		ev.Delta, ev.LogProbs = &empty, nil // held until the .done event
-		return resp, nil, nil
+		for k, v := range out.Parts {
+			ss.parts[k] = v
+		}
+		if out.Blocked && enforce {
+			ss.blocked = interventionError(st.reqType, out.Message, out.Code)
+			return true
+		}
+		// What the client gets now has been checked too.
+		for _, t := range slotTexts(slots) {
+			ss.checked[t.Get()] = true
+		}
+		return false
 	}
 	if enforce {
 		ev.LogProbs = nil
+		if ev.Delta != nil || ev.ShellOutputDelta != nil {
+			empty := ""
+			ev.Delta, ev.ShellOutputDelta, ev.Obfuscation = &empty, nil, nil // held until the .done event
+			return resp, nil, nil
+		}
 	}
 	// Evaluate the complete values .done events carry.
-	var doneTexts []Text
-	if ev.Text != nil && strings.HasSuffix(string(ev.Type), ".done") {
-		doneTexts = append(doneTexts, strText(&ev.Text))
-	}
-	if ev.Refusal != nil && strings.HasSuffix(string(ev.Type), ".done") {
-		doneTexts = append(doneTexts, strText(&ev.Refusal))
-	}
-	if ev.Arguments != nil && strings.HasSuffix(string(ev.Type), ".done") {
-		doneTexts = append(doneTexts, jsonTexts(func() string { return *ev.Arguments }, func(s string) { ev.Arguments = &s })...)
-	}
-	if evaluate(doneTexts) {
-		return blocked()
-	}
-	// A completed response with nothing evaluated yet: evaluate its output.
-	if ev.Response != nil && !ss.evaluated && (final || strings.HasPrefix(string(ev.Type), "response.completed")) {
-		var texts []Text
-		for i := range ev.Response.Output {
-			texts = append(texts, responsesMessageTexts(&ev.Response.Output[i])...)
+	if strings.HasSuffix(string(ev.Type), ".done") {
+		var pieces []gv1.Piece
+		add := func(typ string, f **string, json bool) {
+			if *f != nil {
+				pieces = append(pieces, gv1.Piece{Type: typ, Slot: gv1.Slot{JSON: json, Get: func() string { return **f }, Set: func(s string) { *f = &s }}})
+			}
 		}
-		if evaluate(texts) {
+		textType := "text"
+		if strings.Contains(string(ev.Type), "reasoning") {
+			textType = "reasoning"
+		}
+		add(textType, &ev.Text, false)
+		add("refusal", &ev.Refusal, false)
+		add("tool_call", &ev.Arguments, true)
+		add("tool_call", &ev.Input, false)
+		add("tool_call", &ev.Command, false)
+		add("tool_call", &ev.Diff, false)
+		if ev.Type == schemas.ResponsesStreamResponseTypeCodeInterpreterCallCodeDone {
+			add("tool_call", &ev.Code, false)
+		}
+		if len(pieces) > 0 && evaluate(gv1.FromPieces(0, nil, pieces)) {
 			return blocked()
 		}
 	}
-	if enforce && len(ss.applied) > 0 {
-		var texts []Text
-		if ev.Part != nil {
-			texts = append(texts, blockTexts(ev.Part)...)
+	// Later events repeat what was evaluated; replace it the same way, and
+	// evaluate whatever never had a .done event.
+	var items []*schemas.ResponsesMessage
+	if ev.Item != nil {
+		items = append(items, ev.Item)
+	}
+	if ev.Response != nil {
+		for i := range ev.Response.Output {
+			items = append(items, &ev.Response.Output[i])
 		}
-		if ev.Item != nil {
-			texts = append(texts, responsesMessageTexts(ev.Item)...)
-		}
-		if ev.Response != nil {
-			for i := range ev.Response.Output {
-				texts = append(texts, responsesMessageTexts(&ev.Response.Output[i])...)
+	}
+	if enforce && ev.Part != nil {
+		for _, t := range blockTexts(ev.Part) {
+			if v := schemas.ApplyLiteralReplacements(t.Get(), ss.applied); v != t.Get() {
+				t.Set(v)
 			}
+			if t.Get() != "" && !ss.checked[t.Get()] &&
+				evaluate(gv1.FromPieces(0, nil, []gv1.Piece{{Type: "text", Slot: gv1.Slot{Get: t.Get, Set: t.Set}}})) {
+				return blocked()
+			}
+		}
+	}
+	for _, it := range items {
+		c := gv1.FromItem(it)
+		if enforce {
+			ss.reapply(c.Slots)
+			c = gv1.FromItem(it)
+		}
+		fresh := false
+		for _, t := range slotTexts(c.Slots) {
+			fresh = fresh || (t.Get() != "" && !ss.checked[t.Get()])
+		}
+		if fresh && evaluate(c) {
+			return blocked()
+		}
+	}
+	if final {
+		ss.done = true
+	}
+	return resp, nil, nil
+}
+
+// reapply gives a repeated item the replacements its texts already got.
+func (ss *streamState) reapply(slots map[string]gv1.Slot) {
+	for _, sl := range slots {
+		if to, ok := ss.parts[sl.Get()]; ok {
+			sl.Set(to)
+			continue
+		}
+		texts := []Text{{Get: sl.Get, Set: sl.Set}}
+		if sl.JSON {
+			texts = jsonTexts(sl.Get, sl.Set)
 		}
 		for _, t := range texts {
 			if v := schemas.ApplyLiteralReplacements(t.Get(), ss.applied); v != t.Get() {
@@ -543,10 +856,14 @@ func (p *Plugin) postResponsesStream(ctx *schemas.BifrostContext, st *reqState, 
 			}
 		}
 	}
-	if final {
-		ss.done = true
-	}
-	return resp, nil, nil
+}
+
+// blankEvent stands in for an event of a blocked stream: an empty text
+// delta at the same position, with nothing of the original.
+func blankEvent(ev *schemas.BifrostResponsesStreamResponse) *schemas.BifrostResponsesStreamResponse {
+	empty := ""
+	return &schemas.BifrostResponsesStreamResponse{Type: schemas.ResponsesStreamResponseTypeOutputTextDelta, SequenceNumber: ev.SequenceNumber,
+		OutputIndex: ev.OutputIndex, ContentIndex: ev.ContentIndex, ItemID: ev.ItemID, Delta: &empty, ExtraFields: ev.ExtraFields}
 }
 
 // ---- MCP -------------------------------------------------------------
@@ -560,16 +877,32 @@ func (p *Plugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.BifrostMCP
 	if set == nil || len(set.Rules) == 0 {
 		return req, nil, nil
 	}
-	texts, raw := mcpArgTexts(req)
-	st := newState(p.mcpVars(ctx, req, raw), schemas.MCPToolExecutionRequest)
-	ctx.SetValue(stateKey{}, st)
-	if len(texts) == 0 || len(set.Applicable(TargetMCP, PhaseMCPInput)) == 0 {
+	if p.callbackCall(ctx) {
 		return req, nil, nil
 	}
-	out := set.Evaluate(Request{Target: TargetMCP, Phase: PhaseMCPInput, Vars: st.vars, Texts: texts, Draws: st.draws})
+	args, ok := mcpArgs(req)
+	raw := ""
+	if ok {
+		raw = args.Get()
+	}
+	st := newState(p.mcpVars(ctx, req, raw), schemas.MCPToolExecutionRequest)
+	ctx.SetValue(stateKey{}, st)
+	if !ok {
+		args = gv1.Slot{Get: func() string { return "" }, Set: func(string) {}}
+	}
+	call, slots := gv1.FromMCPArgs(req.ClientName, req.GetToolName(), args)
+	st.mcp = call
+	if len(set.Applicable(TargetMCP, PhaseMCPInput)) == 0 {
+		return req, nil, nil
+	}
+	out := p.evaluate(ctx, set, Request{Target: TargetMCP, Phase: PhaseMCPInput, Vars: st.vars, Texts: slotTexts(slots), Slots: slots, Draws: st.draws,
+		Calls: p.calls(ctx, st, PhaseMCPInput, nil, []unit{{mcp: call, slots: slots}})})
 	record(ctx, out, schemas.RedactionPhaseInput)
 	if out.Blocked {
 		return req, &schemas.MCPPluginShortCircuit{Error: interventionError(schemas.MCPToolExecutionRequest, out.Message, out.Code)}, nil
+	}
+	if out.Rewritten {
+		st.mcp, _ = gv1.FromMCPArgs(req.ClientName, req.GetToolName(), args) // what the tool gets
 	}
 	return req, nil, nil
 }
@@ -577,24 +910,20 @@ func (p *Plugin) PreMCPHook(ctx *schemas.BifrostContext, req *schemas.BifrostMCP
 // PostMCPHook evaluates tool results.
 func (p *Plugin) PostMCPHook(ctx *schemas.BifrostContext, resp *schemas.BifrostMCPResponse, bErr *schemas.BifrostError) (*schemas.BifrostMCPResponse, *schemas.BifrostError, error) {
 	st := stateOf(ctx)
-	if st == nil || resp == nil || p.Reg == nil {
+	if st == nil || st.mcp == nil || resp == nil || p.Reg == nil {
 		return resp, bErr, nil
 	}
 	set := p.Reg.Get()
 	if set == nil || len(set.Applicable(TargetMCP, PhaseMCPOutput)) == 0 {
 		return resp, bErr, nil
 	}
-	var texts []Text
-	if resp.ChatMessage != nil {
-		texts = append(texts, chatMessageTexts(resp.ChatMessage)...)
-	}
-	if resp.ResponsesMessage != nil {
-		texts = append(texts, responsesMessageTexts(resp.ResponsesMessage)...)
-	}
-	if len(texts) == 0 {
+	if resp.ChatMessage == nil && resp.ResponsesMessage == nil {
 		return resp, bErr, nil
 	}
-	out := set.Evaluate(Request{Target: TargetMCP, Phase: PhaseMCPOutput, Vars: st.vars, Texts: texts, Draws: st.draws})
+	call := *st.mcp
+	slots := gv1.FromMCPResult(&call, resp.ChatMessage, resp.ResponsesMessage)
+	out := p.evaluate(ctx, set, Request{Target: TargetMCP, Phase: PhaseMCPOutput, Vars: st.vars, Texts: slotTexts(slots), Slots: slots, Draws: st.draws,
+		Calls: p.calls(ctx, st, PhaseMCPOutput, nil, []unit{{mcp: &call, slots: slots}})})
 	record(ctx, out, schemas.RedactionPhaseOutput)
 	if out.Blocked {
 		return nil, interventionError(schemas.MCPToolExecutionRequest, out.Message, out.Code), nil
@@ -613,7 +942,12 @@ func (p *Plugin) callbackCall(ctx *schemas.BifrostContext) bool {
 		return false
 	}
 	headers, _ := ctx.Value(schemas.BifrostContextKeyRequestHeaders).(map[string]string)
-	_, ok := p.Callbacks.Check(headers[CallbackHeader])
+	parent, ok := p.Callbacks.Check(headers[CallbackHeader])
+	linked := strVal(ctx, schemas.BifrostContextKeyParentRequestID)
+	if ok && parent != "" && linked == "" {
+		// Logged under the request it was made for.
+		ctx.SetValue(schemas.BifrostContextKeyParentRequestID, parent)
+	}
 	return ok
 }
 
@@ -667,6 +1001,9 @@ func record(ctx *schemas.BifrostContext, out Outcome, phase schemas.RedactionPha
 	for _, d := range out.Detections {
 		schemas.AppendGuardrailDetectionOnContext(ctx, d)
 	}
+	for _, c := range out.JudgeCalls {
+		schemas.AppendGuardrailJudgeCallOnContext(ctx, c)
+	}
 	for _, i := range out.Interventions {
 		schemas.AppendGuardrailInterventionOnContext(ctx, i)
 	}
@@ -678,6 +1015,13 @@ func record(ctx *schemas.BifrostContext, out Outcome, phase schemas.RedactionPha
 	data.LiteralReplacements.MergePhase(phase, out.Literal)
 	data.ReversibleMappings.MergePhase(phase, out.Reversible)
 	schemas.SetRedactionDataOnContext(ctx, data)
+}
+
+func deref(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
 }
 
 func strVal(ctx *schemas.BifrostContext, k schemas.BifrostContextKey) string {

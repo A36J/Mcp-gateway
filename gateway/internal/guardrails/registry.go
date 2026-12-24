@@ -6,12 +6,21 @@ import (
 	"sync/atomic"
 
 	"github.com/A36J/Mcp-gateway/gateway/internal/guardrails/regex"
+	"github.com/A36J/Mcp-gateway/gateway/internal/guardrails/webhook"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/google/cel-go/cel"
 	"gorm.io/gorm"
 )
 
-// CompiledProfile is a regex profile ready to scan.
+// Profile providers.
+const (
+	ProviderRegex   = "regex"
+	ProviderWebhook = "webhook"
+)
+
+// CompiledProfile is a profile ready to run: a regex profile (Engine) or a
+// custom one (Webhook). One that no longer compiles carries only Err, so a
+// rule that fails closed still blocks.
 type CompiledProfile struct {
 	ID       uint
 	Name     string
@@ -19,6 +28,65 @@ type CompiledProfile struct {
 	Timeout  int
 	Sampling int
 	Engine   *regex.Engine
+	Webhook  *webhook.Config
+	Err      error
+}
+
+// Provider is the profile's provider name.
+func (p *CompiledProfile) Provider() string {
+	if p.Webhook != nil {
+		return ProviderWebhook
+	}
+	return ProviderRegex
+}
+
+// can reports whether the profile may block, and whether it may rewrite
+// text a stream could release piecemeal. A custom profile that transforms
+// needs the whole answer first, like one that blocks.
+func (p *CompiledProfile) can() (block, redact bool) {
+	switch {
+	case p.Webhook != nil:
+		return p.Webhook.Can(webhook.CapBlock) || p.Webhook.Can(webhook.CapTransform), p.Webhook.Can(webhook.CapRedact)
+	case p.Engine != nil:
+		return p.Engine.Can()
+	}
+	return false, false
+}
+
+func (p *CompiledProfile) scan(text string) []regex.Span {
+	if p.Engine == nil {
+		return nil
+	}
+	return p.Engine.Scan(text)
+}
+
+// CompileProfile compiles a stored profile.
+func CompileProfile(p store.GuardrailProfile) (*CompiledProfile, error) {
+	cp := &CompiledProfile{ID: p.ID, Name: p.PolicyName, Enabled: p.Enabled, Sampling: 100}
+	if p.ProviderName == ProviderWebhook {
+		var cfg webhook.Config
+		if err := json.Unmarshal([]byte(p.Config), &cfg); err != nil {
+			return nil, err
+		}
+		if err := cfg.Normalize(); err != nil {
+			return nil, err
+		}
+		cp.Webhook, cp.Timeout = &cfg, cfg.Timeout
+		return cp, nil
+	}
+	var cfg regex.Config
+	if err := json.Unmarshal([]byte(p.Config), &cfg); err != nil {
+		return nil, err
+	}
+	eng, err := regex.Compile(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.SamplingRate != nil {
+		cp.Sampling = *cfg.SamplingRate
+	}
+	cp.Engine, cp.Timeout = eng, cfg.Timeout
+	return cp, nil
 }
 
 // CompiledRule is an enabled rule with its program and profiles in order.
@@ -61,21 +129,12 @@ func (r *Registry) Reload(ctx context.Context) error {
 	}
 	byID := map[uint]*CompiledProfile{}
 	for _, p := range profs {
-		var cfg regex.Config
-		if err := json.Unmarshal([]byte(p.Config), &cfg); err != nil {
-			r.report("guardrail profile "+p.PolicyName, err)
-			continue
-		}
-		eng, err := regex.Compile(cfg)
+		cp, err := CompileProfile(p)
 		if err != nil {
 			r.report("guardrail profile "+p.PolicyName, err)
-			continue
+			cp = &CompiledProfile{ID: p.ID, Name: p.PolicyName, Enabled: p.Enabled, Sampling: 100, Err: err}
 		}
-		sampling := 100
-		if cfg.SamplingRate != nil {
-			sampling = *cfg.SamplingRate
-		}
-		byID[p.ID] = &CompiledProfile{ID: p.ID, Name: p.PolicyName, Enabled: p.Enabled, Timeout: cfg.Timeout, Sampling: sampling, Engine: eng}
+		byID[p.ID] = cp
 	}
 	var links []store.GuardrailRuleProfile
 	if err := db.Order("rule_id, position").Find(&links).Error; err != nil {

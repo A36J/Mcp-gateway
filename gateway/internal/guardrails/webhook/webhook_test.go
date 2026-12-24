@@ -18,9 +18,10 @@ func TestCall(t *testing.T) {
 	var gotSig, gotAuth string
 	var gotBody []byte
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		gotSig, gotAuth = r.Header.Get("X-Gateway-Signature"), r.Header.Get("X-Api-Key")
-		gotBody, _ = io.ReadAll(r.Body)
 		switch r.URL.Path {
+		case "/ok":
+			gotSig, gotAuth = r.Header.Get("X-Gateway-Signature"), r.Header.Get("X-Api-Key")
+			gotBody, _ = io.ReadAll(r.Body)
 		case "/slow":
 			time.Sleep(1500 * time.Millisecond)
 		case "/bad":
@@ -44,7 +45,8 @@ func TestCall(t *testing.T) {
 	text := "hello"
 	slots := map[string]gv1.Slot{"m0.p0": {Get: func() string { return text }}}
 	p := &gv1.Payload{Version: "v1", Phase: "input"}
-	cfg := &Config{URL: srv.URL + "/ok", SigningSecret: "env.GW_TEST_SIGNING", Auth: &Auth{Header: "X-Api-Key", Value: "k1"}, Timeout: 1}
+	cfg := &Config{URL: srv.URL + "/ok", SigningSecret: "env.GW_TEST_SIGNING", Auth: &Auth{Header: "X-Api-Key", Value: "k1"}, Timeout: 1,
+		Params: map[string]any{"topic": "x"}, SecretParams: map[string]string{"llm_key": "env.GW_TEST_SIGNING"}}
 	if err := cfg.Normalize(); err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +58,8 @@ func TestCall(t *testing.T) {
 		t.Errorf("signature %q auth %q", gotSig, gotAuth)
 	}
 	var echoed gv1.Payload
-	if json.Unmarshal(gotBody, &echoed) != nil || echoed.Phase != "input" {
+	if json.Unmarshal(gotBody, &echoed) != nil || echoed.Phase != "input" ||
+		echoed.Profile.Params["topic"] != "x" || echoed.Profile.Params["llm_key"] != "s3cret" {
 		t.Errorf("body: %s", gotBody)
 	}
 	for path, want := range map[string]string{"/slow": "timed out", "/bad": "invalid verdict", "/redirect": "call failed", "/500": "answered 500"} {
@@ -89,6 +92,15 @@ func TestConfigSecrets(t *testing.T) {
 	in := r
 	if err := in.Seal(&c); err != nil || in.URL != c.URL || in.SigningSecret != "literal" || in.SecretParams["api"] != "lit2" {
 		t.Errorf("seal kept: %+v %v", in, err)
+	}
+	// A changed URL must not take the stored secrets with it.
+	in = r
+	in.URL = "https://guard.local/other"
+	if err := in.Seal(&c); err == nil {
+		t.Error("kept secrets were sent along to a new URL")
+	}
+	if _, err := resolve("env.GW_TEST_NOT_SET"); err == nil {
+		t.Error("an unset variable resolved to an empty secret")
 	}
 	for _, bad := range []Config{{URL: "ftp://x"}, {URL: "https://u:p@x"}, {URL: "https://x", Capabilities: []string{"fly"}}, {URL: "vault.x"}, {URL: "https://x", Auth: &Auth{Header: "Host"}}} {
 		if err := bad.Normalize(); err == nil {

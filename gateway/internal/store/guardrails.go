@@ -3,7 +3,8 @@ package store
 import "time"
 
 // Guardrails (decision 6; research note 05): rules select requests with a
-// CEL expression and run an ordered list of regex profiles.
+// CEL expression and run an ordered list of profiles: regex, or custom code
+// behind a webhook (decision 15).
 
 // GuardrailRule is one rule (note 05 §2.1).
 type GuardrailRule struct {
@@ -33,14 +34,14 @@ type GuardrailRule struct {
 
 func (GuardrailRule) TableName() string { return "gw_guardrail_rules" }
 
-// GuardrailProfile is a configured guardrail provider instance; only
-// "regex" exists.
+// GuardrailProfile is a configured guardrail: provider "regex" or
+// "webhook" (custom code).
 type GuardrailProfile struct {
 	ID           uint    `gorm:"primaryKey;autoIncrement"`
 	ProviderName string  `gorm:"type:varchar(32);not null;uniqueIndex:idx_gw_gp_name,priority:1"`
 	PolicyName   string  `gorm:"type:varchar(255);not null;uniqueIndex:idx_gw_gp_name,priority:2"`
 	Enabled      bool    `gorm:"not null;default:true"`
-	Config       string  `gorm:"type:text;not null"` // JSON (regex.Config)
+	Config       string  `gorm:"type:text;not null"` // JSON (regex.Config or webhook.Config, whose literal secrets are encrypted)
 	CreatedBy    *string `gorm:"type:varchar(64)"`
 	CreatedAt    time.Time
 	UpdatedAt    time.Time

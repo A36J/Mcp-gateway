@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/A36J/Mcp-gateway/gateway/internal/guardrails"
 	"github.com/A36J/Mcp-gateway/gateway/internal/guardrails/gv1"
 	"github.com/A36J/Mcp-gateway/gateway/internal/guardrails/webhook"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
@@ -18,7 +19,7 @@ import (
 // same RBAC and visibility as regex profiles. Secrets never leave the
 // server: responses and audit records carry the redacted config.
 
-const providerWebhook = "webhook"
+const providerWebhook = guardrails.ProviderWebhook
 
 type webhookInput struct {
 	ID      uint            `json:"id"`
@@ -197,22 +198,8 @@ func (h *Handler) testWebhook(ctx *fasthttp.RequestCtx, _ *Principal, _ []string
 		validationError(ctx, "config", err.Error())
 		return
 	}
-	params, err := cfg.ResolvedParams()
-	if err != nil {
-		validationError(ctx, "config", err.Error())
-		return
-	}
-	phase := in.Phase
-	if phase == "" {
-		phase = "input"
-	}
-	text := in.Text
-	slots := map[string]gv1.Slot{"m0.p0": {Get: func() string { return text }, Set: func(s string) { text = s }}}
-	p := &gv1.Payload{Version: gv1.Version, Phase: phase, RequestID: "test-" + strconv.FormatInt(time.Now().UnixNano(), 36),
-		Profile: gv1.ProfileRef{ID: in.ID, Params: params}, Mode: "enforce", Headers: map[string]string{},
-		Identity: gv1.Identity{TeamIDs: []string{}, BusinessUnitIDs: []string{}},
-		LLM: &gv1.LLM{Provider: "test", Model: "test", RequestType: "chat_completion", Params: map[string]any{}, System: []gv1.Part{}, Tools: []gv1.Tool{},
-			Messages: []gv1.Message{{Index: 0, Role: "user", Parts: []gv1.Part{{Path: "m0.p0", Type: "text", Text: &in.Text}}}}}}
+	p, slots := guardrails.SamplePayload(in.Phase, &in.Text)
+	p.Profile = gv1.ProfileRef{ID: in.ID}
 	v, took, err := webhook.NewClient().Call(context.Background(), &cfg, p, slots)
 	if err != nil {
 		writeJSON(ctx, fasthttp.StatusOK, map[string]any{"ok": false, "error": err.Error(), "latency_ms": took.Milliseconds()})

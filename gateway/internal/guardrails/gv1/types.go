@@ -48,10 +48,13 @@ type ProfileRef struct {
 // Identity is who the request is from.
 type Identity struct {
 	UserID            string   `json:"user_id,omitempty"`
+	UserName          string   `json:"user_name,omitempty"`
 	VirtualKeyID      string   `json:"virtual_key_id,omitempty"`
+	VirtualKeyName    string   `json:"virtual_key_name,omitempty"`
 	TeamIDs           []string `json:"team_ids"`
 	BusinessUnitIDs   []string `json:"business_unit_ids"`
 	CustomerID        string   `json:"customer_id,omitempty"`
+	CustomerName      string   `json:"customer_name,omitempty"`
 	RoleID            string   `json:"role_id,omitempty"`
 	TeamNames         []string `json:"team_names,omitempty"`
 	BusinessUnitNames []string `json:"business_unit_names,omitempty"`

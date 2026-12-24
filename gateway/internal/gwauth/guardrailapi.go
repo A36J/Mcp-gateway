@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -11,13 +12,14 @@ import (
 	"github.com/A36J/Mcp-gateway/gateway/internal/dac"
 	"github.com/A36J/Mcp-gateway/gateway/internal/guardrails"
 	"github.com/A36J/Mcp-gateway/gateway/internal/guardrails/regex"
+	"github.com/A36J/Mcp-gateway/gateway/internal/guardrails/webhook"
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	"github.com/valyala/fasthttp"
 	"gorm.io/gorm"
 )
 
-// The guardrail API (research note 05 §2.4, §3.5). Rules and regex
+// The guardrail API (research note 05 §2.4, §3.5). Rules and
 // profiles are a shared library: unowned rows are visible to everyone with
 // View, owned rows follow the caller's GuardrailsConfig scope (§6).
 // Enforcement always runs every enabled rule.
@@ -40,6 +42,12 @@ func (h *Handler) guardrailRoutes(r func(method, path string, fn adminRoute) gwR
 		r("DELETE", "/api/guardrails/regex", h.deleteRegex),
 		r("POST", "/api/guardrails/regex/test", h.testRegex),
 		r("GET", "/api/guardrails/regex/catalogue", h.regexCatalogue),
+		r("GET", "/api/guardrails/webhook", h.listWebhook),
+		r("POST", "/api/guardrails/webhook", h.createWebhook),
+		r("PUT", "/api/guardrails/webhook", h.updateWebhook),
+		r("DELETE", "/api/guardrails/webhook", h.deleteWebhook),
+		r("POST", "/api/guardrails/webhook/test", h.testWebhook),
+		r("GET", "/api/guardrails/webhook/schema", h.webhookSchema),
 	}
 }
 
@@ -78,12 +86,17 @@ func (h *Handler) reloadGuardrails() {
 	}
 }
 
-func (h *Handler) ruleProfiles(id uint) []uint {
-	var links []store.GuardrailRuleProfile
-	h.db().Where("rule_id = ?", id).Order("position").Find(&links)
-	out := []uint{}
+// ruleProfiles lists a rule's profiles in order, as "<provider>:<id>".
+func (h *Handler) ruleProfiles(id uint) []string {
+	var links []struct {
+		ProfileID    uint
+		ProviderName string
+	}
+	h.db().Table("gw_guardrail_rule_profiles AS l").Joins("JOIN gw_guardrail_profiles AS p ON p.id = l.profile_id").
+		Where("l.rule_id = ?", id).Order("l.position").Select("l.profile_id, p.provider_name").Scan(&links)
+	out := []string{}
 	for _, l := range links {
-		out = append(out, l.ProfileID)
+		out = append(out, l.ProviderName+":"+strconv.Itoa(int(l.ProfileID)))
 	}
 	return out
 }
@@ -267,7 +280,10 @@ func (h *Handler) regexProfiles(ctx *fasthttp.RequestCtx) []map[string]any {
 }
 
 func (h *Handler) listProvidersGR(ctx *fasthttp.RequestCtx, _ *Principal, _ []string) {
-	writeJSON(ctx, fasthttp.StatusOK, []map[string]any{{"name": "regex", "configs": h.regexProfiles(ctx)}})
+	writeJSON(ctx, fasthttp.StatusOK, []map[string]any{
+		{"name": guardrails.ProviderRegex, "configs": h.regexProfiles(ctx)},
+		{"name": guardrails.ProviderWebhook, "configs": h.webhookProfiles(ctx)},
+	})
 }
 
 func (h *Handler) listRegex(ctx *fasthttp.RequestCtx, _ *Principal, _ []string) {
@@ -466,27 +482,77 @@ func (h *Handler) testRule(ctx *fasthttp.RequestCtx, _ *Principal, _ []string) {
 		res["celError"] = evalErr.Error()
 	}
 	if matched {
-		var cfgs []regex.Config
-		for _, id := range ids {
-			var p store.GuardrailProfile
-			if guardVisible(ctx, h.db().Model(&store.GuardrailProfile{})).Where("id = ?", id).Take(&p).Error != nil || !p.Enabled {
-				continue
-			}
-			var c regex.Config
-			if json.Unmarshal([]byte(p.Config), &c) == nil {
-				cfgs = append(cfgs, c)
-			}
-		}
-		dets, redacted, verdict := scanText(cfgs, in.Sample.Text, in.Rule.ProfileExecutionMode == "chained")
-		res["detections"] = dets
-		if verdict != "" {
-			res["verdict"] = map[string]string{regex.ActionBlock: "block", regex.ActionRedact: "redact", regex.ActionDetect: "detect"}[verdict]
-		}
-		if verdict == regex.ActionRedact {
-			res["redacted"] = redacted
-		}
+		h.runRuleTest(ctx, in.Rule, ids, in.Sample.Phase, in.Sample.Text, res)
 	}
 	writeJSON(ctx, fasthttp.StatusOK, res)
+}
+
+// runRuleTest runs a rule's profiles over a sample text: the regex ones
+// for their findings, then the whole rule (custom profiles included) as a
+// request would.
+func (h *Handler) runRuleTest(ctx *fasthttp.RequestCtx, rule guardrails.Rule, ids []uint, phase, text string, res map[string]any) {
+	var cfgs []regex.Config
+	cr := &guardrails.CompiledRule{}
+	rule.SamplingRate = nil // a test always runs
+	custom := false
+	for _, id := range ids {
+		var p store.GuardrailProfile
+		if guardVisible(ctx, h.db().Model(&store.GuardrailProfile{})).Where("id = ?", id).Take(&p).Error != nil || !p.Enabled {
+			continue
+		}
+		cp, err := guardrails.CompileProfile(p)
+		if err != nil {
+			continue
+		}
+		cp.Sampling = 100
+		cr.Profiles = append(cr.Profiles, cp)
+		custom = custom || cp.Webhook != nil
+		var c regex.Config
+		if cp.Webhook == nil && json.Unmarshal([]byte(p.Config), &c) == nil {
+			cfgs = append(cfgs, c)
+		}
+	}
+	dets, redacted, verdict := scanText(cfgs, text, rule.ProfileExecutionMode == "chained")
+	res["detections"] = dets
+	if verdict != "" {
+		res["verdict"] = map[string]string{regex.ActionBlock: "block", regex.ActionRedact: "redact", regex.ActionDetect: "detect"}[verdict]
+	}
+	if verdict == regex.ActionRedact {
+		res["redacted"] = redacted
+	}
+	if !custom || verdict == regex.ActionBlock {
+		return
+	}
+	rate := 100
+	rule.SamplingRate = &rate
+	rule.ToRow(&cr.Row)
+	cr.Row.ID, cr.Row.OutputMode = rule.ID, "enforce"
+	out := guardrails.TestRule(context.Background(), webhook.NewClient(), cr, phase, &text)
+	views := dets
+	action := ""
+	for _, d := range out.Detections {
+		if d.GuardrailProvider != guardrails.ProviderWebhook {
+			continue
+		}
+		if len(d.Assessments) == 1 && d.Assessments[0] == "GUARDRAIL_UNAVAILABLE" {
+			res["error"] = fmt.Sprintf("%s: %s", d.GuardrailName, d.Reason)
+			continue
+		}
+		action = d.Action
+		for _, t := range d.Assessments {
+			views = append(views, detectionView{EntityType: t, Action: d.Action})
+		}
+	}
+	res["detections"] = views
+	switch {
+	case out.Blocked:
+		res["verdict"], res["reason"] = "block", out.Message
+		delete(res, "redacted")
+	case out.Rewritten:
+		res["verdict"], res["redacted"] = "redact", text
+	case verdict == "" && action != "":
+		res["verdict"] = "detect"
+	}
 }
 
 func (h *Handler) regexCatalogue(ctx *fasthttp.RequestCtx, _ *Principal, _ []string) {

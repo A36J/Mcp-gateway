@@ -82,7 +82,7 @@ func texts(ps []part, out map[string]string) {
 
 func evaluate(p payload, blocked []string) verdict {
 	all := map[string]string{}
-	if p.LLM != nil {
+	if p.LLM != nil && p.Response == nil { // behind an answer it is only context
 		texts(p.LLM.System, all)
 		for _, m := range p.LLM.Messages {
 			texts(m.Parts, all)

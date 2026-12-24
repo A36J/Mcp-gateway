@@ -163,7 +163,13 @@ func seal(v string) (string, error) {
 func resolve(v string) (string, error) {
 	switch {
 	case strings.HasPrefix(v, "env."):
-		return os.Getenv(strings.TrimPrefix(v, "env.")), nil
+		name := strings.TrimPrefix(v, "env.")
+		val, ok := os.LookupEnv(name)
+		if !ok || val == "" {
+			// Never sign or authenticate with an empty secret.
+			return "", fmt.Errorf("environment variable %s is not set", name)
+		}
+		return val, nil
 	case strings.HasPrefix(v, prefixSealed):
 		return encrypt.Decrypt(strings.TrimPrefix(v, prefixSealed))
 	}
@@ -184,6 +190,11 @@ func (c *Config) Seal(prev *Config) error {
 	var p Config
 	if prev != nil {
 		p = *prev
+	}
+	// Kept secrets stay with the URL they were entered for: otherwise an
+	// editor could have them sent to another service without knowing them.
+	if prev != nil && c.URL != Redacted && !sameSecret(c.URL, p.URL) && c.keepsSecrets() {
+		return errors.New("the url changed: enter the signing secret, auth value and secret params again")
 	}
 	c.URL = keep(c.URL, p.URL)
 	c.SigningSecret = keep(c.SigningSecret, p.SigningSecret)
@@ -218,6 +229,30 @@ func (c *Config) Seal(prev *Config) error {
 		}
 	}
 	return nil
+}
+
+// sameSecret reports whether a new value equals the stored one.
+func sameSecret(in, stored string) bool {
+	if in == stored {
+		return true
+	}
+	if !strings.HasPrefix(stored, prefixSealed) {
+		return false
+	}
+	v, err := resolve(stored)
+	return err == nil && v == in
+}
+
+func (c *Config) keepsSecrets() bool {
+	if c.SigningSecret == Redacted || (c.Auth != nil && c.Auth.Value == Redacted) {
+		return true
+	}
+	for _, v := range c.SecretParams {
+		if v == Redacted {
+			return true
+		}
+	}
+	return false
 }
 
 func redact(v string) string {
@@ -336,13 +371,13 @@ func (e *Error) Error() string { return "custom guardrail: " + e.Reason }
 
 func callErr(format string, a ...any) error { return &Error{Reason: fmt.Sprintf(format, a...)} }
 
-// Call sends the payload and returns the service's verdict, validated
+// Call sends the payload, with the profile's params, and returns the service's verdict, validated
 // against the payload's slots, and how long the call took.
 func (c *Client) Call(ctx context.Context, cfg *Config, p *gv1.Payload, slots map[string]gv1.Slot) (*gv1.Verdict, time.Duration, error) {
 	start := time.Now()
 	raw, err := resolve(cfg.URL)
 	if err != nil || raw == "" {
-		return nil, 0, callErr("the url can't be resolved")
+		return nil, 0, callErr("the url can't be resolved (is its environment variable set?)")
 	}
 	u, err := url.Parse(raw)
 	if err != nil || checkURL(raw) != nil {
@@ -355,7 +390,13 @@ func (c *Client) Call(ctx context.Context, cfg *Config, p *gv1.Payload, slots ma
 	if !hostAllowed(u, allowed) {
 		return nil, 0, callErr("host %s is not in %s", u.Host, EnvAllowedHosts)
 	}
-	body, err := json.Marshal(p)
+	params, err := cfg.ResolvedParams()
+	if err != nil {
+		return nil, 0, callErr("%v", err)
+	}
+	pl := *p
+	pl.Profile.Params = params
+	body, err := json.Marshal(pl)
 	if err != nil {
 		return nil, 0, callErr("payload: %v", err)
 	}
@@ -381,14 +422,14 @@ func (c *Client) Call(ctx context.Context, cfg *Config, p *gv1.Payload, slots ma
 	if cfg.SigningSecret != "" {
 		secret, err := resolve(cfg.SigningSecret)
 		if err != nil {
-			return nil, 0, callErr("signing secret can't be resolved")
+			return nil, 0, callErr("the signing secret can't be resolved: %v", err)
 		}
 		req.Header.Set("X-Gateway-Signature", Sign(secret, now(), body))
 	}
 	if cfg.Auth != nil {
 		v, err := resolve(cfg.Auth.Value)
 		if err != nil {
-			return nil, 0, callErr("auth value can't be resolved")
+			return nil, 0, callErr("the auth value can't be resolved: %v", err)
 		}
 		req.Header.Set(cfg.Auth.Header, v)
 	}
@@ -419,7 +460,7 @@ func (c *Client) Call(ctx context.Context, cfg *Config, p *gv1.Payload, slots ma
 	if err := json.Unmarshal(data, &v); err != nil {
 		return nil, took, callErr("the verdict is not valid JSON")
 	}
-	if err := v.Validate(slots); err != nil {
+	if err := v.Check(p, slots); err != nil {
 		return nil, took, callErr("invalid verdict: %v", err)
 	}
 	return &v, took, nil

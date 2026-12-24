@@ -79,3 +79,10 @@ func (c *Callbacks) Check(tok string) (parent string, ok bool) {
 	}
 	return g.parent, true
 }
+
+// Revoke ends a token: its guardrail call is over.
+func (c *Callbacks) Revoke(tok string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.live, tok)
+}

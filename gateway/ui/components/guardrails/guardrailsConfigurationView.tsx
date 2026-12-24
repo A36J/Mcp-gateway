@@ -14,7 +14,14 @@ import { Link } from "@tanstack/react-router";
 import { Plus, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "sonner";
-import type { RegexProfile } from "./guardrailsProviderView";
+
+// A profile a rule can run, whatever its provider.
+interface ProfileChoice {
+	ref: string;
+	name: string;
+	enabled: boolean;
+	custom: boolean;
+}
 
 interface Rule {
 	id?: number;
@@ -27,6 +34,7 @@ interface Rule {
 	samplingRate: number;
 	outputMode: string;
 	profileExecutionMode: string;
+	failClosed: boolean;
 	selectedGuardrailProfiles: string[];
 	updatedAt?: string;
 }
@@ -36,6 +44,8 @@ interface TestResult {
 	verdict: string | { [k: string]: string };
 	detections: { entity_type: string; action: string }[];
 	redacted?: string;
+	reason?: string;
+	error?: string;
 }
 
 const emptyRule = (): Rule => ({
@@ -48,6 +58,7 @@ const emptyRule = (): Rule => ({
 	samplingRate: 100,
 	outputMode: "enforce",
 	profileExecutionMode: "independent",
+	failClosed: false,
 	selectedGuardrailProfiles: [],
 });
 
@@ -71,7 +82,7 @@ export default function GuardrailsConfigurationView() {
 	const canUpdate = updateRules || updateConfig;
 	const canDelete = deleteRules || deleteConfig;
 	const [rules, setRules] = useState<Rule[]>([]);
-	const [profiles, setProfiles] = useState<RegexProfile[]>([]);
+	const [profiles, setProfiles] = useState<ProfileChoice[]>([]);
 	const [loading, setLoading] = useState(true);
 	const [draft, setDraft] = useState<Rule | null>(null);
 	const [saving, setSaving] = useState(false);
@@ -84,8 +95,14 @@ export default function GuardrailsConfigurationView() {
 			.then((r) => setRules(r?.rules ?? []))
 			.catch((e) => toast.error(e.message))
 			.finally(() => setLoading(false));
-		gwApi<RegexProfile[]>("GET", "/guardrails/regex")
-			.then((p) => setProfiles(p ?? []))
+		gwApi<{ name: string; configs: { id: number; name: string; enabled: boolean }[] }[]>("GET", "/guardrails")
+			.then((ps) =>
+				setProfiles(
+					(ps ?? []).flatMap((p) =>
+						p.configs.map((c) => ({ ref: `${p.name}:${c.id}`, name: c.name, enabled: c.enabled, custom: p.name === "webhook" })),
+					),
+				),
+			)
 			.catch(() => setProfiles([]));
 	}, []);
 	useEffect(() => {
@@ -96,10 +113,7 @@ export default function GuardrailsConfigurationView() {
 		return <div className="text-muted-foreground p-8 text-sm">You don't have permission to view guardrail rules.</div>;
 	}
 
-	const profileName = (ref: string) => {
-		const id = Number(ref.replace(/^regex:/, ""));
-		return profiles.find((p) => p.id === id)?.name ?? ref;
-	};
+	const profileName = (ref: string) => profiles.find((p) => p.ref === ref)?.name ?? ref;
 
 	const save = async () => {
 		if (!draft) return;
@@ -146,7 +160,12 @@ export default function GuardrailsConfigurationView() {
 			return;
 		}
 		try {
-			setResult(await gwApi("POST", "/guardrails/rules/test", { rule: draft, sample: { target: draft.target, phase: sample.phase, metadata, text: sample.text } }));
+			setResult(
+				await gwApi("POST", "/guardrails/rules/test", {
+					rule: draft,
+					sample: { target: draft.target, phase: sample.phase, metadata, text: sample.text },
+				}),
+			);
 		} catch (e) {
 			toast.error((e as Error).message);
 		}
@@ -277,7 +296,11 @@ export default function GuardrailsConfigurationView() {
 									<Checkbox checked={draft.enabled} onCheckedChange={(v) => setDraft({ ...draft, enabled: v === true })} /> Enabled
 								</label>
 							</div>
-							<Input placeholder="Description" value={draft.description} onChange={(e) => setDraft({ ...draft, description: e.target.value })} />
+							<Input
+								placeholder="Description"
+								value={draft.description}
+								onChange={(e) => setDraft({ ...draft, description: e.target.value })}
+							/>
 							<div className="grid grid-cols-3 gap-3">
 								<div className="space-y-1">
 									<span className="text-sm font-medium">Target</span>
@@ -346,7 +369,10 @@ export default function GuardrailsConfigurationView() {
 								</div>
 								<div className="space-y-1">
 									<span className="text-sm font-medium">Profiles run</span>
-									<Select value={draft.profileExecutionMode || "independent"} onValueChange={(v) => setDraft({ ...draft, profileExecutionMode: v })}>
+									<Select
+										value={draft.profileExecutionMode || "independent"}
+										onValueChange={(v) => setDraft({ ...draft, profileExecutionMode: v })}
+									>
 										<SelectTrigger>
 											<SelectValue />
 										</SelectTrigger>
@@ -357,22 +383,37 @@ export default function GuardrailsConfigurationView() {
 									</Select>
 								</div>
 							</div>
+							<label className="flex items-start gap-2 text-sm">
+								<Checkbox
+									className="mt-0.5"
+									checked={draft.failClosed}
+									onCheckedChange={(v) => setDraft({ ...draft, failClosed: v === true })}
+								/>
+								<span>
+									Block when a check can't run
+									<span className="text-muted-foreground block text-xs">
+										Otherwise a request passes when a custom guardrail is down or too slow, or the condition can't be evaluated.
+									</span>
+								</span>
+							</label>
 							<div className="space-y-2">
 								<span className="text-sm font-medium">Profiles</span>
 								{profiles.length === 0 ? (
 									<p className="text-muted-foreground text-sm">No profiles yet: create one under Providers first.</p>
 								) : (
 									<div className="grid grid-cols-2 gap-2">
-										{profiles.map((p) => {
-											const ref = `regex:${p.id}`;
-											return (
-												<label key={p.id} className="flex items-center gap-2 text-sm">
-													<Checkbox checked={draft.selectedGuardrailProfiles.includes(ref)} onCheckedChange={() => toggleProfile(ref)} />
-													{p.name}
-													{!p.enabled && <span className="text-muted-foreground text-xs">(disabled)</span>}
-												</label>
-											);
-										})}
+										{profiles.map((p) => (
+											<label key={p.ref} className="flex items-center gap-2 text-sm">
+												<Checkbox checked={draft.selectedGuardrailProfiles.includes(p.ref)} onCheckedChange={() => toggleProfile(p.ref)} />
+												{p.name}
+												{p.custom && (
+													<Badge variant="outline" className="font-normal">
+														custom
+													</Badge>
+												)}
+												{!p.enabled && <span className="text-muted-foreground text-xs">(disabled)</span>}
+											</label>
+										))}
 									</div>
 								)}
 							</div>
@@ -396,7 +437,12 @@ export default function GuardrailsConfigurationView() {
 										onChange={(e) => setSample({ ...sample, metadata: e.target.value })}
 									/>
 								</div>
-								<Textarea rows={3} placeholder="Sample text" value={sample.text} onChange={(e) => setSample({ ...sample, text: e.target.value })} />
+								<Textarea
+									rows={3}
+									placeholder="Sample text"
+									value={sample.text}
+									onChange={(e) => setSample({ ...sample, text: e.target.value })}
+								/>
 								<Button variant="outline" size="sm" onClick={test}>
 									Test
 								</Button>
@@ -412,8 +458,12 @@ export default function GuardrailsConfigurationView() {
 													Verdict: <Badge variant={result.verdict === "block" ? "destructive" : "outline"}>{String(result.verdict)}</Badge>
 												</p>
 												{result.detections.length > 0 && (
-													<p className="text-muted-foreground">Matched: {[...new Set(result.detections.map((d) => d.entity_type))].join(", ")}</p>
+													<p className="text-muted-foreground">
+														Matched: {[...new Set(result.detections.map((d) => d.entity_type))].join(", ")}
+													</p>
 												)}
+												{result.reason && <p className="text-muted-foreground">{result.reason}</p>}
+												{result.error && <p className="text-destructive">{result.error}</p>}
 												{result.redacted && <pre className="bg-muted rounded p-2 text-xs whitespace-pre-wrap">{result.redacted}</pre>}
 											</>
 										)}
