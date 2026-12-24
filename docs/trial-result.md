@@ -63,3 +63,24 @@ The gateway's setting `mcp_disable_auto_tool_inject` turns this off. Tried with
 a direct request: the second name was gone and `/mcp` still listed the tool. The
 trial runs with the gateway's default, and has no test for this problem: which
 way to fix it is a decision for the gateway.
+
+## After a refused prompt, every later prompt in the same Pi conversation is refused
+
+Seen on Linux by hand with the real gateway. It has no test.
+
+Expected: the gateway refuses the prompt that breaks a rule, and the next prompt works.
+
+What happens: the refused prompt stays in the conversation. Pi sends the whole
+conversation each time, so the gateway finds the same text again and refuses
+"hello" as well. `/new` starts a conversation that works.
+
+## Omnigent's chat screen breaks when it can't download a file from openaipublic.blob.core.windows.net
+
+Seen on Linux by hand, on a computer that blocks this address. It has no test.
+
+After a refused prompt, the chat screen counts tokens itself
+(`omnigent/repl/_repl.py`, `_update_context_ring_estimate`). The library it uses,
+`tiktoken`, first downloads a word list from that address. If it can't, a Python error
+fills the screen with "Press ENTER to continue...". The conversation goes on after that.
+This is also a connection to somewhere other than the gateway, although not a model
+or MCP request.

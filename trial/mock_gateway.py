@@ -5,6 +5,7 @@ The model reacts to keywords in the last message:
 - ``BLOCKME``: refuse the request, as a gateway guardrail would.
 - ``USE_ECHO``: call the MCP ``echo`` tool.
 - ``USE_SHELL <command>``: call the shell tool with that command.
+- ``USE_EDIT <file>``: call the edit tool to replace ``before`` with ``after``.
 - ``HANG``: never answer.
 
 ``refuse_key`` refuses every request's key, and ``tool_error`` makes the MCP tool
@@ -211,4 +212,9 @@ def _tool_call(text: str, tools: list[dict]) -> tuple[str, dict] | None:
         command = text.split("USE_SHELL ", 1)[1].splitlines()[0]
         name = next((name for name in names if name in SHELL_TOOLS), None)
         return (name, {"command": command}) if name else None
+    if "USE_EDIT " in text:
+        # The first word: Omnigent's prompt adds the name of an attached file.
+        path = text.split("USE_EDIT ", 1)[1].split()[0]
+        arguments = {"path": path, "oldText": "before", "newText": "after"}
+        return ("sys_os_edit", arguments) if "sys_os_edit" in names else None
     return None

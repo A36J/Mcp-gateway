@@ -70,3 +70,12 @@ def test_guardrail_refusal(gateway, home):
 
     assert result.exit_code != 0
     assert "blocked by profile test" in result.output
+
+
+def test_file_edit(gateway, home):
+    notes = home / "notes.txt"  # The turn's workspace is the home folder.
+    notes.write_text("before", encoding="utf-8")
+
+    result = run_turn("USE_EDIT notes.txt", gateway_url=gateway.url, key=KEY, home=home)
+
+    assert notes.read_text(encoding="utf-8") == "after", result.output

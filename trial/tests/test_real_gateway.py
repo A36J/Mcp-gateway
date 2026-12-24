@@ -12,9 +12,11 @@ from contextlib import suppress
 from pathlib import Path
 from socketserver import BaseRequestHandler, ThreadingTCPServer
 
+import httpx
 import pytest
 
-from trial.mock_gateway import MockGateway
+from trial.by_hand import describe
+from trial.mock_gateway import MODEL, MockGateway
 from trial.real_gateway import BLOCKED, PERSON_EMAIL, RealGateway
 from trial.runner import run_turn
 
@@ -83,6 +85,35 @@ def test_only_allowed_mcp_tools(gateway, upstream, home):
         # gateway__ is Omnigent's prefix: this is the tool as Pi was offered it.
         assert "gateway__tools-echo" in names
         assert not [name for name in names if "reverse" in name]
+
+
+def test_subscription_key_uses_only_own_login(gateway, upstream):
+    """The two requests as Claude Code sends them, signed in and not signed in."""
+    headers = {
+        "User-Agent": "claude-cli/2.1.358 (external, cli)",
+        "anthropic-version": "2023-06-01",
+        "x-bf-vk": gateway.create_key("subscription"),
+    }
+    login = {"Authorization": "Bearer sk-ant-oat01-fake"}
+
+    def ask(text: str, **more: str) -> httpx.Response:
+        body = {"model": MODEL, "max_tokens": 9, "stream": True}
+        body["messages"] = [{"role": "user", "content": text}]
+        url = f"{gateway.url}/anthropic/v1/messages"
+        return httpx.post(url, headers=headers | more, json=body, trust_env=False)
+
+    assert "only works together with your own" in ask("hello").text
+    assert "Blocked by guardrail" in ask(BLOCKED, **login).text
+    assert ask("hello", **login).status_code == 200
+
+    # Only the last one reached the provider, with the login and no key of the gateway's.
+    [request] = [r for r in upstream.requests if r.path == "/anthropic/v1/messages"]
+    assert request.headers["authorization"] == login["Authorization"]
+    assert "x-api-key" not in request.headers
+    lines = [describe(entry) for entry in wait_for_log(gateway, 3)]
+    assert lines[0].endswith("error: the app shows the reason")
+    assert lines[1].endswith("BLOCKED before it reached the provider")
+    assert lines[2].endswith("paid with the person's own login")
 
 
 def wait_for_log(gateway: RealGateway, count: int) -> list[dict]:

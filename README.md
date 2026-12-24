@@ -18,3 +18,7 @@ pytest trial -v
 
 The tests in `test_real_gateway.py` are skipped unless `GATEWAY_BIN` is the path of a gateway program.
 Build one in a checkout of the gateway's branch `claude/gateway-fork` with `gateway/scripts/build.sh`.
+
+## Try it by hand
+
+`docs/windows-checklist.md` is the checklist for a real Windows 11 computer. It uses `trial/by_hand.py`.

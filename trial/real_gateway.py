@@ -26,6 +26,15 @@ ADMIN_EMAIL = "admin@trial.test"
 PERSON_EMAIL = "person@trial.test"
 MCP_SERVER = "tools"  # The gateway puts it before each tool's name: tools-echo.
 BLOCKED = "SECRET-123"
+# By name, not "*": that means every model in the gateway's catalogue, which is
+# empty here. Claude Code asks for several models, whichever one is picked.
+ALLOWED_MODELS = [
+    MODEL,
+    "claude-fable-5-2",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+    "claude-haiku-5-5",
+]
 START_TIMEOUT = 60
 # All the gateway gets from the shell: what a program needs to run. It sets up
 # every provider whose key it finds there, and would send real keys out.
@@ -44,12 +53,26 @@ def gateway_environment(environ: Mapping[str, str], password: str) -> dict[str, 
 class RealGateway:
     """Serve the gateway on 127.0.0.1 for the duration of a ``with`` block.
 
-    ``upstream`` must be serving already. ``data`` is an empty folder.
+    ``upstream`` must be serving already. ``data`` is an empty folder. With
+    ``anthropic=True`` models are answered by Anthropic itself instead of
+    ``upstream``, paid with ``provider_key``; an empty one leaves only a person's
+    own subscription to pay.
     """
 
-    def __init__(self, binary: Path, data: Path, upstream: MockGateway) -> None:
-        self.url = f"http://127.0.0.1:{_free_port()}"
+    def __init__(
+        self,
+        binary: Path,
+        data: Path,
+        upstream: MockGateway,
+        port: int = 0,
+        anthropic: bool = False,
+        provider_key: str = "sk-upstream-test",
+    ) -> None:
+        self.url = f"http://127.0.0.1:{port or _free_port()}"
         self.key = ""  # Set once the person is set up.
+        self._anthropic = anthropic
+        self._provider_key = provider_key
+        self._token = ""  # The person's sign-in.
         self._binary = binary
         self._data = data
         self._upstream = upstream
@@ -92,6 +115,17 @@ class RealGateway:
         tools = self._call("GET", "/api/mcp-logs?limit=100")["logs"]
         return sorted(models + tools, key=lambda entry: entry["timestamp"])
 
+    def create_key(self, kind: str) -> str:
+        """A new key of the person's own: ``gateway``, or ``subscription`` to use
+        beside their own Claude login."""
+        answer = httpx.post(
+            f"{self.url}/api/governance/users/me/client-keys",
+            headers={"Authorization": f"Bearer {self._token}"},
+            json={"name": f"Trial computer, {kind}", "kind": kind},
+            trust_env=False,
+        )
+        return _checked(answer)["client_key"]["value"]
+
     def _start_process(self) -> None:
         # By default the gateway downloads model prices. The trial needs none.
         prices = self._data / "prices.json"
@@ -133,10 +167,14 @@ class RealGateway:
         self._add_person()
 
     def _add_upstream(self) -> None:
-        network = {"base_url": f"{self._upstream.url}/anthropic"}
-        self._call("POST", "/api/providers", {"provider": "anthropic", "network_config": network})
-        key = {"name": "stand-in", "value": "sk-upstream-test", "models": ["*"], "weight": 1}
-        self._call("POST", "/api/providers/anthropic/keys", key)
+        provider: dict = {"provider": "anthropic"}
+        if not self._anthropic:
+            provider["network_config"] = {"base_url": f"{self._upstream.url}/anthropic"}
+        self._call("POST", "/api/providers", provider)
+        if self._provider_key:
+            key = {"name": "provider key", "value": self._provider_key}
+            key |= {"models": ["*"], "weight": 1}
+            self._call("POST", "/api/providers/anthropic/keys", key)
         server = {
             "name": MCP_SERVER,
             "connection_type": "http",
@@ -171,7 +209,7 @@ class RealGateway:
         provider_id = self._call("POST", "/api/gw/identity-providers", provider)["id"]
         profile = {
             "name": "trial",
-            "provider_configs": [{"provider_name": "anthropic", "allowed_models": [MODEL]}],
+            "provider_configs": [{"provider_name": "anthropic", "allowed_models": ALLOWED_MODELS}],
             "mcp_configs": [{"mcp_client_id": MCP_SERVER, "tools_to_execute": ["echo"]}],
         }
         self._call("POST", "/api/governance/access-profiles", profile)
@@ -184,14 +222,8 @@ class RealGateway:
         self._call("PUT", f"/api/gw/identity-providers/{provider_id}/rules", {"rules": rules})
 
         # From here on the person acts, as the desktop app does for them.
-        token = self._identity_provider.sign_in(PERSON_EMAIL)
-        answer = httpx.post(
-            f"{self.url}/api/governance/users/me/client-keys",
-            headers={"Authorization": f"Bearer {token}"},
-            json={"name": "Trial computer"},
-            trust_env=False,
-        )
-        self.key = _checked(answer)["client_key"]["value"]
+        self._token = self._identity_provider.sign_in(PERSON_EMAIL)
+        self.key = self.create_key("gateway")
 
     def _call(self, method: str, path: str, body: dict | None = None) -> Any:
         return _checked(self._admin.request(method, path, json=body))
