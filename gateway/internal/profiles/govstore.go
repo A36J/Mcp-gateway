@@ -26,6 +26,10 @@ type Store struct {
 	Index *Index
 	// OrgOf is the caller's teams, business units and customers.
 	OrgOf func(ctx context.Context, userID string) dac.Org
+	// StampOwner records the person a managed key belongs to on the
+	// request, so logs, guardrails and data access know who it is, as for a
+	// request made with their identity token.
+	StampOwner func(ctx *schemas.BifrostContext, o Owner)
 	// Intersect reports entity_access_profile_mode = intersect.
 	Intersect func() bool
 	Now       func() time.Time
@@ -91,6 +95,14 @@ func (s *Store) ResolvePermits(ctx *schemas.BifrostContext) ([]schemas.Permit, g
 		}
 		st.vk = vk
 		if owner := snap.VKUser[vk.ID]; owner != "" {
+			who := snap.Owners[owner]
+			if who.ID != "" && s.StampOwner != nil {
+				s.StampOwner(ctx, who)
+			}
+			if !who.Active {
+				// A disabled or deleted person's keys stop with them.
+				return []schemas.Permit{noPermit()}, levelMode, nil, ""
+			}
 			// A user's managed key: their copies plus their groups'.
 			st.groups = s.userGroups(ctx, snap, owner)
 			// A key in gw_virtual_key_users is always a managed key: its
@@ -138,10 +150,16 @@ func (s *Store) ResolvePermits(ctx *schemas.BifrostContext) ([]schemas.Permit, g
 		}
 	}
 	if managedDenied && len(bases) == 0 {
-		bases = append(bases, grant.NewPermit(grant.PermitAccessProfile, "none", "access profile", false, false, nil, nil))
+		bases = append(bases, noPermit())
 	}
 	ctx.SetValue(requestKey{}, st)
 	return bases, levelMode, nil, ""
+}
+
+// noPermit grants nothing. Upstream reads an empty permit list as
+// unrestricted, so a refusal has to be said out loud.
+func noPermit() schemas.Permit {
+	return grant.NewPermit(grant.PermitAccessProfile, "none", "access profile", false, false, nil, nil)
 }
 
 func keyOwner(vk *registry.VirtualKey) group {

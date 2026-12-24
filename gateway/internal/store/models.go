@@ -286,7 +286,11 @@ func (BusinessUnitMember) TableName() string { return "gw_business_unit_members"
 type VirtualKeyUser struct {
 	VirtualKeyID string `gorm:"primaryKey;type:varchar(255)"`
 	UserID       string `gorm:"type:varchar(64);not null;index"`
-	CreatedAt    time.Time
+	// ClientName marks a key the user made for their own app, and is the
+	// name they gave it. Such keys expire and are renewed by the app; ""
+	// is an ordinary managed key.
+	ClientName string `gorm:"type:varchar(255);not null;default:''"`
+	CreatedAt  time.Time
 }
 
 func (VirtualKeyUser) TableName() string { return "gw_virtual_key_users" }

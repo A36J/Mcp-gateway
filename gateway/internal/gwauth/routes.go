@@ -331,9 +331,9 @@ func (h *Handler) refreshSession(reqCtx context.Context, sess *store.Session) (*
 
 // me describes the signed-in user for the dashboard.
 func (h *Handler) me(ctx *fasthttp.RequestCtx) {
-	p, status, msg := h.authenticateManagement(ctx)
+	p, no := h.authenticateManagement(ctx)
 	if p == nil {
-		sendError(ctx, status, msg)
+		no.send(ctx)
 		return
 	}
 	var role store.Role

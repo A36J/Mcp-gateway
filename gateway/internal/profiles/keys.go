@@ -3,6 +3,7 @@ package profiles
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 )
@@ -14,8 +15,11 @@ var ErrKeyGone = errors.New("virtual key not found")
 // KeyMinter creates and deletes a user's managed virtual keys in upstream's
 // store (the gateway layer implements it).
 type KeyMinter interface {
-	// Mint creates a key owned by the user and returns its ID and value.
-	Mint(ctx context.Context, userID, name string) (id, value string, err error)
+	// Mint creates a key owned by the user and returns its ID and value. A
+	// nil expires never expires.
+	Mint(ctx context.Context, userID, name string, expires *time.Time) (id, value string, err error)
+	// Renew gives a key a new value and expiry and returns the value.
+	Renew(ctx context.Context, id string, expires time.Time) (value string, err error)
 	// Drop deletes a key.
 	Drop(ctx context.Context, id string) (name string, err error)
 }
@@ -56,14 +60,24 @@ func (s *Service) SyncKeys(ctx context.Context, userID string) ([]string, error)
 
 // MintKey creates a managed key for a user who holds a profile.
 func (s *Service) MintKey(ctx context.Context, userID, name string) (string, string, error) {
+	return s.mint(ctx, store.VirtualKeyUser{UserID: userID}, name, nil)
+}
+
+// MintClientKey creates an expiring key for the user's own app.
+func (s *Service) MintClientKey(ctx context.Context, userID, name string, expires time.Time) (string, string, error) {
+	return s.mint(ctx, store.VirtualKeyUser{UserID: userID, ClientName: name}, name, &expires)
+}
+
+func (s *Service) mint(ctx context.Context, link store.VirtualKeyUser, name string, expires *time.Time) (string, string, error) {
 	if s.Keys == nil {
 		return "", "", invalid("managed keys are not available")
 	}
-	id, value, err := s.Keys.Mint(ctx, userID, name)
+	id, value, err := s.Keys.Mint(ctx, link.UserID, name, expires)
 	if err != nil {
 		return "", "", err
 	}
-	if err := s.db(ctx).Create(&store.VirtualKeyUser{VirtualKeyID: id, UserID: userID, CreatedAt: s.now()}).Error; err != nil {
+	link.VirtualKeyID, link.CreatedAt = id, s.now()
+	if err := s.db(ctx).Create(&link).Error; err != nil {
 		_, _ = s.Keys.Drop(ctx, id)
 		return "", "", err
 	}

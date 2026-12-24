@@ -59,6 +59,8 @@ func (h *Handler) gwRoutes() []gwRoute {
 	routes = append(routes, h.rbacRoutes(r)...)
 	routes = append(routes, h.auditRoutes(r)...)
 	routes = append(routes, h.profileRoutes(r)...)
+	routes = append(routes, h.clientKeyRoutes(r)...)
+	routes = append(routes, h.transcriptRoutes(r)...)
 	routes = append(routes, h.guardrailRoutes(r)...)
 	return append(routes, h.orgRoutes(r)...)
 }

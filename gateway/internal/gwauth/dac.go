@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strings"
 
 	"github.com/A36J/Mcp-gateway/gateway/internal/dac"
 	"github.com/A36J/Mcp-gateway/gateway/internal/rbac"
@@ -55,10 +56,14 @@ func (h *Handler) applyDAC(ctx *fasthttp.RequestCtx, p *Principal, method, path 
 	if h.DAC == nil || (h.RBAC.Unscoped(role) && viewerUnscoped && !selfOnly) {
 		return true
 	}
+	route := perm.Resource
+	if strings.HasPrefix(path, transcriptsPath) {
+		route = "" // reads two logs, each at its own scope
+	}
 	req := &dac.Request{
 		Ctx: context.Background(), Resolver: h.DAC, Subject: subject,
 		Scope:         scope,
-		RouteResource: perm.Resource,
+		RouteResource: route,
 		Self:          selfOnly,
 	}
 	ctx.SetUserValue(dacKey, req)

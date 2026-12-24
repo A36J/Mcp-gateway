@@ -75,6 +75,7 @@ func Install(ctx context.Context, s *upstream.BifrostHTTPServer, logger schemas.
 	dac.SetCurrent(h.DAC)
 	lateDB.Store(db)
 	h.Tickets = s.WSTicketStore
+	h.Logs, h.LogsDB = s.Config.LogsStore, logsDB.Load()
 	if s.WebSocketHandler != nil {
 		h.CloseWS = s.WebSocketHandler.CloseSessionClients
 	}

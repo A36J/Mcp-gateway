@@ -16,6 +16,7 @@ import (
 	"github.com/maximhq/bifrost/framework/configstore"
 	"github.com/maximhq/bifrost/framework/configstore/tables"
 	"github.com/maximhq/bifrost/plugins/governance"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/handlers"
 	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	upstream "github.com/maximhq/bifrost/transports/v2/bifrost-http/server"
 	"github.com/valyala/fasthttp"
@@ -26,11 +27,11 @@ import (
 // of its own: its owner's profiles decide.
 type keyMinter struct{ s *upstream.BifrostHTTPServer }
 
-func (k keyMinter) Mint(ctx context.Context, userID, name string) (string, string, error) {
+func (k keyMinter) Mint(ctx context.Context, userID, name string, expires *time.Time) (string, string, error) {
 	value := governance.GenerateVirtualKey()
 	vk := tables.TableVirtualKey{
 		ID: uuid.NewString(), Name: fmt.Sprintf("%s %s", name, uuid.NewString()[:6]), Value: *schemas.NewSecretVar(value),
-		IsActive: schemas.Ptr(true), CreatedByUserID: &userID,
+		IsActive: schemas.Ptr(true), CreatedByUserID: &userID, ExpiresAt: expires,
 	}
 	if err := k.s.Config.ConfigStore.CreateVirtualKey(ctx, &vk); err != nil {
 		return "", "", err
@@ -39,6 +40,25 @@ func (k keyMinter) Mint(ctx context.Context, userID, name string) (string, strin
 		return vk.ID, value, err
 	}
 	return vk.ID, value, nil
+}
+
+// Renew rotates with upstream's own rotator (the retired value's grace
+// period is the configured one, normally none), then moves the expiry. In
+// that order a failure can't bring an old value back to life.
+func (k keyMinter) Renew(ctx context.Context, id string, expires time.Time) (string, error) {
+	rot, err := handlers.NewVirtualKeyRotator(k.s.Config.ConfigStore, k.s, k.s.Config.LiveStore)
+	if err != nil {
+		return "", err
+	}
+	vk, err := rot.RotateVirtualKey(ctx, id)
+	if vk == nil {
+		return "", err
+	}
+	value := vk.Value.GetValue() // valid even if the reload failed: the next one repeats it
+	if err := k.s.Config.ConfigStore.DB().WithContext(ctx).Table("governance_virtual_keys").Where("id = ?", id).Update("expires_at", expires).Error; err != nil {
+		return "", err
+	}
+	return value, k.s.ReloadVirtualKey(ctx, id)
 }
 
 func (k keyMinter) Drop(ctx context.Context, id string) (string, error) {
@@ -126,6 +146,11 @@ func (h *Handler) deleteUserKey(ctx *fasthttp.RequestCtx, p *Principal, params [
 		sendError(ctx, fasthttp.StatusNotFound, "key not found")
 		return
 	}
+	h.dropUserKey(ctx, uid, vkID)
+}
+
+// dropUserKey deletes a key the caller was checked to own or manage.
+func (h *Handler) dropUserKey(ctx *fasthttp.RequestCtx, uid, vkID string) {
 	name, err := h.Profiles.Keys.Drop(context.Background(), vkID)
 	if err != nil && !errors.Is(err, profiles.ErrKeyGone) {
 		sendError(ctx, fasthttp.StatusInternalServerError, "could not delete the key")

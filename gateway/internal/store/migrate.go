@@ -91,6 +91,12 @@ func migrations() []*migrator.Migration {
 				return tx.Exec(`ALTER TABLE gw_access_profiles ALTER COLUMN created_by TYPE varchar(320)`).Error
 			},
 		},
+		{
+			ID: "gw_0011_client_keys",
+			Migrate: func(tx *gorm.DB) error {
+				return migrator.AddColumnIfNotExists(tx, nil, &VirtualKeyUser{}, "ClientName")
+			},
+		},
 	}
 }
 

@@ -34,7 +34,7 @@ func (h *Handler) installProfiles(ctx context.Context, s *upstream.BifrostHTTPSe
 	_, err := profiles.SwapGovernance(ctx, s, logger, func(l *governance.LocalGovernanceStore) governance.GovernanceStore {
 		local = l
 		h.GovStore = &profiles.Store{LocalGovernanceStore: l, Live: s.Config.LiveStore, Index: idx,
-			OrgOf: h.DAC.Org, Intersect: s.Config.ShouldIntersectEntityAccessProfiles}
+			OrgOf: h.DAC.Org, StampOwner: h.stampOwner, Intersect: s.Config.ShouldIntersectEntityAccessProfiles}
 		return h.GovStore
 	})
 	if err != nil {

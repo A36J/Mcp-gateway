@@ -3,6 +3,7 @@ package gwauth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"strings"
 	"sync"
@@ -19,8 +20,10 @@ import (
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/framework/logstore"
 	"github.com/maximhq/bifrost/framework/temptoken"
 	"github.com/valyala/fasthttp"
+	"gorm.io/gorm"
 )
 
 // SessionCookie is the gateway's dashboard session cookie (HttpOnly).
@@ -92,6 +95,10 @@ type Handler struct {
 	Guardrails *guardrails.Registry
 	// GuardrailCallbacks issues callback tokens to custom guardrails.
 	GuardrailCallbacks *guardrails.Callbacks
+	// Logs reads request logs and LogsDB is their database, for session
+	// transcripts; nil when logging is off.
+	Logs   logstore.LogStore
+	LogsDB *gorm.DB
 
 	routes map[string]fasthttp.RequestHandler
 	flows  *flowStore
@@ -158,15 +165,15 @@ func (h *Handler) Wrap(next fasthttp.RequestHandler) fasthttp.RequestHandler {
 		case path == "/ws":
 			h.serveDashboardWS(ctx, next)
 		case isManagement(path) && !isPublicAPI(path):
-			p, status, msg := h.authenticateManagement(ctx)
+			p, no := h.authenticateManagement(ctx)
 			if p == nil {
-				if status == fasthttp.StatusUnauthorized && h.tryTempToken(ctx, method, path) {
+				if no.status == fasthttp.StatusUnauthorized && h.tryTempToken(ctx, method, path) {
 					// Writes made with a temp token are recorded too.
 					defer h.auditRequest(ctx, nil, method, path, time.Now())
 					next(ctx)
 					return
 				}
-				sendError(ctx, status, msg)
+				no.send(ctx)
 				return
 			}
 			stamp(ctx, p)
@@ -224,7 +231,7 @@ func (h *Handler) authorize(ctx *fasthttp.RequestCtx, p *Principal, method, path
 		sendError(ctx, fasthttp.StatusForbidden, "this route is not available")
 		return false
 	case p.RoleID == 0:
-		sendError(ctx, fasthttp.StatusForbidden, "your account has no role; ask an administrator for access")
+		sendErrorCode(ctx, fasthttp.StatusForbidden, codeNoRole, "your account has no role; ask an administrator for access")
 		return false
 	case !h.RBAC.Allowed(p.RoleID, perm) && !h.aliasAllowed(p.RoleID, perm):
 		sendError(ctx, fasthttp.StatusForbidden, "missing permission "+perm.Resource+":"+perm.Operation)
@@ -283,38 +290,50 @@ func bearerToken(ctx *fasthttp.RequestCtx) string {
 	return ""
 }
 
+// refusal is why a request was not let in; code is for clients ("" if none).
+type refusal struct {
+	status    int
+	code, msg string
+}
+
+func (r refusal) send(ctx *fasthttp.RequestCtx) { sendErrorCode(ctx, r.status, r.code, r.msg) }
+
 // authenticateManagement accepts, in order: an admin API key, an identity
 // provider token, a dashboard session cookie.
-func (h *Handler) authenticateManagement(ctx *fasthttp.RequestCtx) (*Principal, int, string) {
+func (h *Handler) authenticateManagement(ctx *fasthttp.RequestCtx) (*Principal, refusal) {
 	reqCtx := context.Background()
 	if tok := bearerToken(ctx); tok != "" {
 		if strings.HasPrefix(tok, accounts.APIKeyPrefix) {
 			key, user, err := h.Accounts.AuthenticateAPIKey(reqCtx, tok)
 			if err != nil {
-				return nil, fasthttp.StatusUnauthorized, "invalid API key"
+				return nil, refusal{fasthttp.StatusUnauthorized, "", "invalid API key"}
 			}
-			return principalFor(user, CredAPIKey, "", key.ID), 0, ""
+			return principalFor(user, CredAPIKey, "", key.ID), refusal{}
 		}
 		if oidc.LooksLikeJWT(tok) {
 			p, err := h.authenticateIDPToken(reqCtx, tok)
 			if err != nil {
-				return nil, fasthttp.StatusUnauthorized, "invalid identity token"
+				var refused *accounts.RefusedError
+				if errors.As(err, &refused) {
+					return nil, refusal{fasthttp.StatusUnauthorized, codeSignInRefused, "your account may not sign in here (" + refused.Reason + ")"}
+				}
+				return nil, refusal{fasthttp.StatusUnauthorized, codeInvalidToken, "invalid identity token"}
 			}
-			return p, 0, ""
+			return p, refusal{}
 		}
-		return nil, fasthttp.StatusUnauthorized, "unsupported credential"
+		return nil, refusal{fasthttp.StatusUnauthorized, "", "unsupported credential"}
 	}
 	if raw := string(ctx.Request.Header.Cookie(SessionCookie)); raw != "" {
 		p, err := h.sessionPrincipal(ctx, reqCtx, raw)
 		if err != nil {
-			return nil, fasthttp.StatusUnauthorized, "session expired"
+			return nil, refusal{fasthttp.StatusUnauthorized, "", "session expired"}
 		}
 		if !isSafeMethod(ctx) && !h.sameOrigin(ctx) {
-			return nil, fasthttp.StatusForbidden, "cross-origin request refused"
+			return nil, refusal{fasthttp.StatusForbidden, "", "cross-origin request refused"}
 		}
-		return p, 0, ""
+		return p, refusal{}
 	}
-	return nil, fasthttp.StatusUnauthorized, "authentication required"
+	return nil, refusal{fasthttp.StatusUnauthorized, "", "authentication required"}
 }
 
 func principalFor(u *store.User, kind CredentialKind, sessionID, apiKeyID string) *Principal {
@@ -605,13 +624,22 @@ func (h *Handler) authenticateIDPToken(reqCtx context.Context, raw string) (*Pri
 // ({error:{message}, status_code, is_bifrost_error}) so the dashboard and
 // clients handle it the same way.
 func sendError(ctx *fasthttp.RequestCtx, status int, message string) {
+	sendErrorCode(ctx, status, "", message)
+}
+
+// sendErrorCode adds a stable code clients can act on.
+func sendErrorCode(ctx *fasthttp.RequestCtx, status int, code, message string) {
+	e := map[string]any{"message": message}
+	if code != "" {
+		e["code"] = code
+	}
 	ctx.SetStatusCode(status)
 	ctx.SetContentType("application/json")
 	ctx.Response.Header.Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(ctx).Encode(map[string]any{
 		"is_bifrost_error": false,
 		"status_code":      status,
-		"error":            map[string]any{"message": message},
+		"error":            e,
 	})
 }
 

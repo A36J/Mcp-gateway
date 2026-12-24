@@ -32,7 +32,9 @@ func (s *Service) RotateDue(ctx context.Context, r Rotator) (int, error) {
 		s.db(ctx).Model(&store.ProfileInstance{}).Where("profile_id = ? AND holder_kind = ?", p.ID, store.HolderUser).Pluck("holder_id", &users)
 		var keys []string
 		if len(users) > 0 {
-			s.db(ctx).Model(&store.VirtualKeyUser{}).Where("user_id IN ?", users).Pluck("virtual_key_id", &keys)
+			// An app's own key is renewed by the app, which would lose a
+			// value rotated behind its back.
+			s.db(ctx).Model(&store.VirtualKeyUser{}).Where("user_id IN ? AND client_name = ''", users).Pluck("virtual_key_id", &keys)
 		}
 		scheduled := p.NextRotationAt.UTC()
 		for _, k := range keys {

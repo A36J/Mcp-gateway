@@ -22,6 +22,7 @@ type Snapshot struct {
 	byUser    map[string][]uint
 	byGroup   map[string]uint // kind + ":" + id
 	VKUser    map[string]string
+	Owners    map[string]Owner // the people in VKUser, by id
 	// Group links: customers linked to a team (links and the team's own
 	// customer_id) or to a business unit.
 	TeamCustomers map[string][]string
@@ -99,6 +100,12 @@ const (
 	buildBackoff = 5 * time.Second
 )
 
+// Owner is a person who owns managed keys.
+type Owner struct {
+	ID, Name, Email string
+	Active          bool
+}
+
 // Index builds and caches snapshots.
 type Index struct {
 	DB *gorm.DB
@@ -170,7 +177,7 @@ func (x *Index) Get(ctx context.Context) *Snapshot {
 
 func emptySnapshot() *Snapshot {
 	return &Snapshot{Profiles: map[uint]*ProfileInfo{}, Instances: map[uint]*Instance{}, byUser: map[string][]uint{},
-		byGroup: map[string]uint{}, VKUser: map[string]string{}, TeamCustomers: map[string][]string{},
+		byGroup: map[string]uint{}, VKUser: map[string]string{}, Owners: map[string]Owner{}, TeamCustomers: map[string][]string{},
 		BUCustomers: map[string][]string{}, BUBudgets: map[string][]string{}, BURateLimit: map[string]string{},
 		Lines: map[string]LineRef{}, Built: time.Now()}
 }
@@ -220,6 +227,15 @@ func Build(ctx context.Context, db *gorm.DB) (*Snapshot, error) {
 	}
 	for _, v := range vku {
 		s.VKUser[v.VirtualKeyID] = v.UserID
+	}
+	if len(vku) > 0 {
+		var users []store.User
+		if err := db.Select("id", "name", "email", "status").Where("id IN (?)", db.Model(&store.VirtualKeyUser{}).Select("user_id")).Find(&users).Error; err != nil {
+			return nil, err
+		}
+		for _, u := range users {
+			s.Owners[u.ID] = Owner{ID: u.ID, Name: u.Name, Email: u.Email, Active: u.Status == "active"}
+		}
 	}
 	var tcs []store.TeamCustomer
 	db.Find(&tcs)

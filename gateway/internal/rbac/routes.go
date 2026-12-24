@@ -38,6 +38,7 @@ var table = []rule{
 	// The caller's own things.
 	{prefix: "/api/session/me", exact: true, res: Self, op: "View", methods: readMethods},
 	{prefix: "/api/session/ws-ticket", exact: true, res: Self, op: "View"},
+	{prefix: "/api/governance/users/me/client-keys", res: Self}, // the caller's own app keys
 	{prefix: "/api/governance/users/me/", res: Self, op: "View", methods: readMethods},
 	{prefix: "/api/governance/users/me", exact: true, res: Self, op: "View", methods: readMethods},
 	{prefix: "/api/oauth/per-user/", res: Self},
@@ -62,6 +63,7 @@ var table = []rule{
 	{prefix: "/api/logs/user-agent-mappings", res: "Settings"},
 	{prefix: "/api/logs/recalculate-cost", res: "Logs", op: "Update"},
 	{prefix: "/api/logs", res: "Logs"},
+	{prefix: "/api/session-transcripts", res: "Logs"}, // the handler checks MCPLogs too
 	{prefix: "/api/mcp-logs", res: "MCPLogs"},
 	{prefix: "/api/relay-logs", res: "RelayLogs"},
 	{prefix: "/api/agents/history", res: "AgentLogs"},
