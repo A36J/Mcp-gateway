@@ -87,6 +87,18 @@ def test_only_allowed_mcp_tools(gateway, upstream, home):
         assert not [name for name in names if "reverse" in name]
 
 
+def test_each_mcp_tool_offered_once(gateway, upstream, home):
+    """The gateway would add its MCP tools too, under names Pi can't run."""
+    result = run_turn("USE_ECHO", gateway_url=gateway.url, key=gateway.key, home=home)
+
+    assert "ECHO-OK" in result.output
+    model_requests = [r for r in upstream.requests if r.path == "/anthropic/v1/messages"]
+    assert len(model_requests) >= 2, result.output  # Before and after the tool ran.
+    for request in model_requests:
+        names = [tool["name"] for tool in request.body["tools"]]
+        assert [name for name in names if "echo" in name] == ["gateway__tools-echo"]
+
+
 def test_subscription_key_uses_only_own_login(gateway, upstream):
     """The two requests as Claude Code sends them, signed in and not signed in."""
     headers = {

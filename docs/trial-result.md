@@ -59,10 +59,25 @@ Why: the gateway leaves out tools that the client already offers, but only
 recognises the naming of Claude Code, Gemini CLI, Qwen Code, Codex and OpenCode
 (`core/mcp/toolmanager.go`, `buildIntegrationDuplicateCheckMap`).
 
-The gateway's setting `mcp_disable_auto_tool_inject` turns this off. Tried with
-a direct request: the second name was gone and `/mcp` still listed the tool. The
-trial runs with the gateway's default, and has no test for this problem: which
-way to fix it is a decision for the gateway.
+This one has a fix here: Pi sends `x-bf-mcp-include-clients: none` with its model
+requests, and the gateway then adds no tools. The header is set in the provider
+config (`trial/runner.py`, `write_provider_config`), and
+`patches/0002-pi-gateway-headers.patch` makes Omnigent pass configured headers on
+to Pi. It must not be sent to `/mcp`, where it empties the tool list.
+
+Tests: `trial/tests/test_real_gateway.py::test_each_mcp_tool_offered_once` and, for
+`/mcp`, `trial/tests/test_pi_gateway.py::test_only_model_requests_turn_off_the_gateways_own_tools`.
+
+The gateway's setting `mcp_disable_auto_tool_inject` also turns this off, for
+everyone. The trial keeps the gateway's default.
+
+## The gateway's log keeps the text of a blocked prompt
+
+This is by design, not a fault. A prompt that a rule blocks never reaches the
+provider, but the gateway logs it as it was sent, so an admin who reads the log can
+read the secret in it. According to the gateway's developers, a guardrail profile
+that redacts instead of blocking keeps the secret out of the log. They checked that;
+this trial didn't.
 
 ## After a refused prompt, every later prompt in the same Pi conversation is refused
 

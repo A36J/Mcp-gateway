@@ -79,3 +79,17 @@ def test_file_edit(gateway, home):
     result = run_turn("USE_EDIT notes.txt", gateway_url=gateway.url, key=KEY, home=home)
 
     assert notes.read_text(encoding="utf-8") == "after", result.output
+
+
+def test_only_model_requests_turn_off_the_gateways_own_tools(gateway, home):
+    result = run_turn("USE_ECHO", gateway_url=gateway.url, key=KEY, home=home)
+
+    assert "ECHO-OK" in result.output
+    header = "x-bf-mcp-include-clients"
+    model_requests = [r for r in gateway.requests if r.path.startswith("/anthropic/v1/messages")]
+    mcp_requests = [r for r in gateway.requests if r.path == "/mcp"]
+    assert len(model_requests) >= 2, result.output
+    assert {request.headers.get(header) for request in model_requests} == {"none"}
+    # There it would empty the tool list.
+    assert mcp_requests, result.output
+    assert not [request for request in mcp_requests if header in request.headers]

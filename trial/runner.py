@@ -98,6 +98,10 @@ def write_provider_config(path: Path, gateway_url: str) -> None:
             "base_url": f"{gateway_url}/anthropic",
             "api_key_ref": "env:GATEWAY_KEY",
             "models": {"default": MODEL},
+            # Pi offers the gateway's MCP tools itself. Without this the gateway adds
+            # them to each model request again, under names Pi can't run. It must not
+            # be sent to /mcp, where it empties the tool list. Read by patch 0002.
+            "headers": {"x-bf-mcp-include-clients": "none"},
         },
     }
     path.write_text(yaml.safe_dump({"providers": {"gateway": provider}}), encoding="utf-8")

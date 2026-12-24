@@ -87,7 +87,7 @@ python3 -m venv .venv
 .venv/bin/python scripts/install_omnigent.py
 ```
 
-The last line should be `0001-pi-session-id.patch: applied`.
+The last two lines should be `0001-pi-session-id.patch: applied` and `0002-pi-gateway-headers.patch: applied`.
 
 Result:
 
@@ -111,8 +111,8 @@ py -3.12 -m venv .venv
 npm.cmd ci
 ```
 
-Node must be 22.19 or later. You should see `0001-pi-session-id.patch: applied`, and then npm saying that it added
-packages.
+Node must be 22.19 or later. You should see `applied` after the names of both patches, as in 1.4, and then npm
+saying that it added packages.
 
 Result:
 
