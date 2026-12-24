@@ -290,7 +290,11 @@ type VirtualKeyUser struct {
 	// name they gave it. Such keys expire and are renewed by the app; ""
 	// is an ordinary managed key.
 	ClientName string `gorm:"type:varchar(255);not null;default:''"`
-	CreatedAt  time.Time
+	// OwnLogin marks an app key that only accompanies the person's own
+	// Claude or ChatGPT login, and never opens a provider key the gateway
+	// holds.
+	OwnLogin  bool `gorm:"not null;default:false"`
+	CreatedAt time.Time
 }
 
 func (VirtualKeyUser) TableName() string { return "gw_virtual_key_users" }

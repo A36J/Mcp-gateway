@@ -101,6 +101,12 @@ func migrations() []*migrator.Migration {
 			ID:      "gw_0012_client_rules",
 			Migrate: func(tx *gorm.DB) error { return tx.AutoMigrate(&ClientRules{}) },
 		},
+		{
+			ID: "gw_0013_own_login_keys",
+			Migrate: func(tx *gorm.DB) error {
+				return migrator.AddColumnIfNotExists(tx, nil, &VirtualKeyUser{}, "OwnLogin")
+			},
+		},
 	}
 }
 

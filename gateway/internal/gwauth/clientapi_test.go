@@ -113,6 +113,18 @@ func TestClientKeys(t *testing.T) {
 	if n := rotated(t, e, ap.AccessProfile.ID); n != 1 {
 		t.Errorf("rotation touched %d keys, want only the managed one", n)
 	}
+	if c, sub := clientCall(t, e, "POST", "", me, `{"name":"My Claude","kind":"subscription"}`); c != 201 || sub.ClientKey.Kind != "subscription" {
+		t.Errorf("subscription key: %d %+v", c, sub)
+	} else if snap := e.h.Profiles.Index.Get(context.Background()); !snap.OwnLogin[sub.ClientKey.ID] || snap.OwnLogin[k.ClientKey.ID] {
+		t.Errorf("own-login keys: %v", snap.OwnLogin)
+	} else if c, sub = clientCall(t, e, "POST", "/"+sub.ClientKey.ID+"/renew", me, ""); c != 200 || sub.ClientKey.Kind != "subscription" {
+		t.Errorf("renewed subscription key: %d %+v", c, sub)
+	} else {
+		clientCall(t, e, "DELETE", "/"+sub.ClientKey.ID, me, "")
+	}
+	if c, _ := clientCall(t, e, "POST", "", me, `{"name":"x","kind":"other"}`); c != 400 {
+		t.Errorf("unknown kind: %d", c)
+	}
 	db.Exec("UPDATE governance_virtual_keys SET is_active = false WHERE id = ?", k.ClientKey.ID)
 	if c, b := clientCall(t, e, "POST", "/"+k.ClientKey.ID+"/renew", me, ""); c != 409 || b.Error.Code != "key_disabled" {
 		t.Errorf("renewing a disabled key: %d %+v", c, b)

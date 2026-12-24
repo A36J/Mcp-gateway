@@ -69,6 +69,9 @@ type settled struct {
 	// ownLimits: the key's own limits count (not for a managed key, whose
 	// own rows are untracked mirrors, nor an owner-governed group key).
 	ownLimits bool
+	// ownLogin: the key only accompanies the person's own provider login
+	// (see ownlogin.go).
+	ownLogin bool
 }
 
 // ResolvePermits implements governance.GovernanceStore.
@@ -79,6 +82,7 @@ func (s *Store) ResolvePermits(ctx *schemas.BifrostContext) ([]schemas.Permit, g
 		levelMode = grant.Intersect
 	}
 	st := &settled{}
+	ctx.SetValue(requestKey{}, st)
 	var bases []schemas.Permit
 	// managedDenied: a profile-governed key with nothing usable. Upstream
 	// reads an empty permit list as unrestricted, so such a key gets an
@@ -105,6 +109,10 @@ func (s *Store) ResolvePermits(ctx *schemas.BifrostContext) ([]schemas.Permit, g
 			}
 			// A user's managed key: their copies plus their groups'.
 			st.groups = s.userGroups(ctx, snap, owner)
+			if snap.OwnLogin[vk.ID] {
+				st.ownLogin = true
+				closeProviderKeys(ctx)
+			}
 			// A key in gw_virtual_key_users is always a managed key: its
 			// own fields are locked mirrors, so it never falls back to
 			// them. With no usable copy (expired, profile deactivated) it
@@ -152,7 +160,6 @@ func (s *Store) ResolvePermits(ctx *schemas.BifrostContext) ([]schemas.Permit, g
 	if managedDenied && len(bases) == 0 {
 		bases = append(bases, noPermit())
 	}
-	ctx.SetValue(requestKey{}, st)
 	return bases, levelMode, nil, ""
 }
 
@@ -287,10 +294,15 @@ func (s *Store) permit(ctx *schemas.BifrostContext, snap *Snapshot, in *Instance
 	}
 	var mcp []schemas.MCPPermit
 	var relays []schemas.RelayPermit
+	if allowAll && s.Live != nil {
+		providers = governance.AppendAllProviderPermits(providers, governance.ConfiguredProviderNames(s.Live))
+	}
+	st, _ := ctx.Value(requestKey{}).(*settled)
+	ownLogin := st != nil && st.ownLogin
+	if ownLogin {
+		providers, allowAll = ownLoginProviders(providers), false
+	}
 	if s.Live != nil {
-		if allowAll {
-			providers = governance.AppendAllProviderPermits(providers, governance.ConfiguredProviderNames(s.Live))
-		}
 		names := governance.MCPClientNames(s.Live)
 		acc := governance.NewMCPToolAccumulator(len(in.Spec.MCPConfigs) + len(in.Spec.VirtualMCPs))
 		for _, c := range in.Spec.MCPConfigs {
@@ -307,6 +319,9 @@ func (s *Store) permit(ctx *schemas.BifrostContext, snap *Snapshot, in *Instance
 		mcp = governance.AppendMCPPermitsAllowedByDefault(mcp, acc.ConfiguredClients(), governance.MCPClientsAllowedByDefault(s.Live))
 	}
 	for _, r := range in.Spec.RelayConfigs {
+		if ownLogin {
+			break // a relay adds the gateway's own credentials
+		}
 		relays = append(relays, schemas.RelayPermit{Relay: r.RelayName, Routes: schemas.WhiteList(r.Routes)})
 	}
 	active := p != nil && p.Active && in.Active
@@ -320,6 +335,11 @@ func (s *Store) permit(ctx *schemas.BifrostContext, snap *Snapshot, in *Instance
 // limits, then the key's own (when they count), then ONE of the user's
 // copies (the payer rule), then every group, each once.
 func (s *Store) GatherLimits(ctx *schemas.BifrostContext, access schemas.Access, provider schemas.ModelProvider, model string) ([]schemas.Limit, []schemas.Limit, error) {
+	st, _ := ctx.Value(requestKey{}).(*settled)
+	if st != nil && st.ownLogin {
+		// The provider bills the person, so no limit of ours applies.
+		return nil, nil, checkOwnLogin(ctx, provider)
+	}
 	budgets, rates := s.GlobalProviderLimits(ctx, provider)
 	gb, gr := s.GlobalModelLimits(ctx, provider, model)
 	budgets, rates = append(budgets, gb...), append(rates, gr...)
@@ -327,7 +347,6 @@ func (s *Store) GatherLimits(ctx *schemas.BifrostContext, access schemas.Access,
 		return budgets, rates, nil
 	}
 	snap := s.Index.Get(ctx)
-	st, _ := ctx.Value(requestKey{}).(*settled)
 	if st == nil {
 		st = &settled{ownLimits: true}
 	}

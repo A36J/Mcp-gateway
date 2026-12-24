@@ -63,9 +63,10 @@ func (s *Service) MintKey(ctx context.Context, userID, name string) (string, str
 	return s.mint(ctx, store.VirtualKeyUser{UserID: userID}, name, nil)
 }
 
-// MintClientKey creates an expiring key for the user's own app.
-func (s *Service) MintClientKey(ctx context.Context, userID, name string, expires time.Time) (string, string, error) {
-	return s.mint(ctx, store.VirtualKeyUser{UserID: userID, ClientName: name}, name, &expires)
+// MintClientKey creates an expiring key for the user's own app. With
+// ownLogin it only accompanies the user's own Claude or ChatGPT login.
+func (s *Service) MintClientKey(ctx context.Context, userID, name string, ownLogin bool, expires time.Time) (string, string, error) {
+	return s.mint(ctx, store.VirtualKeyUser{UserID: userID, ClientName: name, OwnLogin: ownLogin}, name, &expires)
 }
 
 func (s *Service) mint(ctx context.Context, link store.VirtualKeyUser, name string, expires *time.Time) (string, string, error) {

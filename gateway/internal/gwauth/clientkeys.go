@@ -33,9 +33,25 @@ const (
 	codeTooManyKeys     = "too_many_keys"
 )
 
+// Kinds of app key. A gateway key runs on the gateway's provider keys, a
+// subscription key only on the person's own Claude or ChatGPT login.
+const (
+	keyKindGateway      = "gateway"
+	keyKindSubscription = "subscription"
+)
+
+func keyKind(ownLogin bool) string {
+	if ownLogin {
+		return keyKindSubscription
+	}
+	return keyKindGateway
+}
+
 type clientKeyView struct {
 	ID        string     `json:"id"`
 	Name      string     `json:"name"`
+	Kind      string     `json:"kind"`
+	OwnLogin  bool       `json:"-"`
 	Value     string     `json:"value,omitempty"`
 	IsActive  *bool      `json:"is_active,omitempty"`
 	CreatedAt *time.Time `json:"created_at,omitempty"`
@@ -58,9 +74,12 @@ func (h *Handler) clientKeyRoutes(r func(method, path string, fn adminRoute) gwR
 func (h *Handler) clientKeyRows(uid string) []clientKeyView {
 	out := []clientKeyView{}
 	h.db().Table("gw_virtual_key_users k").
-		Select("v.id, k.client_name AS name, v.is_active, k.created_at, v.expires_at").
+		Select("v.id, k.client_name AS name, k.own_login, v.is_active, k.created_at, v.expires_at").
 		Joins("JOIN governance_virtual_keys v ON v.id = k.virtual_key_id").
 		Where("k.user_id = ? AND k.client_name <> ''", uid).Order("k.created_at, v.id").Scan(&out)
+	for i := range out {
+		out[i].Kind = keyKind(out[i].OwnLogin)
+	}
 	return out
 }
 
@@ -90,6 +109,7 @@ func (h *Handler) holdsProfile(ctx *fasthttp.RequestCtx, uid string) bool {
 func (h *Handler) createClientKey(ctx *fasthttp.RequestCtx, p *Principal, _ []string) {
 	var in struct {
 		Name string `json:"name"`
+		Kind string `json:"kind"`
 	}
 	if len(ctx.PostBody()) > 0 && json.Unmarshal(ctx.PostBody(), &in) != nil {
 		sendError(ctx, fasthttp.StatusBadRequest, "invalid JSON body")
@@ -100,6 +120,11 @@ func (h *Handler) createClientKey(ctx *fasthttp.RequestCtx, p *Principal, _ []st
 		sendError(ctx, fasthttp.StatusBadRequest, "name is required, at most 100 characters: say which device or app the key is for")
 		return
 	}
+	if in.Kind != "" && in.Kind != keyKindGateway && in.Kind != keyKindSubscription {
+		sendError(ctx, fasthttp.StatusBadRequest, "kind must be gateway or subscription")
+		return
+	}
+	ownLogin := in.Kind == keyKindSubscription
 	uid := p.User.ID
 	if !h.holdsProfile(ctx, uid) {
 		return
@@ -116,13 +141,13 @@ func (h *Handler) createClientKey(ctx *fasthttp.RequestCtx, p *Principal, _ []st
 		return
 	}
 	expires := now.Add(clientKeyLifetime).UTC().Truncate(time.Second)
-	id, value, err := h.Profiles.MintClientKey(context.Background(), uid, name, expires)
+	id, value, err := h.Profiles.MintClientKey(context.Background(), uid, name, ownLogin, expires)
 	if err != nil {
 		sendError(ctx, fasthttp.StatusInternalServerError, "could not create the key")
 		return
 	}
-	lib.RecordAuditChange(ctx, "virtual_key.created", "virtual_key", id, name, nil, map[string]any{"owner_user_id": uid, "client": true, "expires_at": expires})
-	writeJSON(ctx, fasthttp.StatusCreated, map[string]any{"client_key": clientKeyView{ID: id, Name: name, Value: value, ExpiresAt: &expires}})
+	lib.RecordAuditChange(ctx, "virtual_key.created", "virtual_key", id, name, nil, map[string]any{"owner_user_id": uid, "client": true, "kind": keyKind(ownLogin), "expires_at": expires})
+	writeJSON(ctx, fasthttp.StatusCreated, map[string]any{"client_key": clientKeyView{ID: id, Name: name, Kind: keyKind(ownLogin), Value: value, ExpiresAt: &expires}})
 }
 
 // ownClientKey finds the caller's app key named in the path.
@@ -158,7 +183,7 @@ func (h *Handler) renewClientKey(ctx *fasthttp.RequestCtx, p *Principal, params 
 		return
 	}
 	lib.RecordAuditChange(ctx, "virtual_key.rotated", "virtual_key", k.ID, k.Name, map[string]any{"expires_at": k.ExpiresAt}, map[string]any{"expires_at": expires})
-	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"client_key": clientKeyView{ID: k.ID, Name: k.Name, Value: value, ExpiresAt: &expires}})
+	writeJSON(ctx, fasthttp.StatusOK, map[string]any{"client_key": clientKeyView{ID: k.ID, Name: k.Name, Kind: k.Kind, Value: value, ExpiresAt: &expires}})
 }
 
 func (h *Handler) revokeClientKey(ctx *fasthttp.RequestCtx, p *Principal, params []string) {

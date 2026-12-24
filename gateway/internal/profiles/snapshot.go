@@ -23,6 +23,7 @@ type Snapshot struct {
 	byGroup   map[string]uint // kind + ":" + id
 	VKUser    map[string]string
 	Owners    map[string]Owner // the people in VKUser, by id
+	OwnLogin  map[string]bool  // keys that only accompany their owner's login
 	// Group links: customers linked to a team (links and the team's own
 	// customer_id) or to a business unit.
 	TeamCustomers map[string][]string
@@ -177,7 +178,7 @@ func (x *Index) Get(ctx context.Context) *Snapshot {
 
 func emptySnapshot() *Snapshot {
 	return &Snapshot{Profiles: map[uint]*ProfileInfo{}, Instances: map[uint]*Instance{}, byUser: map[string][]uint{},
-		byGroup: map[string]uint{}, VKUser: map[string]string{}, Owners: map[string]Owner{}, TeamCustomers: map[string][]string{},
+		byGroup: map[string]uint{}, VKUser: map[string]string{}, Owners: map[string]Owner{}, OwnLogin: map[string]bool{}, TeamCustomers: map[string][]string{},
 		BUCustomers: map[string][]string{}, BUBudgets: map[string][]string{}, BURateLimit: map[string]string{},
 		Lines: map[string]LineRef{}, Built: time.Now()}
 }
@@ -227,6 +228,9 @@ func Build(ctx context.Context, db *gorm.DB) (*Snapshot, error) {
 	}
 	for _, v := range vku {
 		s.VKUser[v.VirtualKeyID] = v.UserID
+		if v.OwnLogin {
+			s.OwnLogin[v.VirtualKeyID] = true
+		}
 	}
 	if len(vku) > 0 {
 		var users []store.User
