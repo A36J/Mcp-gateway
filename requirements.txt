@@ -1,4 +1,4 @@
-omnigent==0.27.0
+# Omnigent isn't here: scripts/install_omnigent.py installs and patches it.
 psutil==7.2.2
 pytest==9.2.0
 PyYAML==6.0.5

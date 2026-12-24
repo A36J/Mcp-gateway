@@ -1,0 +1,222 @@
+Send the session's ID to gateways
+
+A gateway that logs requests can't tell which ones belong to one session. Send
+the Omnigent session's ID along:
+
+- Pi: as an x-bf-session-id header on requests to a configured non-Databricks
+  gateway. Databricks routes keep their own headers.
+- MCP: in place of a header value of exactly ${OMNIGENT_SESSION_ID}. Servers
+  without such a header don't receive the ID. Connections are pooled by their
+  headers, so each session gets its own connection to a server that asks for it.
+
+Made for Omnigent 0.27.0.
+
+--- a/omnigent/cli.py
++++ b/omnigent/cli.py
+@@ -7303,6 +7303,8 @@ def _expand_mcp_server_env_vars(  # type: ignore[explicit-any]  # raw is parsed
+     :raises OmnigentError: If a ``${VAR}`` reference cannot be
+         resolved from the environment.
+     """
++    from omnigent.spec.parser import expand_mcp_headers
++
+     changed = False
+     url = raw.get("url")
+     if url is not None:
+@@ -7314,7 +7316,11 @@ def _expand_mcp_server_env_vars(  # type: ignore[explicit-any]  # raw is parsed
+         value = raw.get(field)
+         if isinstance(value, dict):
+             original = {str(k): str(v) for k, v in value.items()}
+-            expanded = expand_fn(original)
++            expanded = (
++                expand_mcp_headers(original, expand_fn)
++                if field == "headers"
++                else expand_fn(original)
++            )
+             if expanded != original:
+                 raw[field] = expanded
+                 changed = True
+--- a/omnigent/inner/pi_executor.py
++++ b/omnigent/inner/pi_executor.py
+@@ -857,6 +857,8 @@ _PI_ENV_ALLOW_EXACT: frozenset[str] = frozenset(
+ # Pi extensions read the Omnigent conversation id from this variable. It is
+ # set per spawn (never inherited), so it is not part of the allowlists above.
+ _PI_CONVERSATION_ID_ENV_VAR = "OMNIGENT_SESSION_ID"
++# Tells a gateway which session a model request belongs to.
++_GATEWAY_SESSION_ID_HEADER = "x-bf-session-id"
+ _STREAM_READ_CHUNK_SIZE = 65536
+ # How long _PiRpcSession.close() waits for the Pi subprocess to exit on its own
+ # after SIGTERM before falling back to SIGKILL. The interrupt-slice budget in
+@@ -924,6 +926,7 @@ def _build_models_json(
+     catalog_models: Sequence[model_catalog.ModelEntry] = (),
+     model_wire_apis: Mapping[str, frozenset[ModelWireAPI]] | None = None,
+     openai_wire_api: str | None = None,
++    conversation_id: str | None = None,
+ ) -> _PiModelsConfig:
+     # Pi's models.json mixes str/int/bool/list/dict across provider configs;
+     """Build a Pi ``models.json`` with protocol-specific gateway providers.
+@@ -951,6 +954,8 @@ def _build_models_json(
+         wire surfaces. Missing GPT metadata defaults to Responses.
+     :param openai_wire_api: Configured wire for a generic OpenAI-compatible
+         provider. ``None`` defaults generic providers to Chat Completions.
++    :param conversation_id: Server conversation id sent as a header to the
++        configured non-Databricks gateways. ``None`` sends no such header.
+     :returns: Pi ``models.json`` contents.
+     """
+     h = host.rstrip("/")
+@@ -1119,6 +1124,12 @@ def _build_models_json(
+                 via_ug=is_ug_route(provider_config["baseUrl"]),
+                 client_surface=harness_client_surface(),
+             )
++        elif (
++            conversation_id
++            and provider_config["baseUrl"] in (base_urls or {}).values()
++            and not _is_databricks_gateway_base_url(provider_config["baseUrl"])
++        ):
++            provider_config["headers"] = {_GATEWAY_SESSION_ID_HEADER: conversation_id}
+     return config
+ 
+ 
+@@ -3114,6 +3125,7 @@ class PiExecutor(Executor):
+                 catalog_models=self._gateway_model_entries or (),
+                 model_wire_apis=wire_catalog,
+                 openai_wire_api=self._openai_wire_api,
++                conversation_id=conversation_id,
+             )
+ 
+         if state.rpc is not None:
+--- a/omnigent/runner/mcp_manager.py
++++ b/omnigent/runner/mcp_manager.py
+@@ -11,7 +11,7 @@ import os
+ import shutil
+ import tempfile
+ from collections.abc import Awaitable, Callable
+-from dataclasses import dataclass, field
++from dataclasses import dataclass, field, replace
+ from pathlib import Path
+ 
+ import httpx
+@@ -21,6 +21,7 @@ from mcp.types import Tool as McpToolDef
+ from omnigent.debug_logging import runner_primary_session_id
+ from omnigent.runner.mcp_metrics import record_connection_outcome
+ from omnigent.server.feature_flags import host_tool_isolation_enabled, host_tools_isolated_for_spec
++from omnigent.spec.parser import MCP_SESSION_ID_PLACEHOLDER
+ from omnigent.spec.types import AgentSpec, MCPServerConfig, RetryPolicy
+ from omnigent.tools.base import is_valid_tool_name
+ from omnigent.tools.mcp import McpServerConnection
+@@ -287,6 +288,30 @@ class McpSchemasResult:
+     failures: dict[str, str]  # server_name → error message
+ 
+ 
++def spec_for_session(spec: AgentSpec, session_id: str) -> AgentSpec:
++    """Fill *session_id* into the MCP headers of *spec* that ask for it.
++
++    Connections are pooled by a hash that includes the headers, so a server that
++    receives the ID gets one connection per session; the others stay shared.
++    """
++    servers = spec.mcp_servers or []
++    if not any(MCP_SESSION_ID_PLACEHOLDER in (c.headers or {}).values() for c in servers):
++        return spec
++    return replace(
++        spec,
++        mcp_servers=[
++            replace(
++                c,
++                headers={
++                    key: session_id if value == MCP_SESSION_ID_PLACEHOLDER else value
++                    for key, value in (c.headers or {}).items()
++                },
++            )
++            for c in servers
++        ],
++    )
++
++
+ def compute_spec_hash(configs: list[MCPServerConfig], cwd: Path | None = None) -> str:
+     """Stable content hash over ``spec.mcp_servers`` (+ stdio cwd)."""
+     payload = json.dumps(
+--- a/omnigent/runner/mcp_routes.py
++++ b/omnigent/runner/mcp_routes.py
+@@ -207,6 +207,9 @@ def register_mcp_routes(
+                         }
+                     },
+                 )
++            from omnigent.runner.mcp_manager import spec_for_session
++
++            spec = spec_for_session(spec, session_id)
+             try:
+                 result = await mcp_manager.schemas_for(spec)
+             except Exception as exc:  # noqa: BLE001
+@@ -281,8 +284,10 @@ def register_mcp_routes(
+                             }
+                         },
+                     )
++                from omnigent.runner.mcp_manager import spec_for_session
+                 from omnigent.tools.mcp import McpElicitationRequired
+ 
++                spec = spec_for_session(spec, session_id)
+                 try:
+                     if input_responses is not None:
+                         route = mcp_manager._resolve_tool_route(spec, tool_name)
+--- a/omnigent/spec/parser.py
++++ b/omnigent/spec/parser.py
+@@ -7,7 +7,7 @@ import logging
+ import os
+ import re
+ import sys
+-from collections.abc import Collection, Iterable, Mapping
++from collections.abc import Callable, Collection, Iterable, Mapping
+ from dataclasses import replace
+ from pathlib import Path
+ from typing import Literal, TypedDict, cast
+@@ -3151,6 +3151,33 @@ def expand_env_vars(
+     return result
+ 
+ 
++# An MCP header with exactly this value carries the ID of the session that uses
++# the server. The runner fills it in when it connects, so it is never read from
++# the environment, where it could be another session's ID.
++MCP_SESSION_ID_PLACEHOLDER = "${OMNIGENT_SESSION_ID}"
++
++
++def expand_mcp_headers(
++    headers: dict[str, str],
++    expand_fn: Callable[[dict[str, str]], dict[str, str]] = expand_env_vars,
++) -> dict[str, str]:
++    """
++    Expand environment variables in an MCP server's headers, leaving
++    :data:`MCP_SESSION_ID_PLACEHOLDER` values for the runner.
++
++    :param headers: The configured headers, e.g.
++        ``{"Authorization": "Bearer ${TOKEN}"}``.
++    :param expand_fn: Expands the references in a string-to-string dict.
++    :returns: A new dict with expanded values.
++    :raises OmnigentError: If a value contains an unresolved
++        environment variable reference after expansion.
++    """
++    return {
++        key: value if value == MCP_SESSION_ID_PLACEHOLDER else expand_fn({key: value})[key]
++        for key, value in headers.items()
++    }
++
++
+ # Matches $VAR or ${VAR} patterns that survived expansion.
+ # Excludes $$ (escaped dollar sign).
+ _UNRESOLVED_VAR_RE = re.compile(r"\$\{[^}]+\}|\$[A-Za-z_][A-Za-z0-9_]*")
+@@ -3317,7 +3344,7 @@ def _parse_inline_mcp_servers(
+                 f"Inline MCP server {name!r} 'headers' must be a mapping",
+                 code=ErrorCode.INVALID_INPUT,
+             )
+-        headers = expand_env_vars(raw_headers) if expand_env and raw_headers else raw_headers
++        headers = expand_mcp_headers(raw_headers) if expand_env and raw_headers else raw_headers
+         url_host_from_env = False
+         if url is not None:
+             url, url_host_from_env = _expand_mcp_url(str(url), expand_env=expand_env)
+@@ -3548,7 +3575,7 @@ def _parse_http_mcp_server(
+         transport="http",
+         url=url_str,
+         url_host_from_env=url_host_from_env,
+-        headers=expand_env_vars(headers) if expand_env else headers,
++        headers=expand_mcp_headers(headers) if expand_env else headers,
+         description=str(raw_description) if raw_description is not None else None,
+         tools=_parse_mcp_tool_allowlist(name, raw, yaml_file),
+         timeout=(

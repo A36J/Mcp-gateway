@@ -3,3 +3,4 @@ transport: http
 url: ${GATEWAY_URL}/mcp
 headers:
   Authorization: Bearer ${GATEWAY_KEY}
+  x-bf-session-id: ${OMNIGENT_SESSION_ID}
