@@ -12,6 +12,8 @@ import (
 	"github.com/A36J/Mcp-gateway/gateway/internal/store"
 	"github.com/maximhq/bifrost/core/schemas"
 	"github.com/maximhq/bifrost/framework/encrypt"
+	"github.com/maximhq/bifrost/plugins/governance"
+	"github.com/maximhq/bifrost/transports/v2/bifrost-http/lib"
 	upstream "github.com/maximhq/bifrost/transports/v2/bifrost-http/server"
 	"gorm.io/gorm"
 )
@@ -52,6 +54,18 @@ func (h *Handler) installGuardrailPlugin(ctx context.Context, s *upstream.Bifros
 		}
 	}
 	p := &guardrails.Plugin{Caller: webhook.NewClient(), CallbackURL: callbackURL, Headers: headers,
+		Resolve: func(ctx *schemas.BifrostContext, provider schemas.ModelProvider) {
+			g, err := lib.FindPluginAs[*governance.GovernancePlugin](s.Config, governance.PluginName)
+			if err != nil {
+				return
+			}
+			if provider != "" {
+				ctx.SetValue(schemas.BifrostContextKeyGovernanceRequestProvider, string(provider))
+			}
+			// An error comes back when governance evaluates the request,
+			// and refuses it there.
+			_, _ = g.ResolveAccess(ctx)
+		},
 		OnError: func(err error) { logger.Warn("gateway: %v", err) },
 		Reg:     h.Guardrails, Callbacks: h.GuardrailCallbacks, RoleOf: func(ctx context.Context, userID string) string {
 			var u store.User

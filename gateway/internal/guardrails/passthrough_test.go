@@ -175,3 +175,105 @@ func TestPassthroughNotAStream(t *testing.T) {
 		t.Error("not refused")
 	}
 }
+
+// Shapes that hid content from an input rule.
+func TestPassthroughInputHiding(t *testing.T) {
+	block := pluginWith(t, rule(t, 1, "input", "enforce", blockSecret))
+	for _, body := range []string{
+		`{"model":"m","input":"hello secret-42","Input":"hi"}`,
+		`{"model":"m","input":"hello secret-42","input":"hi"}`,
+		`{"model":"m","instructions":"secret-42","input":"x","In\u017ftructions":"hi"}`,
+		`{"model":"m","input":[{"role":"user","content":"secret-42","Content":"hi"}]}`,
+		`{"model":"m","input":[{"role":"user","content":"secret-42","content":"hi"}]}`,
+		`{"model":"m","input":[{"type":"brand_new_item","note":"secret-42"}],"metadata":{"a":"secret-42"}}`,
+		`{"model":"m","input":[{"type":"brand_new_item","note":"data: secret-42"}]}`,
+		`{"model":"m","input":[{"type":"brand_new_item","custom_id":"secret-42"}]}`,
+		`{"model":"m","input":[{"type":"brand_new_item","n":{"secret-42":1}}]}`,
+	} {
+		if blockedBy(block, codexCtx(), codexReq(body)) == nil {
+			t.Errorf("not blocked: %s", body)
+		}
+	}
+	redact := pluginWith(t, rule(t, 1, "input", "enforce", redactMail))
+	if req := codexReq(`{"model":"m","input":[{"role":"user","content":"bob@corp.com"}],"Input":[]}`); blockedBy(redact, codexCtx(), req) == nil {
+		t.Errorf("sent: %s", req.PassthroughRequest.Body)
+	}
+	// Fields that differ only in case are fine below the top level.
+	if e := blockedBy(block, codexCtx(), codexReq(`{"model":"m","input":[{"type":"local_shell_call","call_id":"c","action":{"type":"exec","command":["ls"],"env":{"http_proxy":"a","HTTP_PROXY":"b"}}}]}`)); e != nil {
+		t.Errorf("env: %+v", e)
+	}
+	if blockedBy(block, codexCtx(), codexReq(`{"model":"m","input":[{"type":"local_shell_call","call_id":"c","action":{"type":"exec","command":["ls"],"env":{"A":"secret-42"}}}]}`)) == nil {
+		t.Error("env was not checked")
+	}
+	socket := pluginWith(t, rule(t, 1, "output", "enforce", blockSecret))
+	if blockedBy(socket, codexCtx(), codexReq(`{"type":"response.create","Type":"","model":"m","input":"hi"}`)) == nil {
+		t.Error("an answer rule was switched off on a socket")
+	}
+}
+
+// Rules see who is calling: governance skips passthrough requests in the
+// phase the rules are evaluated in.
+func TestPassthroughIdentity(t *testing.T) {
+	r := compiled(t, store.GuardrailRule{ID: 1, Name: "r", Target: "llm", ApplyTo: "both", SamplingRate: 100, CELExpression: `user == "u1"`, OutputMode: "enforce"}, blockSecret)
+	p := pluginWith(t, r)
+	p.Resolve = func(ctx *schemas.BifrostContext, _ schemas.ModelProvider) {
+		ctx.SetValue(schemas.BifrostContextKeyUserID, "u1")
+	}
+	if blockedBy(p, codexCtx(), codexReq(strings.Replace(codexHello, "hello", "secret-42", 1))) == nil {
+		t.Error("the rule didn't select its user")
+	}
+}
+
+// Shapes that hid content from an output rule.
+func TestPassthroughAnswerHiding(t *testing.T) {
+	send := func(cfg regex.Config, frames ...string) (string, *schemas.BifrostError) {
+		p, ctx := pluginWith(t, rule(t, 1, "output", "enforce", cfg)), codexCtx()
+		if e := blockedBy(p, ctx, codexReq(codexHello)); e != nil {
+			t.Fatal(e.Error.Message)
+		}
+		var out strings.Builder
+		chunk := func(b string) *schemas.BifrostError {
+			r, e, _ := p.PostLLMHook(ctx, &schemas.BifrostResponse{PassthroughResponse: &schemas.BifrostPassthroughResponse{StatusCode: 200, Body: []byte(b)}}, nil)
+			if r != nil {
+				out.Write(r.PassthroughResponse.Body)
+			}
+			return e
+		}
+		for _, f := range frames {
+			chunk(f + "\n\n")
+		}
+		ctx.SetValue(schemas.BifrostContextKeyStreamEndIndicator, true)
+		e := chunk("")
+		return out.String(), e
+	}
+	for _, f := range []string{
+		`data: {"type":"response.new.delta","delta":"secret-42","note":"secret-42"}`,
+		`data: {"type":"response.new.thing","text":"secret-42"}`,
+		`data: {"type":"response.new.thing","code":"secret-42"}`,
+		`data: {"type":"response.new.thing","note":"data: secret-42"}`,
+		`data: {"type":"response.new.thing","custom_id":"secret-42"}`,
+		`data: {"type":"response.new.thing","n":{"secret-42":1}}`,
+	} {
+		if out, e := send(blockSecret, f); e == nil || strings.Contains(out, "secret-42") {
+			t.Errorf("%s: %v %s", f, e, out)
+		}
+	}
+	for _, f := range []string{": secret-42", "event: secret-42", "foo: secret-42"} {
+		if out, e := send(blockSecret, f+"\ndata: {\"type\":\"codex.rate_limits\",\"plan_type\":\"plus\"}"); e != nil || strings.Contains(out, "secret-42") || !strings.Contains(out, "plus") {
+			t.Errorf("%s: %v %s", f, e, out)
+		}
+	}
+	for _, f := range []string{
+		`data: {"type":"response.output_text.done","item_id":"m1","output_index":0,"content_index":0,"text":"mail bob@corp.com","new_copy":"mail bob@corp.com","n":{"bob@corp.com":["bob@corp.com"]}}`,
+		`data: {"type":"response.output_item.done","output_index":0,"item":{"id":"m1","type":"message","role":"assistant","content":[{"type":"output_text","text":"mail bob@corp.com","extra":"mail bob@corp.com"}]}}`,
+		`data: {"type":"response.new.thing","note":"mail bob@corp.com"}`,
+	} {
+		if out, e := send(redactMail, f); e != nil || strings.Contains(out, "bob@corp") || !strings.Contains(out, "mail ") {
+			t.Errorf("%s: %v %s", f, e, out)
+		}
+	}
+	// The request repeated in the answer isn't the model's.
+	if out, e := send(blockSecret, `data: {"type":"response.created","response":{"id":"r1","object":"response","status":"in_progress","instructions":"secret-42","output":[]}}`); e != nil || !strings.Contains(out, "secret-42") {
+		t.Errorf("echo: %v %s", e, out)
+	}
+}

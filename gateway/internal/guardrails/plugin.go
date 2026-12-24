@@ -61,6 +61,9 @@ type Plugin struct {
 	// Headers are the request headers custom guardrails receive
 	// (lower-case).
 	Headers []string
+	// Resolve settles who is calling, for a request that reaches this
+	// plugin before governance did; nil when nothing does.
+	Resolve func(ctx *schemas.BifrostContext, provider schemas.ModelProvider)
 	// OnError reports a custom guardrail that couldn't be evaluated.
 	OnError func(error)
 }
@@ -130,6 +133,10 @@ type streamState struct {
 	done    bool
 	// parts are transformed tool-call arguments, by their original JSON.
 	parts map[string]string
+	// Passthrough answers: values already evaluated, or their rewrite, and
+	// the values a rule replaced as a whole.
+	values map[string]bool
+	whole  map[string]string
 	// every is how many new characters custom redactors wait for.
 	every int
 	// seq counts the calls made for the stream.
@@ -178,6 +185,11 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 	if listsModels(req) {
 		return nil
 	}
+	if req.PassthroughRequest != nil && p.Resolve != nil {
+		// Governance settles who is calling before this hook, except for
+		// passthrough requests, and the rules select on it.
+		p.Resolve(ctx, req.PassthroughRequest.Provider)
+	}
 	// view is what the rules read: the request, or the one a passthrough
 	// body holds.
 	view, answer := req, req.RequestType
@@ -209,7 +221,7 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 	full := gv1.Options{IncludeReasoning: true, IncludeMedia: mediaIn || mediaOut}
 	convo := gv1.FromRequest(view, full)
 	if inner != nil {
-		addUnmapped(convo, view, req.PassthroughRequest.Body)
+		addUnmapped(convo, req.PassthroughRequest.Body)
 	}
 	if outCustom {
 		st.convo = convo
@@ -560,7 +572,7 @@ func isFinal(ctx *schemas.BifrostContext) bool {
 
 func (p *Plugin) newStream(ctx *schemas.BifrostContext) *streamState {
 	set := p.Reg.Get()
-	ss := &streamState{set: set, attempt: attemptOf(ctx), counter: map[string]int{}, choices: map[int]*choiceAcc{}, applied: map[string]string{}, parts: map[string]string{}, checked: map[string]bool{},
+	ss := &streamState{set: set, attempt: attemptOf(ctx), counter: map[string]int{}, choices: map[int]*choiceAcc{}, applied: map[string]string{}, parts: map[string]string{}, checked: map[string]bool{}, values: map[string]bool{}, whole: map[string]string{},
 		calls: map[string]streamCall{}, textDone: map[string]*schemas.BifrostResponsesStreamResponse{}}
 	if set == nil || len(set.Applicable(TargetLLM, PhaseOutput)) == 0 {
 		ss.set = nil
@@ -998,9 +1010,15 @@ func (p *Plugin) checkFinished(ctx *schemas.BifrostContext, st *reqState, c gv1.
 			slots[k] = sl
 		}
 	}
-	for _, k := range c.Contents() {
-		ss.checked[k] = true
+	remember := func() {
+		for _, k := range c.Contents() {
+			ss.checked[k] = true
+		}
+		for _, sl := range slots {
+			ss.values[sl.Get()] = true
+		}
 	}
+	remember()
 	out := p.evaluate(ctx, ss.set, Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Draws: st.draws, Counter: ss.counter, Texts: texts, Slots: slots,
 		Calls: p.calls(ctx, st, PhaseOutput, ss.next("final", 0), units)})
 	if !enforce {
@@ -1017,10 +1035,7 @@ func (p *Plugin) checkFinished(ctx *schemas.BifrostContext, st *reqState, c gv1.
 		ss.blocked = interventionError(st.reqType, out.Message, out.Code)
 		return true
 	}
-	// What the client gets now has been checked too.
-	for _, k := range c.Contents() {
-		ss.checked[k] = true
-	}
+	remember() // what the client gets now has been checked too
 	return false
 }
 

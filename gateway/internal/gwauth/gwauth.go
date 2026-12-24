@@ -418,7 +418,31 @@ func (h *Handler) serveOther(ctx *fasthttp.RequestCtx, method, path string, next
 		sendError(ctx, fasthttp.StatusUnauthorized, "authentication required")
 		return
 	}
+	if h.ownLoginSocket(ctx, path) {
+		sendError(ctx, fasthttp.StatusForbidden, profiles.ErrOwnLoginOnly())
+		return
+	}
 	next(ctx)
+}
+
+// ownLoginSocket reports a WebSocket opened with a subscription key
+// anywhere but on the route that signs in with the caller's own login. The
+// Responses socket dials the provider with a gateway key before governance
+// can refuse the request.
+func (h *Handler) ownLoginSocket(ctx *fasthttp.RequestCtx, path string) bool {
+	if h.GovStore == nil || len(ctx.Request.Header.Peek("Sec-WebSocket-Key")) == 0 || strings.HasPrefix(path, "/chatgpt_passthrough/") {
+		return false
+	}
+	values := []string{string(ctx.Request.Header.Peek(vkHeader)), bearerToken(ctx)}
+	for _, k := range vkKeyHeaders {
+		values = append(values, string(ctx.Request.Header.Peek(k)))
+	}
+	for _, v := range values {
+		if v = strings.TrimSpace(v); v != "" && h.GovStore.IsOwnLoginKey(ctx, v) {
+			return true
+		}
+	}
+	return false
 }
 
 // Virtual keys, read exactly as upstream reads them: x-bf-vk with any value,

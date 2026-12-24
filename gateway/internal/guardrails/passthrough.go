@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -44,71 +46,199 @@ func passthroughBody(req *schemas.BifrostRequest) (inner *schemas.BifrostRequest
 	if route.Wire != schemas.OpenAI || route.RequestType != schemas.ResponsesRequest {
 		return nil, false
 	}
-	res, err := passthroughparse.Parse(passthroughparse.Input{Provider: base, Model: r.Model, Method: r.Method, Path: r.Path, RequestBody: r.Body})
+	top, err := topLevel(r.Body)
+	if err != nil {
+		return nil, false
+	}
+	res, err := passthroughparse.Parse(passthroughparse.Input{Provider: base, Model: r.Model, Method: r.Method, Path: r.Path, RequestBody: parseable(r.Body, top)})
 	if err != nil || res == nil || res.Request == nil || res.Request.ResponsesRequest == nil {
 		return nil, false
 	}
-	var event struct {
-		Type string `json:"type"`
+	_, socket = top["type"]
+	return res.Request, socket
+}
+
+// readBy are the fields this code and the typed parse read by name.
+var readBy = []string{"input", "instructions", "model", "stream", "type"}
+
+var errAmbiguous = errors.New("the body can be read in more than one way")
+
+// topLevel reads the body's fields by their exact names. It refuses a body
+// that readers could disagree on: Go's typed parse ignores case and takes
+// the last of repeated fields, the provider may not.
+func topLevel(body []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := uniqueKeys(dec); err != nil {
+		return nil, err
 	}
-	_ = json.Unmarshal(r.Body, &event)
-	return res.Request, event.Type != ""
+	top, _ := decodeExact(body).(map[string]any)
+	if top == nil {
+		return nil, errAmbiguous
+	}
+	for k := range top {
+		for _, name := range readBy {
+			if k != name && strings.EqualFold(k, name) {
+				return nil, errAmbiguous
+			}
+		}
+	}
+	return top, nil
+}
+
+// parseable is the body as the typed parse can read it: a shell call's
+// environment is an object, which the parse has no type for. addUnmapped
+// still checks it, from the body itself.
+func parseable(body []byte, top map[string]any) []byte {
+	items, _ := top["input"].([]any)
+	found := false
+	for _, it := range items {
+		item, _ := it.(map[string]any)
+		action, _ := item["action"].(map[string]any)
+		if _, ok := action["env"].(map[string]any); ok {
+			delete(action, "env")
+			found = true
+		}
+	}
+	if !found {
+		return body
+	}
+	out, err := json.Marshal(top)
+	if err != nil {
+		return body
+	}
+	return out
+}
+
+// uniqueKeys reads one value and fails on an object that repeats a field.
+func uniqueKeys(dec *json.Decoder) error {
+	t, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	open, ok := t.(json.Delim)
+	if !ok {
+		return nil
+	}
+	seen := map[string]bool{}
+	for dec.More() {
+		if open == '{' {
+			k, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			name, _ := k.(string)
+			if seen[name] {
+				return errAmbiguous
+			}
+			seen[name] = true
+		}
+		if err := uniqueKeys(dec); err != nil {
+			return err
+		}
+	}
+	_, err = dec.Token()
+	return err
+}
+
+// decodeExact decodes a document with its numbers as written.
+func decodeExact(b []byte) any {
+	var v any
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	if dec.Decode(&v) != nil {
+		return nil
+	}
+	return v
 }
 
 // conversationOf is the part of a Responses body that holds its content.
 func conversationOf(body []byte) any {
-	var c struct {
-		Instructions any `json:"instructions"`
-		Input        any `json:"input"`
-	}
-	_ = json.Unmarshal(body, &c)
-	return []any{c.Instructions, c.Input}
+	top, _ := decodeExact(body).(map[string]any)
+	return []any{top["instructions"], top["input"]}
 }
 
-// addUnmapped adds the texts of the body that the typed request has no
-// field for: they are sent too, so the rules must see them.
-func addUnmapped(convo *gv1.Built, typed *schemas.BifrostRequest, body []byte) {
-	known, err := json.Marshal([]any{typed.ResponsesRequest.Input, typed.ResponsesRequest.Params})
-	if err != nil {
-		known = nil
-	}
-	for i, text := range unmapped(conversationOf(body), known) {
-		// A replacement reaches the body through rewritePassthrough.
-		convo.Slots[fmt.Sprintf("x%d", i)] = gv1.Slot{Get: func() string { return text }, Set: func(s string) { text = s }}
-	}
-}
-
-// unmapped lists the strings of doc that its typed rendering lacks, except
-// identifiers and encrypted content.
-func unmapped(doc any, typed []byte) []string {
-	var t any
-	_ = json.Unmarshal(typed, &t)
+// addUnmapped adds the texts of the body that no slot of the conversation
+// holds: they are sent too, so the rules must see them.
+func addUnmapped(convo *gv1.Built, body []byte) {
 	seen := map[string]bool{}
-	eachString(t, "", func(_, s string) { seen[s] = true })
-	var out []string
-	eachString(doc, "", func(key, s string) {
-		if s == "" || seen[s] || key == "type" || key == "id" || key == "encrypted_content" || strings.HasSuffix(key, "_id") || strings.HasPrefix(s, "data:") {
+	for _, sl := range convo.Slots {
+		seen[sl.Get()] = true
+	}
+	n := 0
+	eachText(conversationOf(body), nil, "", func(text string) {
+		if seen[text] {
 			return
 		}
-		seen[s] = true
-		out = append(out, s)
+		seen[text] = true
+		// A replacement reaches the body through rewritePassthrough.
+		convo.Slots[fmt.Sprintf("x%d", n)] = gv1.Slot{Get: func() string { return text }, Set: func(s string) { text = s }}
+		n++
 	})
-	return out
 }
 
-func eachString(v any, key string, fn func(key, s string)) {
-	switch n := v.(type) {
+// eachText calls fn with every text of doc that its typed rendering doesn't
+// hold at the same place: strings, long numbers, and field names that
+// aren't plain ones. Identifiers, encrypted content and binary data are
+// left out.
+func eachText(doc, typed any, key string, fn func(string)) {
+	switch n := doc.(type) {
 	case string:
-		fn(key, n)
+		if n != "" && !reflect.DeepEqual(doc, typed) && !opaque(key, n) {
+			fn(n)
+		}
+	case json.Number:
+		if len(n) >= minNumber && !reflect.DeepEqual(doc, typed) && !strings.HasSuffix(key, "_at") {
+			fn(n.String())
+		}
 	case []any:
-		for _, x := range n {
-			eachString(x, key, fn)
+		t, _ := typed.([]any)
+		for i, x := range n {
+			var tx any
+			if len(t) == len(n) {
+				tx = t[i]
+			}
+			eachText(x, tx, key, fn)
 		}
 	case map[string]any:
+		t, _ := typed.(map[string]any)
 		for k, x := range n {
-			eachString(x, k, fn)
+			tx, known := t[k]
+			if !known && !plainName(k) {
+				fn(k)
+			}
+			eachText(x, tx, k, fn)
 		}
 	}
+}
+
+// opaque reports a value that isn't text: an identifier, encrypted content
+// or a file's bytes.
+func opaque(key, s string) bool {
+	switch key {
+	case "id", "call_id", "item_id", "response_id", "encrypted_content":
+		return true
+	}
+	if head, _, ok := strings.Cut(s[:min(len(s), 200)], ","); ok && strings.HasPrefix(head, "data:") && strings.HasSuffix(head, ";base64") {
+		s = s[len(head)+1:]
+	} else if len(s) < 256 {
+		return false
+	}
+	for _, c := range []byte(s) {
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '+' || c == '/' || c == '=') {
+			return false
+		}
+	}
+	return true
+}
+
+func plainName(k string) bool {
+	for _, c := range []byte(k) {
+		if !(c >= 'a' && c <= 'z' || c == '_') {
+			return false
+		}
+	}
+	return len(k) <= 40
 }
 
 var errStillThere = errors.New("the body still holds text that was to be redacted")
@@ -125,7 +255,7 @@ func rewritePassthrough(ctx *schemas.BifrostContext, r *schemas.BifrostPassthrou
 		return err
 	}
 	left := false
-	eachString(conversationOf(body), "", func(_, s string) {
+	eachText(conversationOf(body), nil, "", func(s string) {
 		for from, to := range repl {
 			left = left || (from != "" && !strings.Contains(to, from) && strings.Contains(s, from))
 		}
@@ -250,15 +380,20 @@ func (p *Plugin) postPassthrough(ctx *schemas.BifrostContext, st *reqState, resp
 	return resp, nil, nil
 }
 
+// echoes are the fields of a response that repeat the request.
+var echoes = []string{"instructions", "tools", "tool_choice", "metadata", "text", "prompt", "reasoning", "model", "user", "safety_identifier", "prompt_cache_key"}
+
 // checkFrame runs one event through the Responses checks and returns the
-// event to send. ok is false for one that can't be read.
+// event to send, rebuilt from its data alone. ok is false for one that
+// can't be read.
 func (p *Plugin) checkFrame(ctx *schemas.BifrostContext, st *reqState, frame []byte) (out []byte, ok bool) {
-	data := frameData(frame)
-	if len(bytes.TrimSpace(data)) == 0 {
+	ss := st.out
+	data := bytes.TrimSpace(frameData(frame))
+	if len(data) == 0 {
 		return nil, isEventStream(frame) // a comment, or an event without content
 	}
 	if bytes.Equal(data, []byte("[DONE]")) {
-		return frame, true
+		return []byte("data: [DONE]"), true
 	}
 	var ev schemas.BifrostResponsesStreamResponse
 	if json.Unmarshal(data, &ev) != nil || ev.Type == "" {
@@ -268,70 +403,110 @@ func (p *Plugin) checkFrame(ctx *schemas.BifrostContext, st *reqState, frame []b
 	if err != nil {
 		return nil, false
 	}
-	var doc any
-	_ = json.Unmarshal(data, &doc)
-	repl := map[string]string{}
-	for _, text := range unmapped(doc, was) {
-		if v := schemas.ApplyLiteralReplacements(text, st.out.applied); v != text {
-			repl[text], text = v, v
-		}
-		if st.out.checked[gv1.PieceKey("text", "", text)] {
-			continue
-		}
-		from := text
-		slot := gv1.Slot{Get: func() string { return text }, Set: func(s string) { repl[from], text = s, s }}
-		if p.checkFinished(ctx, st, gv1.FromPieces(0, nil, []gv1.Piece{{Type: "text", Slot: slot}})) {
-			return nil, true
-		}
-	}
-	resp := &schemas.BifrostResponse{ResponsesStreamResponse: &ev}
-	resp, bErr, _ := p.postResponsesStream(ctx, st, resp, false)
-	if bErr != nil || st.out.blocked != nil || resp == nil || resp.ResponsesStreamResponse == nil {
+	resp, bErr, _ := p.postResponsesStream(ctx, st, &schemas.BifrostResponse{ResponsesStreamResponse: &ev}, false)
+	if bErr != nil || ss.blocked != nil || resp == nil || resp.ResponsesStreamResponse == nil {
 		return nil, true
 	}
-	now, err := json.Marshal(resp.ResponsesStreamResponse)
+	sent := resp.ResponsesStreamResponse
+	now, err := json.Marshal(sent)
 	if err != nil {
 		return nil, false
 	}
-	if bytes.Equal(was, now) && len(repl) == 0 {
-		return frame, true
-	}
-	if data, err = gv1.Overlay(data, was, now); err != nil {
-		return nil, false
-	}
-	if len(repl) > 0 {
-		if data, err = replaceStrings(data, repl); err != nil {
+	if !bytes.Equal(was, now) {
+		if data, err = gv1.Overlay(data, was, now); err != nil {
 			return nil, false
 		}
 	}
-	return fmt.Appendf(nil, "event: %s\ndata: %s", resp.ResponsesStreamResponse.Type, data), true
-}
-
-// replaceStrings swaps whole string values of a JSON document.
-func replaceStrings(data []byte, repl map[string]string) ([]byte, error) {
-	var doc any
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.UseNumber()
-	if err := dec.Decode(&doc); err != nil {
-		return nil, err
+	doc, _ := decodeExact(data).(map[string]any)
+	if doc == nil {
+		return nil, false
 	}
-	var walk func(v any) any
-	walk = func(v any) any {
-		switch n := v.(type) {
-		case string:
-			if to, ok := repl[n]; ok {
-				return to
-			}
-		case []any:
-			for i := range n {
-				n[i] = walk(n[i])
-			}
-		case map[string]any:
-			for k := range n {
-				n[k] = walk(n[k])
+	// What the typed event has no field for is checked on its own, and so
+	// are the event's own texts when no .done check covers them.
+	typed, _ := decodeExact(now).(map[string]any)
+	for k := range typed {
+		switch k {
+		case "type", "delta", "obfuscation", "item", "part", "response", "annotation", "partial_image_b64":
+		default:
+			if _, text := typed[k].(string); text {
+				delete(typed, k)
 			}
 		}
-		return v
 	}
-	return json.Marshal(walk(doc))
+	var texts []gv1.Piece
+	view := maps.Clone(doc)
+	delete(view, "obfuscation")
+	if ss.mode == streamPass {
+		delete(view, "delta") // a fragment
+	}
+	if r, _ := view["response"].(map[string]any); r != nil {
+		r = maps.Clone(r)
+		for _, k := range echoes {
+			delete(r, k)
+		}
+		view["response"] = r
+	}
+	eachText(view, typed, "", func(s string) {
+		if !ss.values[s] {
+			ss.values[s] = true
+			texts = append(texts, gv1.Piece{Type: "text", Slot: gv1.Slot{Get: func() string { return s }, Set: func(v string) { ss.whole[s] = v }}})
+		}
+	})
+	if len(texts) > 0 && p.checkFinished(ctx, st, gv1.FromPieces(0, nil, texts)) {
+		return nil, true
+	}
+	if ss.mode != streamPass {
+		if v, changed := replaceTexts(doc, "", ss.whole, ss.applied); changed {
+			if data, err = json.Marshal(v); err != nil {
+				return nil, false
+			}
+		}
+	}
+	var line bytes.Buffer // data that spans lines would need more than one
+	if json.Compact(&line, data) != nil {
+		return nil, false
+	}
+	return fmt.Appendf(nil, "event: %s\ndata: %s", sent.Type, line.Bytes()), true
+}
+
+// replaceTexts puts the replacements into every text of a document: whole
+// values first, then the parts of any other.
+func replaceTexts(v any, key string, whole, parts map[string]string) (any, bool) {
+	text := func(s string) string {
+		if to, ok := whole[s]; ok {
+			return to
+		}
+		return schemas.ApplyLiteralReplacements(s, parts)
+	}
+	switch n := v.(type) {
+	case string:
+		if key == "type" || opaque(key, n) {
+			return v, false
+		}
+		to := text(n)
+		return to, to != n
+	case json.Number:
+		if to := text(n.String()); len(n) >= minNumber && to != n.String() {
+			return to, true
+		}
+	case []any:
+		changed := false
+		for i := range n {
+			x, c := replaceTexts(n[i], key, whole, parts)
+			n[i], changed = x, changed || c
+		}
+		return n, changed
+	case map[string]any:
+		out, changed := make(map[string]any, len(n)), false
+		for k, x := range n {
+			x, c := replaceTexts(x, k, whole, parts)
+			to := k
+			if !plainName(k) {
+				to = text(k)
+			}
+			out[to], changed = x, changed || c || to != k
+		}
+		return out, changed
+	}
+	return v, false
 }

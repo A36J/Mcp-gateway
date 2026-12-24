@@ -1,6 +1,7 @@
 package profiles
 
 import (
+	"context"
 	"errors"
 
 	"github.com/maximhq/bifrost/core/schemas"
@@ -51,3 +52,12 @@ func checkOwnLogin(ctx *schemas.BifrostContext, provider schemas.ModelProvider) 
 	}
 	return nil
 }
+
+// IsOwnLoginKey reports whether value is a subscription key.
+func (s *Store) IsOwnLoginKey(ctx context.Context, value string) bool {
+	vk, ok := s.GetVirtualKey(ctx, value)
+	return ok && vk != nil && s.Index.Get(ctx).OwnLogin[vk.ID]
+}
+
+// ErrOwnLoginOnly is the refusal of a subscription key without a login.
+func ErrOwnLoginOnly() string { return errOwnLoginOnly.Error() }
