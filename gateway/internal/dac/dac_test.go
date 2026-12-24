@@ -227,3 +227,19 @@ func TestDimension(t *testing.T) {
 		t.Error("all-data must not set a dimension scope")
 	}
 }
+
+// A read between a write's bump and its commit must not leave the old answer
+// cached.
+func TestSettleDropsAnswersReadBeforeCommit(t *testing.T) {
+	db, r := fixture(t)
+	r.Settle(func() {
+		r.Bump() // the store callback, inside the transaction
+		if got := visible(t, db, r, store.DACTeam, "gw_users"); slices.Contains(got, "cust") {
+			t.Fatal("cust visible before joining T2")
+		}
+		db.Create(&store.TeamMember{TeamID: "T2", UserID: "me", Source: "manual"}) // stands for the commit
+	})
+	if got := visible(t, db, r, store.DACTeam, "gw_users"); !slices.Contains(got, "cust") {
+		t.Fatal("the answer read before the commit stayed cached")
+	}
+}

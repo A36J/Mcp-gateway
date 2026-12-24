@@ -35,6 +35,31 @@ func OnInvalidate(f func()) {
 	}
 }
 
+func invalidate(r *Resolver) {
+	if r != nil {
+		r.Bump()
+	}
+	if ls := listeners.Load(); ls != nil {
+		for _, f := range *ls {
+			f()
+		}
+	}
+}
+
+// Settle runs a write request and invalidates once more if it changed who
+// sees what. The callbacks below fire inside the write's transaction, so a
+// read that lands before the commit would otherwise cache the old answer
+// until the TTL.
+func (r *Resolver) Settle(write func()) {
+	before := r.epoch.Load()
+	defer func() {
+		if r.epoch.Load() != before {
+			invalidate(r)
+		}
+	}()
+	write()
+}
+
 // invalidating are the tables whose writes change who sees what.
 var invalidating = map[string]bool{
 	"governance_teams": true, "governance_customers": true, "governance_virtual_keys": true,
@@ -57,14 +82,7 @@ func RegisterCallbacks(role storehooks.Role, db *gorm.DB) {
 	_ = cb.Create().Before("gorm:create").Register("gateway:vk_created_by", stampCreator)
 	bump := func(tx *gorm.DB) {
 		if tx.Error == nil && tx.Statement != nil && invalidating[tx.Statement.Table] {
-			if r := current.Load(); r != nil {
-				r.Bump()
-			}
-			if ls := listeners.Load(); ls != nil {
-				for _, f := range *ls {
-					f()
-				}
-			}
+			invalidate(current.Load())
 		}
 	}
 	_ = cb.Create().After("gorm:create").Register("gateway:dac_bump_create", bump)

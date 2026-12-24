@@ -153,6 +153,7 @@ func (h *Handler) logout(ctx *fasthttp.RequestCtx) {
 		reqCtx := context.Background()
 		if sess, user, _, err := h.Accounts.ValidateSession(reqCtx, raw); err == nil && sess != nil {
 			_ = h.Accounts.RevokeSession(reqCtx, sess.ID)
+			h.endProviderSession(sess)
 			h.recordAuth(ctx, "auth.logout", user, "success", "", sessionMethod(sess))
 			if h.CloseWS != nil {
 				h.CloseWS(sess.ID)
@@ -162,6 +163,28 @@ func (h *Handler) logout(ctx *fasthttp.RequestCtx) {
 	clearSessionCookie(ctx, h.Settings())
 	// Idempotent, like upstream's logout: 200 whether or not a session existed.
 	writeJSON(ctx, fasthttp.StatusOK, map[string]string{"message": "Logout successful"})
+}
+
+// endProviderSession signs the user out at the identity provider too, so the
+// next visit asks them to sign in again. Best effort and in the background:
+// the gateway session is already gone, and a slow or absent provider must not
+// hold up the sign-out.
+func (h *Handler) endProviderSession(sess *store.Session) {
+	p := h.activeProvider()
+	if p == nil || sess.ProviderID == nil || *sess.ProviderID != p.Row.ID {
+		return
+	}
+	rt, err := h.Accounts.RefreshToken(sess)
+	if err != nil || rt == "" {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := p.Client.EndSession(ctx, rt); err != nil && h.Logger != nil {
+			h.Logger.Warn("gateway: signing out at the identity provider: %v", err)
+		}
+	}()
 }
 
 // ssoLogin starts an Authorization Code flow with PKCE.

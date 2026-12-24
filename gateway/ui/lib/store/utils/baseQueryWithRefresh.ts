@@ -3,6 +3,7 @@
 // if that fails, the user goes to the login page. The core dashboard skips
 // its own 401 redirect in enterprise mode, so this is the only one.
 import "../../brandStrings";
+import "../../codeEditorAssets";
 
 import type { BaseQueryFn } from "@reduxjs/toolkit/query/react";
 import { getSuppressGlobal401 } from "@/lib/store/apis/tempToken";

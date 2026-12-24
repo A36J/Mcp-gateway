@@ -9,7 +9,10 @@ package brand
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
 	"regexp"
+	"strings"
 
 	"github.com/valyala/fasthttp"
 )
@@ -54,11 +57,35 @@ var shellReplacements = []struct{ from, to []byte }{
 // dashboard has no reason to contact it.
 var prefetch = regexp.MustCompile(`(?m)^\s*<link rel="(dns-prefetch|preconnect)" href="https://getbifrost\.ai"\s*/>\s*\n`)
 
-// RewriteShell is an upstream handlers.ShellRewriter.
-func RewriteShell(_ *fasthttp.RequestCtx, data []byte) []byte {
+// inlineScript matches the shell's own inline scripts (those without src).
+var inlineScript = regexp.MustCompile(`(?s)<script(?:\s+type="[^"]*")?>(.*?)</script>`)
+
+// contentPolicy lets the dashboard load and contact nothing but the gateway
+// itself. The shell's inline scripts are allowed by hash, so injected ones
+// don't run. Images are limited too: logs show text written by models and
+// callers, and an image link in it could carry data out. Styles stay open to
+// inline use, which the UI libraries need.
+func contentPolicy(shell []byte) string {
+	var b strings.Builder
+	b.WriteString("default-src 'self'; script-src 'self'")
+	for _, m := range inlineScript.FindAllSubmatch(shell, -1) {
+		sum := sha256.Sum256(m[1])
+		b.WriteString(" 'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'")
+	}
+	b.WriteString("; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data: blob:; " +
+		"worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'")
+	return b.String()
+}
+
+// RewriteShell is an upstream handlers.ShellRewriter. It also sets the
+// page's content security policy, which depends on the final markup.
+func RewriteShell(ctx *fasthttp.RequestCtx, data []byte) []byte {
 	out := prefetch.ReplaceAll(data, nil)
 	for _, r := range shellReplacements {
 		out = bytes.ReplaceAll(out, r.from, r.to)
+	}
+	if ctx != nil {
+		ctx.Response.Header.Set("Content-Security-Policy", contentPolicy(out))
 	}
 	return out
 }

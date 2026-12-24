@@ -40,6 +40,8 @@ type Issuer struct {
 	// NoRefreshIDToken leaves the id_token out of refresh responses, as some
 	// providers do.
 	NoRefreshIDToken bool
+	// LoggedOut receives the form of each logout or revocation call.
+	LoggedOut chan url.Values
 
 	key    *rsa.PrivateKey
 	prefix string // "/realms/<realm>" for a Keycloak-style issuer
@@ -60,7 +62,7 @@ func New(clientID, realm string) *Issuer {
 	if err != nil {
 		panic(err)
 	}
-	is := &Issuer{ClientID: clientID, Claims: map[string]any{}, TokenTTL: time.Hour, key: key, code: map[string]pendingCode{}}
+	is := &Issuer{ClientID: clientID, Claims: map[string]any{}, TokenTTL: time.Hour, key: key, code: map[string]pendingCode{}, LoggedOut: make(chan url.Values, 8)}
 	mux := http.NewServeMux()
 	is.Server = httptest.NewServer(mux)
 	prefix := ""
@@ -72,6 +74,14 @@ func New(clientID, realm string) *Issuer {
 	mux.HandleFunc(prefix+"/jwks", is.jwks)
 	mux.HandleFunc(prefix+"/authorize", is.authorize)
 	mux.HandleFunc(prefix+"/token", is.token)
+	for _, path := range []string{"/logout", "/revoke"} {
+		mux.HandleFunc(prefix+path, func(w http.ResponseWriter, r *http.Request) {
+			_ = r.ParseForm()
+			r.PostForm.Set("path", path)
+			is.LoggedOut <- r.PostForm
+			w.WriteHeader(http.StatusNoContent)
+		})
+	}
 	return is
 }
 
@@ -93,6 +103,8 @@ func (is *Issuer) discovery(w http.ResponseWriter, _ *http.Request) {
 		"authorization_endpoint":                iss + "/authorize",
 		"token_endpoint":                        iss + "/token",
 		"jwks_uri":                              iss + "/jwks",
+		"end_session_endpoint":                  iss + "/logout",
+		"revocation_endpoint":                   iss + "/revoke",
 		"response_types_supported":              []string{"code"},
 		"subject_types_supported":               []string{"public"},
 		"id_token_signing_alg_values_supported": []string{"RS256"},

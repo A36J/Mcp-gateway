@@ -183,13 +183,20 @@ func (h *Handler) Wrap(next fasthttp.RequestHandler) fasthttp.RequestHandler {
 					return
 				}
 			}
-			if h.serveGW(ctx, p, method, path) {
-				return
+			serve := func() {
+				if h.serveGW(ctx, p, method, path) {
+					return
+				}
+				h.beforeUpstream(ctx, method, path)
+				next(ctx)
+				h.afterUpstream(ctx, method, path)
+				h.revealAfterUpstream(ctx, p, method, path)
 			}
-			h.beforeUpstream(ctx, method, path)
-			next(ctx)
-			h.afterUpstream(ctx, method, path)
-			h.revealAfterUpstream(ctx, p, method, path)
+			if isSafeMethod(ctx) || h.DAC == nil {
+				serve()
+			} else {
+				h.DAC.Settle(serve)
+			}
 		case isManagement(path):
 			next(ctx) // public upstream /api route
 		default:

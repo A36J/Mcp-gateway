@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -194,6 +195,51 @@ func (c *Client) Refresh(ctx context.Context, refreshToken string) (*Tokens, err
 		out.RefreshToken = refreshToken
 	}
 	return out, nil
+}
+
+// EndSession ends the sign-in behind a refresh token at the provider, from
+// the server, so signing out needs no extra redirect. Keycloak's logout
+// endpoint takes the refresh token and ends the whole provider session. Other
+// providers get a standard token revocation (RFC 7009), which ends the grant
+// but may leave the provider's own browser session. It reports whether the
+// provider offers either.
+func (c *Client) EndSession(ctx context.Context, refreshToken string) (bool, error) {
+	var meta struct {
+		EndSession string `json:"end_session_endpoint"`
+		Revocation string `json:"revocation_endpoint"`
+	}
+	if refreshToken == "" || c.provider.Claims(&meta) != nil {
+		return false, nil
+	}
+	form := url.Values{"client_id": {c.cfg.ClientID}}
+	if c.cfg.ClientSecret != "" {
+		form.Set("client_secret", c.cfg.ClientSecret)
+	}
+	endpoint := meta.Revocation
+	if c.cfg.Type == TypeKeycloak && meta.EndSession != "" {
+		endpoint = meta.EndSession
+		form.Set("refresh_token", refreshToken)
+	} else {
+		form.Set("token", refreshToken)
+		form.Set("token_type_hint", "refresh_token")
+	}
+	if endpoint == "" {
+		return false, nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
+	if err != nil {
+		return true, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return true, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return true, fmt.Errorf("the provider answered %d", resp.StatusCode)
+	}
+	return true, nil
 }
 
 var errNoIDToken = errors.New("token response has no id_token")

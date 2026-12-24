@@ -297,6 +297,15 @@ func TestSSOSignInSessionAndCSRF(t *testing.T) {
 	if ctx := e.do("GET", "/api/providers", nil, jar, ""); ctx.Response.StatusCode() != 401 {
 		t.Fatal("session still valid after logout")
 	}
+	// The provider's own session ends too.
+	select {
+	case form := <-e.issuer.LoggedOut:
+		if form.Get("path") != "/logout" || form.Get("client_id") != "gw" || !strings.HasPrefix(form.Get("refresh_token"), "rt-") {
+			t.Fatalf("provider logout: %v", form)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the provider was not told about the sign-out")
+	}
 }
 
 func TestRefusedSignInRedirectsWithReason(t *testing.T) {

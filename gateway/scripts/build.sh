@@ -58,6 +58,10 @@ if [ "${SKIP_UI:-0}" != "1" ]; then
 
 	rm -rf "$embed_dir"
 	cp -r "$repo_root/ui/out" "$embed_dir"
+	# The code editor's engine, served by the gateway instead of a CDN
+	# (gateway/ui/lib/codeEditorAssets.ts).
+	mkdir -p "$embed_dir/monaco"
+	cp -r "$repo_root/ui/node_modules/monaco-editor/min/vs" "$embed_dir/monaco/vs"
 	echo "Placeholder. gateway/scripts/build.sh replaces this directory with the built dashboard." >"$embed_dir/.placeholder"
 fi
 
