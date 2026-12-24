@@ -107,13 +107,13 @@ A working spike to start from is in `/home/user/spike/t` (`mock.py`, `home/confi
 - Consumes: `MockGateway` and `run_turn` from Task 1.
 - Produces: `scripts/install_omnigent.py`, which installs `omnigent==0.27.0` and applies every patch in `patches/` to the installed package, on all three systems, and fails if a patch doesn't apply cleanly.
 
-- [ ] **Step 1:** Write `test_session_id_on_every_request`: a turn with `USE_ECHO` makes at least two model requests, all with the same non-empty `x-bf-session-id` of at most 255 characters; a second `run_turn` has a different one. Run it and check it fails.
-- [ ] **Step 2:** Change the provider settings that `omnigent/inner/pi_executor.py` writes for Pi so that a non-Databricks gateway provider's `headers` include `x-bf-session-id` set to the Omnigent session's ID. Databricks routes keep their current headers.
+- [ ] **Step 1:** Write `test_session_id_on_every_request`: a turn with `USE_ECHO` makes at least two model requests and one MCP `tools/call`, all with the same non-empty `x-bf-session-id` of at most 255 characters; a second `run_turn` has a different one. The MCP setup requests (`initialize`, `tools/list`) carry it too if the connection belongs to one session; if Omnigent shares a connection between sessions, the ID must be per call and never another session's. Run it and check it fails.
+- [ ] **Step 2:** Change the provider settings that `omnigent/inner/pi_executor.py` writes for Pi so that a non-Databricks gateway provider's `headers` include `x-bf-session-id` set to the Omnigent session's ID. Databricks routes keep their current headers. Do the same for the MCP connection, only when its server is configured to receive it: a header value of `${OMNIGENT_SESSION_ID}` in `tools/mcp/gateway.yaml` is replaced with the session's ID. No other MCP server receives the ID.
 - [ ] **Step 3:** Save it as a patch against the 0.27.0 wheel's files, and write the install script.
 - [ ] **Step 4:** In a fresh virtual environment, run the script and then `pytest trial -v`. Expected: all pass, skip or are a recorded xfail.
 - [ ] **Step 5:** Commit.
 
-MCP calls need the same label. The gateway is choosing the header for them, so that belongs to the next plan.
+The header name and its use on both paths come from the gateway's agreed routes, `client-routes-v1.md` in the project's files: one random ID per app session, at most 255 characters.
 
 ### Task 5: Test against the real gateway
 
