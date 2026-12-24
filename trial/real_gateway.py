@@ -1,0 +1,197 @@
+"""Run the real gateway for a test, with one person set up the way the product does it.
+
+The gateway keeps a temporary data folder and has ``MockGateway`` as its model
+provider and MCP server. The person signs in at a stand-in identity provider,
+holds an access profile, and uses an app key that the gateway issued to them.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import socket
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from trial.identity_provider import CLIENT_ID, IdentityProvider
+from trial.mock_gateway import MODEL, MockGateway
+
+ADMIN_EMAIL = "admin@trial.test"
+PERSON_EMAIL = "person@trial.test"
+MCP_SERVER = "tools"  # The gateway puts it before each tool's name: tools-echo.
+BLOCKED = "SECRET-123"
+START_TIMEOUT = 60
+
+
+class RealGateway:
+    """Serve the gateway on 127.0.0.1 for the duration of a ``with`` block.
+
+    ``upstream`` must be serving already. ``data`` is an empty folder.
+    """
+
+    def __init__(self, binary: Path, data: Path, upstream: MockGateway) -> None:
+        self.url = f"http://127.0.0.1:{_free_port()}"
+        self.key = ""  # Set once the person is set up.
+        self._binary = binary
+        self._data = data
+        self._upstream = upstream
+        self._password = secrets.token_urlsafe(24)
+        self._identity_provider = IdentityProvider()
+        # trust_env: never through a proxy. Origin: the gateway asks for it on writes.
+        self._admin = httpx.Client(
+            base_url=self.url, headers={"Origin": self.url}, timeout=30, trust_env=False
+        )
+
+    def __enter__(self) -> RealGateway:
+        self._start_process()
+        self._identity_provider.start()
+        try:
+            self._wait_until_healthy()
+            self._set_up()
+        except BaseException:
+            self.__exit__()
+            raise
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self._admin.close()
+        self._process.terminate()
+        try:
+            self._process.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            self._process.kill()
+            self._process.wait()
+        self._identity_provider.stop()
+
+    def log_entries(self) -> list[dict]:
+        """The gateway's log of model requests and MCP tool calls, oldest first.
+
+        The gateway writes an entry about 5 seconds after the request.
+        """
+        models = self._call("GET", "/api/logs?limit=100")["logs"]
+        tools = self._call("GET", "/api/mcp-logs?limit=100")["logs"]
+        return sorted(models + tools, key=lambda entry: entry["timestamp"])
+
+    def _start_process(self) -> None:
+        # By default the gateway downloads model prices. The trial needs none.
+        prices = self._data / "prices.json"
+        prices.write_text("{}", encoding="utf-8")
+        pricing = {
+            "pricing_url": prices.as_uri(),
+            "model_parameters_url": prices.as_uri(),
+            "mcp_library_sync_interval": 0,
+        }
+        config = {"framework": {"pricing": pricing}}
+        (self._data / "config.json").write_text(json.dumps(config), encoding="utf-8")
+
+        inherited = ("GATEWAY_", "BIFROST_")
+        env = {name: value for name, value in os.environ.items() if not name.startswith(inherited)}
+        env.update(GATEWAY_ADMIN_EMAIL=ADMIN_EMAIL, GATEWAY_ADMIN_PASSWORD=self._password)
+        address = httpx.URL(self.url)
+        command = [self._binary, "-host", address.host, "-port", str(address.port)]
+        command += ["-app-dir", self._data]
+        with (self._data / "gateway.log").open("wb") as log:
+            self._process = subprocess.Popen(
+                command, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log
+            )
+
+    def _wait_until_healthy(self) -> None:
+        deadline = time.monotonic() + START_TIMEOUT
+        while self._process.poll() is None and time.monotonic() < deadline:
+            try:
+                if self._admin.get("/health").is_success:
+                    return
+            except httpx.TransportError:
+                pass  # Not listening yet.
+            time.sleep(0.2)
+        log = (self._data / "gateway.log").read_text(encoding="utf-8", errors="replace")
+        raise RuntimeError(f"The gateway didn't start:\n{log[-5000:]}")
+
+    def _set_up(self) -> None:
+        login = {"username": ADMIN_EMAIL, "password": self._password}
+        self._call("POST", "/api/session/login", login)
+        self._add_upstream()
+        self._add_guardrail()
+        self._add_person()
+
+    def _add_upstream(self) -> None:
+        network = {"base_url": f"{self._upstream.url}/anthropic"}
+        self._call("POST", "/api/providers", {"provider": "anthropic", "network_config": network})
+        key = {"name": "stand-in", "value": "sk-upstream-test", "models": ["*"], "weight": 1}
+        self._call("POST", "/api/providers/anthropic/keys", key)
+        server = {
+            "name": MCP_SERVER,
+            "connection_type": "http",
+            "connection_string": f"{self._upstream.url}/mcp",
+            "auth_type": "none",
+            "tools_to_execute": ["*"],
+        }
+        self._call("POST", "/api/mcp/client", server)
+
+    def _add_guardrail(self) -> None:
+        patterns = [{"pattern": BLOCKED, "description": "Trial secret", "action": "block"}]
+        profile = {"name": "trial", "enabled": True, "config": {"patterns": patterns}}
+        profile_id = self._call("POST", "/api/guardrails/regex", profile)["id"]
+        rule = {
+            "name": "Block the trial secret",
+            "enabled": True,
+            "target": "llm",
+            "applyTo": "input",
+            "celExpression": "true",
+            "selectedGuardrailProfiles": [f"regex:{profile_id}"],
+        }
+        self._call("POST", "/api/guardrails/rules", rule)
+
+    def _add_person(self) -> None:
+        provider = {
+            "name": "trial",
+            "type": "generic",
+            "issuer_url": self._identity_provider.url,
+            "client_id": CLIENT_ID,
+            "enabled": True,
+        }
+        provider_id = self._call("POST", "/api/gw/identity-providers", provider)["id"]
+        profile = {
+            "name": "trial",
+            "provider_configs": [{"provider_name": "anthropic", "allowed_models": [MODEL]}],
+            "mcp_configs": [{"mcp_client_id": MCP_SERVER, "tools_to_execute": ["echo"]}],
+        }
+        self._call("POST", "/api/governance/access-profiles", profile)
+        # Signing in gives the person a role and the access profile.
+        match = {"attribute": "email", "operator": "equals", "value": PERSON_EMAIL}
+        rules = [
+            match | {"kind": "role", "target": "Viewer"},
+            match | {"kind": "access_profile", "target": "trial"},
+        ]
+        self._call("PUT", f"/api/gw/identity-providers/{provider_id}/rules", {"rules": rules})
+
+        # From here on the person acts, as the desktop app does for them.
+        token = self._identity_provider.sign_in(PERSON_EMAIL)
+        answer = httpx.post(
+            f"{self.url}/api/governance/users/me/client-keys",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"name": "Trial computer"},
+            trust_env=False,
+        )
+        self.key = _checked(answer)["client_key"]["value"]
+
+    def _call(self, method: str, path: str, body: dict | None = None) -> Any:
+        return _checked(self._admin.request(method, path, json=body))
+
+
+def _checked(answer: httpx.Response) -> Any:
+    if not answer.is_success:
+        request = answer.request
+        raise RuntimeError(f"{request.method} {request.url}: {answer.status_code} {answer.text}")
+    return answer.json()
+
+
+def _free_port() -> int:
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]

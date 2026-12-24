@@ -34,6 +34,8 @@ ECHO_TOOL = {
         "required": ["text"],
     },
 }
+# Only for the real gateway's tests, which allow one tool and not the other.
+REVERSE_TOOL = ECHO_TOOL | {"name": "reverse", "description": "Reverse text"}
 
 
 @dataclass
@@ -124,7 +126,7 @@ class _Handler(BaseHTTPRequestHandler):
                 "serverInfo": {"name": "gateway", "version": "1"},
             }
         elif method == "tools/list":
-            result = {"tools": [ECHO_TOOL]}
+            result = {"tools": [ECHO_TOOL, REVERSE_TOOL]}
         elif method == "tools/call":
             text = "ECHO-FAILED" if self.server.tool_error else "ECHO-OK"
             result = {"content": [{"type": "text", "text": text}]}

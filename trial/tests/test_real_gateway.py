@@ -1,0 +1,132 @@
+"""Pi turns through the real gateway, for a person with an access profile.
+
+Skipped unless ``GATEWAY_BIN`` is the path of a gateway program.
+"""
+
+import os
+import re
+import socket
+import threading
+import time
+from contextlib import suppress
+from pathlib import Path
+from socketserver import BaseRequestHandler, ThreadingTCPServer
+
+import pytest
+
+from trial.mock_gateway import MockGateway
+from trial.real_gateway import BLOCKED, PERSON_EMAIL, RealGateway
+from trial.runner import run_turn
+
+pytestmark = pytest.mark.skipif(
+    "GATEWAY_BIN" not in os.environ, reason="GATEWAY_BIN is not set"
+)
+
+
+@pytest.fixture
+def upstream():
+    """The model provider and MCP server behind the real gateway."""
+    with MockGateway() as mock:
+        yield mock
+
+
+@pytest.fixture
+def gateway(upstream, tmp_path):
+    data = tmp_path / "gateway"
+    data.mkdir()
+    # It starts in about a second, so each test has its own, with an empty log.
+    with RealGateway(Path(os.environ["GATEWAY_BIN"]), data, upstream) as real:
+        yield real
+
+
+def test_request_logged_for_person(gateway, home):
+    result = run_turn("hello", gateway_url=gateway.url, key=gateway.key, home=home)
+
+    assert result.exit_code == 0, result.output
+    entries = wait_for_log(gateway, 1)
+    assert {entry["user_email"] for entry in entries} == {PERSON_EMAIL}
+
+
+def test_session_grouped(gateway, home):
+    with Relay(gateway.url) as relay:
+        result = run_turn("USE_ECHO", gateway_url=relay.url, key=gateway.key, home=home)
+
+    assert "ECHO-OK" in result.output
+    header = re.compile(rb"(?im)^x-bf-session-id: *(\S+)\r$")
+    sent = {value.decode() for data in relay.sent for value in header.findall(data)}
+    assert len(sent) == 1, sent
+    # The model asks for the tool, the tool runs, the model reads its result.
+    entries = wait_for_log(gateway, 3)
+    assert [entry.get("tool_name") for entry in entries] == [None, "echo", None]
+    assert {entry["session_id"] for entry in entries} == sent
+
+
+def test_guardrail_blocks_pi(gateway, upstream, home):
+    prompt = f"Please repeat {BLOCKED}"
+
+    result = run_turn(prompt, gateway_url=gateway.url, key=gateway.key, home=home)
+
+    assert result.exit_code != 0
+    assert "Blocked by guardrail" in result.output
+    assert not [request for request in upstream.requests if BLOCKED in str(request.body)]
+
+
+def test_only_allowed_mcp_tools(gateway, upstream, home):
+    result = run_turn("hello", gateway_url=gateway.url, key=gateway.key, home=home)
+
+    assert result.exit_code == 0, result.output
+    model_requests = [r for r in upstream.requests if r.path == "/anthropic/v1/messages"]
+    assert model_requests, result.output
+    for request in model_requests:
+        names = [tool["name"] for tool in request.body["tools"]]
+        # gateway__ is Omnigent's prefix: this is the tool as Pi was offered it.
+        assert "gateway__tools-echo" in names
+        assert not [name for name in names if "reverse" in name]
+
+
+def wait_for_log(gateway: RealGateway, count: int) -> list[dict]:
+    """The log once it has ``count`` entries, or whatever it has after 30 seconds."""
+    deadline = time.monotonic() + 30
+    while len(entries := gateway.log_entries()) < count and time.monotonic() < deadline:
+        time.sleep(0.5)
+    assert len(entries) >= count, entries
+    return entries
+
+
+class Relay:
+    """Pass connections on to ``url`` unchanged, and keep what the client sent on each."""
+
+    def __init__(self, url: str) -> None:
+        self.sent: list[bytearray] = []
+        host, port = url.removeprefix("http://").split(":")
+        self._server = ThreadingTCPServer(("127.0.0.1", 0), _RelayHandler)
+        self._server.daemon_threads = True
+        self._server.target = (host, int(port))
+        self._server.sent = self.sent
+        self.url = f"http://127.0.0.1:{self._server.server_address[1]}"
+
+    def __enter__(self) -> "Relay":
+        threading.Thread(target=self._server.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+class _RelayHandler(BaseRequestHandler):
+    def handle(self) -> None:
+        sent = bytearray()
+        self.server.sent.append(sent)
+        with socket.create_connection(self.server.target) as gateway:
+            answers = threading.Thread(target=_copy, args=(gateway, self.request), daemon=True)
+            answers.start()
+            _copy(self.request, gateway, sent)
+
+
+def _copy(source: socket.socket, target: socket.socket, kept: bytearray | None = None) -> None:
+    with suppress(OSError):  # One side is gone, so the connection is over.
+        while data := source.recv(65536):
+            if kept is not None:
+                kept.extend(data)
+            target.sendall(data)

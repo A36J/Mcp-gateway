@@ -15,3 +15,6 @@ pytest trial -v
 ```
 
 `install_omnigent.py` installs Omnigent 0.27.0 and applies the patches in `patches/`. Run it again after a patch is added.
+
+The tests in `test_real_gateway.py` are skipped unless `GATEWAY_BIN` is the path of a gateway program.
+Build one in a checkout of the gateway's branch `claude/gateway-fork` with `gateway/scripts/build.sh`.

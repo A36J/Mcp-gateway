@@ -1,6 +1,6 @@
 # Trial result
 
-Problems found with Omnigent 0.27.0 and Pi 1.11.0. One that is still open has a
+Problems found with Omnigent 0.27.0, Pi 1.11.0 and the gateway. One that is still open has a
 test marked `xfail(strict=True)`, which fails the run once the problem is gone.
 
 ## An offline gateway takes over 3 minutes and gives no clear error
@@ -41,3 +41,24 @@ Unlike the problem above, this one has a fix here and no `xfail`: the runner
 starts Pi through `gateway-pi` (`pi_launcher/`), which runs Pi with `node` and
 no shell. `trial/tests/test_pi_launcher.py` checks that arguments arrive
 unchanged.
+
+## The gateway offers the model each MCP tool a second time, under a name Pi can't run
+
+Seen on Linux with the real gateway (built from `claude/gateway-fork`).
+
+Expected: the model gets the person's allowed MCP tools once, from Pi.
+
+What happens: by default the gateway also adds those tools itself to every model
+request. The model sees `gateway__tools-echo`, which Pi offers, and
+`tools-echo`, which the gateway added. When the model picks the second one, Pi
+answers "Tool tools-echo not found" and the call is wasted. The model also reads
+every tool's description twice.
+
+Why: the gateway leaves out tools that the client already offers, but only
+recognises the naming of Claude Code, Gemini CLI, Qwen Code, Codex and OpenCode
+(`core/mcp/toolmanager.go`, `buildIntegrationDuplicateCheckMap`).
+
+The gateway's setting `mcp_disable_auto_tool_inject` turns this off. Tried with
+a direct request: the second name was gone and `/mcp` still listed the tool. The
+trial runs with the gateway's default, and has no test for this problem: which
+way to fix it is a decision for the gateway.
