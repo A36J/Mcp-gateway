@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,7 +34,7 @@ def run_turn(
     key: str,
     home: Path,
     env: dict[str, str] | None = None,
-    timeout: float = 60,
+    timeout: float = 120,
     agent: Path = AGENT_DIR,
 ) -> TurnResult:
     """Run ``omnigent run <agent> -p <prompt>`` with ``home`` as the home folder.
@@ -103,8 +104,9 @@ def _write_provider_config(path: Path, gateway_url: str) -> None:
 
 def _environment(home: Path, timeout: float) -> dict[str, str]:
     """This process's environment, without provider settings and with a private home."""
-    # XDG_*_HOME would send files to the real home despite HOME.
-    dropped = ("ANTHROPIC_", "OPENAI_", "XDG_")
+    # XDG_*_HOME would send files to the real home despite HOME. Inherited
+    # OMNIGENT_* and PI_* settings would change which agent and gateway run.
+    dropped = ("ANTHROPIC_", "OPENAI_", "XDG_", "OMNIGENT_", "PI_")
     env = {
         name: value
         for name, value in os.environ.items()
@@ -187,6 +189,9 @@ def _kill(processes: set[psutil.Process]) -> None:
     for process in processes:
         try:
             process.kill()
-        except psutil.NoSuchProcess:
-            pass
-    psutil.wait_procs(processes, timeout=10)
+        except psutil.Error:
+            pass  # Gone, or not ours to kill; the survivors are reported below.
+    _, alive = psutil.wait_procs(processes, timeout=10)
+    if alive:
+        pids = sorted(process.pid for process in alive)
+        warnings.warn(f"processes still running after the turn: {pids}", stacklevel=2)

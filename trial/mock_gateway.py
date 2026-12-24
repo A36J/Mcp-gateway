@@ -7,6 +7,9 @@ The model reacts to keywords in the last message:
 - ``USE_SHELL <command>``: call the shell tool with that command.
 - ``HANG``: never answer.
 
+``refuse_key`` refuses every request's key, and ``tool_error`` makes the MCP tool
+fail.
+
 After a tool has run, the model repeats the tool's result, so a test can read it
 in the agent's output.
 """
@@ -17,6 +20,7 @@ import json
 import threading
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 MODEL = "claude-sonnet-4-6"
 SHELL_TOOLS = ("bash", "sys_os_shell")
@@ -45,10 +49,12 @@ class Request:
 class MockGateway:
     """Serve the stand-in on 127.0.0.1 for the duration of a ``with`` block."""
 
-    def __init__(self, port: int = 0) -> None:
+    def __init__(self, port: int = 0, refuse_key: bool = False, tool_error: bool = False) -> None:
         self.requests: list[Request] = []
         self._server = ThreadingHTTPServer(("127.0.0.1", port), _Handler)
         self._server.requests = self.requests
+        self._server.refuse_key = refuse_key
+        self._server.tool_error = tool_error
         self._server.closed = threading.Event()
         self.url = f"http://127.0.0.1:{self._server.server_port}"
 
@@ -70,6 +76,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         self._record({})
+        if self.server.refuse_key:
+            self._refuse_key()
+            return
         # 405 tells an MCP client that the server offers no event stream.
         if self.path == "/mcp":
             self._send_json(405, {})
@@ -84,10 +93,19 @@ class _Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(length) or b"{}")
         self._record(body)
-        if self.path.startswith("/mcp"):
+        path = urlsplit(self.path).path
+        if path not in ("/mcp", "/anthropic/v1/messages"):
+            self._send_json(404, {})
+        elif self.server.refuse_key:
+            self._refuse_key()
+        elif path == "/mcp":
             self._answer_mcp(body)
         else:
             self._answer_model(body)
+
+    def _refuse_key(self) -> None:
+        error = {"type": "authentication_error", "message": "key refused by gateway"}
+        self._send_json(401, {"type": "error", "error": error})
 
     def _record(self, body: dict) -> None:
         headers = {name.lower(): value for name, value in self.headers.items()}
@@ -108,7 +126,10 @@ class _Handler(BaseHTTPRequestHandler):
         elif method == "tools/list":
             result = {"tools": [ECHO_TOOL]}
         elif method == "tools/call":
-            result = {"content": [{"type": "text", "text": "ECHO-OK"}]}
+            text = "ECHO-FAILED" if self.server.tool_error else "ECHO-OK"
+            result = {"content": [{"type": "text", "text": text}]}
+            if self.server.tool_error:
+                result["isError"] = True
         self._send_json(200, {"jsonrpc": "2.0", "id": body["id"], "result": result})
 
     def _answer_model(self, body: dict) -> None:
