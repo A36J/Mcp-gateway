@@ -65,7 +65,8 @@ may read), `GATEWAY_GUARDRAIL_WEBHOOK_HOSTS`, `GATEWAY_GUARDRAIL_WEBHOOK_HEADERS
   encrypted content.
 - Custom guardrails see the conversation as mapped. Passthrough fields we
   don't know reach regex rules only on input.
-- A blocked request's input is logged as received.
+- A blocked request's input is logged as received, except what a matching
+  redact profile covers (`ec8cb01bd`).
 - Redacting signed reasoning may break replay.
 - Passthrough answers that aren't streamed stay refused when an answer rule acts.
 
