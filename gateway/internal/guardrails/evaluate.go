@@ -281,6 +281,16 @@ func (s *Set) Evaluate(req Request) Outcome {
 	if !e.out.Blocked {
 		e.apply(matches, transforms)
 	}
+	if e.out.Blocked {
+		// Nothing is rewritten, but the logs keep the text: what a rule
+		// redacts stays out of them.
+		for i, spans := range e.redact {
+			if len(spans) > 0 {
+				e.redactText(e.orig[i], spans)
+			}
+		}
+		clear(e.out.Runtime)
+	}
 	if e.out.Blocked && (req.Phase == PhaseOutput || req.Phase == PhaseMCPOutput) {
 		for i, t := range e.orig {
 			e.out.Withheld = append(e.out.Withheld, req.Texts[i].Prefix+t)
@@ -400,6 +410,7 @@ func (e *evaluation) regexProfiles(m *match) {
 				continue
 			}
 			e.block(m.rule, p, reason, types, "")
+			e.redactLogs(m, m.profiles[pi:])
 			return // a block stops the rule
 		}
 		action := schemas.GuardrailDetectionActionDetect
@@ -410,6 +421,21 @@ func (e *evaluation) regexProfiles(m *match) {
 		if verdict == regex.ActionRedact && !m.monitor {
 			for i := range per {
 				e.redact[i] = append(e.redact[i], redactOnly(per[i])...)
+			}
+		}
+	}
+}
+
+// redactLogs finds what the profiles of a rule that blocked redact, for
+// the logs only.
+func (e *evaluation) redactLogs(m *match, profiles []*CompiledProfile) {
+	for _, p := range profiles {
+		if p.Webhook != nil || p.Err != nil {
+			continue
+		}
+		for i, text := range e.orig {
+			if !e.skips(m.rule, i) {
+				e.redact[i] = append(e.redact[i], redactOnly(p.scan(text))...)
 			}
 		}
 	}
