@@ -90,6 +90,8 @@ type reqState struct {
 	convo *gv1.Built
 	// mcp is the tool call being guarded.
 	mcp *gv1.MCP
+	// frames cuts a passthrough answer into events; nil for other requests.
+	frames *frameReader
 }
 
 func newState(vars map[string]any, t schemas.RequestType) *reqState {
@@ -173,14 +175,30 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 	if p.callbackCall(ctx) {
 		return nil // a custom guardrail's own call: governed, logged, not guarded again
 	}
-	st := newState(p.llmVars(ctx, req), req.RequestType)
+	if listsModels(req) {
+		return nil
+	}
+	// view is what the rules read: the request, or the one a passthrough
+	// body holds.
+	view, answer := req, req.RequestType
+	inner, socket := passthroughBody(req)
+	if inner != nil {
+		view = inner
+		if socket {
+			answer = schemas.WebSocketResponsesRequest
+		}
+	}
+	st := newState(p.llmVars(ctx, view), req.RequestType)
+	if inner != nil && !socket && req.RequestType == schemas.PassthroughStreamRequest {
+		st.frames = &frameReader{}
+	}
 	ctx.SetValue(stateKey{}, st)
-	if unreadableOutput(req.RequestType) {
-		if st.block = p.refuseUnreadable(set, st, req.RequestType, PhaseOutput); st.block != nil {
+	if unreadableOutput(answer) && st.frames == nil {
+		if st.block = p.refuseUnreadable(set, st, answer, PhaseOutput); st.block != nil {
 			return nil
 		}
 	}
-	if !textRequest(req.RequestType) {
+	if !textRequest(view.RequestType) {
 		if contentRequest(req.RequestType) {
 			st.block = p.refuseUnreadable(set, st, req.RequestType, PhaseInput)
 		}
@@ -189,7 +207,10 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 	_, mediaIn := set.Custom(TargetLLM, PhaseInput)
 	outCustom, mediaOut := set.Custom(TargetLLM, PhaseOutput)
 	full := gv1.Options{IncludeReasoning: true, IncludeMedia: mediaIn || mediaOut}
-	convo := gv1.FromRequest(req, full)
+	convo := gv1.FromRequest(view, full)
+	if inner != nil {
+		addUnmapped(convo, view, req.PassthroughRequest.Body)
+	}
 	if outCustom {
 		st.convo = convo
 	}
@@ -207,7 +228,13 @@ func (p *Plugin) PreRequestHook(ctx *schemas.BifrostContext, req *schemas.Bifros
 		return nil
 	}
 	if outCustom {
-		st.convo = gv1.FromRequest(req, full) // what the model gets
+		st.convo = gv1.FromRequest(view, full) // what the model gets
+	}
+	if inner != nil {
+		if len(out.Parts) > 0 || rewritePassthrough(ctx, req.PassthroughRequest, out.Runtime) != nil {
+			st.block = interventionError(req.RequestType, "Blocked by guardrail: the request's content could not be redacted", codeUnavailable)
+		}
+		return nil
 	}
 	if req.RequestType == schemas.WebSocketResponsesRequest {
 		// This route sends the client's own bytes to the provider.
@@ -268,6 +295,9 @@ func (p *Plugin) PostLLMHook(ctx *schemas.BifrostContext, resp *schemas.BifrostR
 	st := stateOf(ctx)
 	if st == nil || st.block != nil || p.Reg == nil {
 		return resp, bErr, nil
+	}
+	if st.frames != nil {
+		return p.postPassthrough(ctx, st, resp, bErr)
 	}
 	if st.stream {
 		return p.postStream(ctx, st, resp, bErr)
@@ -843,45 +873,7 @@ func (p *Plugin) postResponsesStream(ctx *schemas.BifrostContext, st *reqState, 
 	if ss.blocked != nil {
 		return blocked()
 	}
-	evaluate := func(c gv1.Choice) bool {
-		texts, slots, units := choiceUnits([]gv1.Choice{c})
-		if len(c.Response.Message.Parts) == 0 {
-			return false
-		}
-		if !enforce {
-			for i := range texts {
-				texts[i].Set = func(string) {}
-			}
-			for k, sl := range slots {
-				sl.Set = func(string) {}
-				slots[k] = sl
-			}
-		}
-		for _, k := range c.Contents() {
-			ss.checked[k] = true
-		}
-		out := p.evaluate(ctx, ss.set, Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Draws: st.draws, Counter: ss.counter, Texts: texts, Slots: slots,
-			Calls: p.calls(ctx, st, PhaseOutput, ss.next("final", 0), units)})
-		if !enforce {
-			out.observed()
-		}
-		record(ctx, out, schemas.RedactionPhaseOutput)
-		for k, v := range out.Runtime {
-			ss.applied[k] = v
-		}
-		for k, v := range out.Parts {
-			ss.parts[k] = v
-		}
-		if out.Blocked {
-			ss.blocked = interventionError(st.reqType, out.Message, out.Code)
-			return true
-		}
-		// What the client gets now has been checked too.
-		for _, k := range c.Contents() {
-			ss.checked[k] = true
-		}
-		return false
-	}
+	evaluate := func(c gv1.Choice) bool { return p.checkFinished(ctx, st, c) }
 	if enforce {
 		ev.LogProbs = nil
 		if ev.Delta != nil || ev.ShellOutputDelta != nil {
@@ -986,6 +978,50 @@ func (p *Plugin) postResponsesStream(ctx *schemas.BifrostContext, st *reqState, 
 		resp.ResponsesStreamResponse = ss.heldDone(ctx, ev, key)
 	}
 	return resp, nil, nil
+}
+
+// checkFinished evaluates a finished piece of a Responses stream and
+// remembers its replacements. It reports a block, kept in ss.blocked.
+func (p *Plugin) checkFinished(ctx *schemas.BifrostContext, st *reqState, c gv1.Choice) bool {
+	ss := st.out
+	enforce := ss.mode != streamPass
+	texts, slots, units := choiceUnits([]gv1.Choice{c})
+	if len(c.Response.Message.Parts) == 0 {
+		return false
+	}
+	if !enforce {
+		for i := range texts {
+			texts[i].Set = func(string) {}
+		}
+		for k, sl := range slots {
+			sl.Set = func(string) {}
+			slots[k] = sl
+		}
+	}
+	for _, k := range c.Contents() {
+		ss.checked[k] = true
+	}
+	out := p.evaluate(ctx, ss.set, Request{Target: TargetLLM, Phase: PhaseOutput, Vars: st.vars, Draws: st.draws, Counter: ss.counter, Texts: texts, Slots: slots,
+		Calls: p.calls(ctx, st, PhaseOutput, ss.next("final", 0), units)})
+	if !enforce {
+		out.observed()
+	}
+	record(ctx, out, schemas.RedactionPhaseOutput)
+	for k, v := range out.Runtime {
+		ss.applied[k] = v
+	}
+	for k, v := range out.Parts {
+		ss.parts[k] = v
+	}
+	if out.Blocked {
+		ss.blocked = interventionError(st.reqType, out.Message, out.Code)
+		return true
+	}
+	// What the client gets now has been checked too.
+	for _, k := range c.Contents() {
+		ss.checked[k] = true
+	}
+	return false
 }
 
 // itemKey names the output item an event belongs to.

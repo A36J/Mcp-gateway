@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -179,6 +180,9 @@ func overlay(full, was, now any) any {
 			}
 		}
 		for k, x := range n {
+			if y, had := w[k]; had && reflect.DeepEqual(x, y) {
+				continue // unchanged, or added by the rendering
+			}
 			f[k] = overlay(f[k], w[k], x)
 		}
 		return f
@@ -193,11 +197,19 @@ func overlay(full, was, now any) any {
 			if i < len(w) {
 				wi = w[i]
 			}
-			f[i] = overlay(f[i], wi, x)
+			if !reflect.DeepEqual(x, wi) {
+				f[i] = overlay(f[i], wi, x)
+			}
 		}
 		return f
 	}
 	return now
+}
+
+// Overlay writes what changed between two typed renderings of a document
+// (was, now) into the document itself, keeping fields the types don't know.
+func Overlay(full, was, now []byte) ([]byte, error) {
+	return json.Marshal(overlay(decode(full), decode(was), decode(now)))
 }
 
 func decode(raw []byte) any {
