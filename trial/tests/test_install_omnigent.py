@@ -1,8 +1,11 @@
 """The patches go onto an installed package completely or not at all."""
 
+import os
 import py_compile
 import subprocess
 import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -109,6 +112,67 @@ def test_refuses_a_partial_or_different_file(root, patches, name, text):
         install_omnigent.apply_patches(patches, root)
 
     assert contents(root) == before
+
+
+def fail_on_call(monkeypatch, owner, name, call):
+    """Make the given call of ``owner.name``, counted from 1, fail as a full disk does."""
+    original = getattr(owner, name)
+    calls = []
+
+    def wrapper(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == call:
+            raise OSError("No space left on device")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, wrapper)
+
+
+# Each of the two files takes one write and two renames.
+@pytest.mark.parametrize(
+    ("owner", "name", "call"),
+    [
+        (Path, "write_bytes", 1),
+        (Path, "write_bytes", 2),
+        (os, "replace", 1),
+        (os, "replace", 2),
+        (os, "replace", 3),
+        (os, "replace", 4),
+    ],
+)
+def test_failed_write_leaves_the_package_as_it_was(root, patches, monkeypatch, owner, name, call):
+    before = contents(root)
+    fail_on_call(monkeypatch, owner, name, call)
+
+    with pytest.raises(install_omnigent.PatchError, match="No space left"):
+        install_omnigent.apply_patches(patches, root)
+
+    assert contents(root) == before
+    assert sorted(path.name for path in (root / "pkg").iterdir()) == ["one.py", "two.py"]
+
+
+def test_leaves_no_extra_files(root, patches):
+    install_omnigent.apply_patches(patches, root)
+
+    assert sorted(path.name for path in (root / "pkg").iterdir()) == ["one.py", "two.py"]
+
+
+def test_failure_prints_a_reinstall_command_for_any_shell(root, patches, monkeypatch):
+    monkeypatch.setattr(sys, "executable", "/a folder/python")
+    monkeypatch.setattr(subprocess, "run", lambda *args, **kwargs: None)
+    installed = SimpleNamespace(locate_file=lambda _: root)
+    monkeypatch.setattr(install_omnigent.metadata, "distribution", lambda _: installed)
+    monkeypatch.setattr(install_omnigent, "PATCHES", patches[0].parent)
+    fail_on_call(monkeypatch, os, "replace", 1)
+
+    with pytest.raises(SystemExit) as stopped:
+        install_omnigent.main()
+
+    message = str(stopped.value)
+    assert "No space left" in message
+    assert "in the virtual environment" in message
+    assert "\n  python -m pip install --force-reinstall --no-deps omnigent==0.27.0" in message
+    assert "/a folder/" not in message.split("clean copy")[1]
 
 
 def test_stale_bytecode_does_not_hide_a_patch(root, patches):

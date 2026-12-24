@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+from contextlib import suppress
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
@@ -45,8 +46,9 @@ def main() -> None:
         applied = apply_patches(patches, root)
     except PatchError as error:
         sys.exit(
-            f"{error}\nFor a clean copy, run this and then this script again:\n"
-            f"  {sys.executable} -m pip install --force-reinstall --no-deps {REQUIREMENT}"
+            f"{error}\nFor a clean copy, run this in the virtual environment, "
+            "then this script again:\n"
+            f"  python -m pip install --force-reinstall --no-deps {REQUIREMENT}"
         )
     for patch in patches:
         print(f"{patch.name}: {'applied' if patch in applied else 'was already applied'}")
@@ -56,7 +58,7 @@ def apply_patches(patches: list[Path], root: Path) -> list[Path]:
     """Apply ``patches`` in order to the files under ``root``.
 
     Returns the patches that weren't applied yet. Context must match exactly, at
-    the exact line. If anything doesn't match, no file is changed.
+    the exact line. If anything doesn't match or can't be written, no file is changed.
     """
     changes = [read_patch(patch) for patch in patches]
     original = {name: read_lines(root / name) for change in changes for name in change}
@@ -81,9 +83,9 @@ def apply_patches(patches: list[Path], root: Path) -> list[Path]:
         except PatchError as error:
             raise PatchError(f"{patch.name} doesn't apply: {error}") from None
 
-    for name, lines in files.items():
-        if lines != original[name]:
-            write_lines(root / name, lines)
+    write_files(
+        {root / name: lines for name, lines in files.items() if lines != original[name]}
+    )
     return patches[done:]
 
 
@@ -152,17 +154,36 @@ def read_lines(path: Path) -> list[str]:
     return path.read_bytes().decode("utf-8").split("\n")
 
 
-def write_lines(path: Path, lines: list[str]) -> None:
-    # A new file instead of a write in place: the installed one may be a hard
-    # link into an installer's cache.
-    temporary = path.with_name(path.name + ".patching")
-    temporary.write_bytes("\n".join(lines).encode("utf-8"))
-    shutil.copymode(path, temporary)
-    os.replace(temporary, path)
-    # Python normally notices a changed source file, but not for every kind of
-    # cached bytecode.
-    for cached in (path.parent / "__pycache__").glob(f"{path.stem}.*.pyc"):
-        cached.unlink()
+def write_files(files: dict[Path, list[str]]) -> None:
+    """Replace every file, or none of them."""
+    # New files instead of writes in place: the installed ones may be hard links
+    # into an installer's cache. Only renames follow once all are written.
+    replacements = {path: path.with_name(path.name + ".patching") for path in files}
+    originals = {path: path.with_name(path.name + ".unpatched") for path in files}
+    moved: list[Path] = []
+    try:
+        for path, lines in files.items():
+            replacements[path].write_bytes("\n".join(lines).encode("utf-8"))
+            shutil.copymode(path, replacements[path])
+        for path in files:
+            os.replace(path, originals[path])
+            moved.append(path)
+            os.replace(replacements[path], path)
+            # Python normally notices a changed source file, but not for every
+            # kind of cached bytecode.
+            for cached in (path.parent / "__pycache__").glob(f"{path.stem}.*.pyc"):
+                cached.unlink()
+    except OSError as error:
+        for path in moved:
+            with suppress(OSError):  # Restore the others even so.
+                os.replace(originals[path], path)
+        for replacement in replacements.values():
+            with suppress(OSError):
+                replacement.unlink(missing_ok=True)
+        raise PatchError(f"The patched files can't be written: {error}") from error
+    for original in originals.values():
+        with suppress(OSError):  # A leftover copy does no harm.
+            original.unlink()
 
 
 if __name__ == "__main__":
