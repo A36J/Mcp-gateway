@@ -217,7 +217,7 @@ function createAppSession({
     let keyWarning;
     try {
       const person = keycloak.who()?.person;
-      if (person) await connector.start(person);
+      if (person) await connector.start(person).catch(() => {});
       keyWarning = await connector.signOut();
     } catch {
       keyWarning = "This computer's gateway key couldn't be deleted. It may work for up to 7 days.";

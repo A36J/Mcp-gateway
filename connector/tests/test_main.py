@@ -170,6 +170,17 @@ def test_ended_sign_in(gateway, tmp_path):
         assert app.event("checked")["message"] == "Your sign-in has ended. Sign in again."
 
 
+def test_sign_in_service_offline(gateway, tmp_path):
+    with started(tmp_path, gateway.url) as app:
+        app.event("ready")
+        app.send(command="check")
+        while (message := json.loads(app.lines.get(timeout=20)))["event"] == "identity_token":
+            app.send(id=message["id"], unreachable=True)  # Once for each try.
+
+        assert "Can't reach the sign-in service" in message["message"]
+        assert message["offline"] is True
+
+
 def test_app_without_an_identity_token_for_now(gateway, tmp_path):
     with started(tmp_path, gateway.url) as app:
         app.event("ready")

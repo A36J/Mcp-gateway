@@ -5,11 +5,13 @@ and ``name``, and the ``port`` and ``token`` of an earlier start if it has them.
 
 - ``{"event": "ready", "url", "token"}`` or ``{"event": "failed", "message"}``.
 - ``{"event": "identity_token", "id"}`` asks the app for the person's identity token. It
-  answers ``{"id", "token"}``, ``{"id", "sign_in_needed": true}``, or only ``{"id"}`` if it
-  has none for now, such as while Keycloak can't be reached.
+  answers ``{"id", "token"}``, ``{"id", "sign_in_needed": true}``, or ``{"id",
+  "unreachable": true}`` while Keycloak can't be reached: then the connector asks again for a
+  while. Only ``{"id"}`` means that something else went wrong.
 - ``{"command": "check"}`` makes sure that there is a gateway key:
   ``{"event": "checked", "message", "offline"}``. The message is null or what to tell the
-  person, and ``offline`` says whether it is that the gateway can't be reached.
+  person, and ``offline`` says whether it is that the gateway or
+  the sign-in service can't be reached.
 - ``{"command": "sign_out"}`` deletes the key: ``{"event": "signed_out", "warning"}``, with
   null or what to tell the person. The program ends.
 
@@ -31,7 +33,7 @@ from itertools import count
 from typing import Any
 
 from connector.keys import KeyStore, SignInNeeded, StoredKey, SystemKeyStore
-from connector.server import Connector, KeyUnavailable
+from connector.server import Connector, KeyUnavailable, SignInUnreachable
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +89,8 @@ class App:
             self._questions.pop(number, None)
         if found.get("sign_in_needed"):
             raise SignInNeeded
+        if found.get("unreachable"):
+            raise SignInUnreachable
         if not isinstance(found.get("token"), str):
             raise KeyUnavailable(NO_TOKEN)
         return found["token"]

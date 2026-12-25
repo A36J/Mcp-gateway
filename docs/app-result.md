@@ -30,6 +30,9 @@ role and a missing access profile give their own texts is tested in the connecto
   that a short network drop doesn't end a chat.
 - A key that is only minutes old isn't renewed if the gateway refuses it. If an administrator
   deletes such a key, the chat fails until the key is 5 minutes old or the app starts again.
+- The connector's port and token stay the same until the person signs out, encrypted by the
+  system, so that older chats keep the gateway's tools. Chats from before a sign-out lose
+  them. Omnigent also keeps that token on disk with each chat.
 - If the app is killed, its agents stay until it is started again. Without the app they get no
   new gateway key and can't use the gateway.
 - After signing in again beside an open chat, the page loads once more. Text typed in that

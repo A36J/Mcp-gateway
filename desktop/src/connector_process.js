@@ -17,18 +17,19 @@ const LONGEST_PAUSE_MS = 30_000;
  *   gatewayUrl: string,
  *   name: string,
  *   identityToken: (person: string) => Promise<string>,
- *   address: { load(): object | null, save(value: object): void },
+ *   addressOf: (person: string) => { load(): object | null, save(value: object): void, remove(): void },
  *   onAddress: (address: { url: string, token: string, person: string }) => void,
  *   pauseMs?: number,
- * }} options ``name`` tells this computer apart in the gateway's list of keys. ``address``
- *   keeps the port and token, so that agents that outlive a connector find the next one.
+ * }} options ``name`` tells this computer apart in the gateway's list of keys. ``addressOf``
+ *   keeps the port and token until the person signs out. A chat that is continued needs the
+ *   same ones, or it silently loses the gateway's tools.
  */
 function createConnectorProcess({
   command,
   gatewayUrl,
   name,
   identityToken,
-  address,
+  addressOf,
   onAddress,
   pauseMs = 1000,
 }) {
@@ -49,7 +50,8 @@ function createConnectorProcess({
   function launch(person, pause) {
     const [program, ...args] = command;
     const child = spawn(program, args, { stdio: ["pipe", "pipe", "inherit"], windowsHide: true });
-    const mine = { child, person, waiting: new Map(), stopping: false, retry: null };
+    const address = addressOf(person);
+    const mine = { child, person, address, waiting: new Map(), stopping: false, retry: null };
     running = mine;
     mine.exited = new Promise((resolve) => {
       child.once("close", resolve);
@@ -94,11 +96,15 @@ function createConnectorProcess({
       identityToken(mine.person).then(
         (token) => mine.send({ id: message.id, token }),
         (error) =>
-          mine.send({ id: message.id, ...(error.code === "sign_in_needed" && { sign_in_needed: true }) }),
+          mine.send({
+            id: message.id,
+            ...(error.code === "sign_in_needed" && { sign_in_needed: true }),
+            ...(error.code === "network" && { unreachable: true }),
+          }),
       );
     } else if (message.event === "failed") {
       // Perhaps another program has the port by now.
-      address.save(null);
+      mine.address.remove();
       mine.waiting.get("ready")?.reject(problem("connector", message.message));
     } else {
       mine.waiting.get(message.event)?.resolve(message);
@@ -150,12 +156,14 @@ function createConnectorProcess({
     check: () => ask("check", "checked"),
     /** Deletes the key. Resolves with null or what to tell the person. */
     async signOut() {
-      if (!running) return null;
-      running.stopping = true;
+      const mine = running;
+      if (!mine) return null;
+      mine.stopping = true;
       try {
         return (await ask("sign_out", "signed_out")).warning;
       } finally {
         await stop();
+        mine.address.remove(); // The token in it was good for this person's agents only.
       }
     },
     stop,

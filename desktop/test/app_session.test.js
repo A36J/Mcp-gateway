@@ -401,6 +401,14 @@ describe("the app", () => {
     assert.deepEqual(session.state().actions, ["try_again", "different_account"]);
   });
 
+  it("forgets the connector's address even if the connector doesn't start", async () => {
+    await signedIn();
+    world.connectorFails = true;
+    await session.signOut();
+    assert.ok(world.log.includes("key deleted"));
+    assert.ok(world.log.includes("keycloak signed out"));
+  });
+
   it("signs out as far as it can", async () => {
     await signedIn();
     world.host.stop = async () => {

@@ -57,6 +57,7 @@ function start(omnigent) {
     clientId: config.clientId,
     store: store("sign-in"),
   });
+  const addresses = new Map();
   const connector = createConnectorProcess({
     command: config.connector,
     gatewayUrl: config.gatewayUrl,
@@ -69,7 +70,12 @@ function start(omnigent) {
         throw error;
       }
     },
-    address: store("connector-address"),
+    addressOf(person) {
+      const name = path.relative(folder, path.join(folderOf(folder, person), "connector-address"));
+      // One for each, as it remembers what a computer without encryption can't keep.
+      if (!addresses.has(name)) addresses.set(name, store(name));
+      return addresses.get(name);
+    },
     onAddress({ url, token, person }) {
       process.env.GATEWAY_URL = url;
       process.env.GATEWAY_TOKEN = token;

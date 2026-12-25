@@ -291,6 +291,7 @@ test("one password gives a chat, and a restart needs no browser", { skip }, asyn
   await computer.signIn(ALICE);
   await computer.getsAnswer("USE_ECHO");
   await computer.picture("chat");
+  const chat = new URL(computer.window.url()).pathname;
 
   await computer.quit();
   await until(() => computer.processes().length === 0, "everything to stop", 10_000);
@@ -299,6 +300,15 @@ test("one password gives a chat, and a restart needs no browser", { skip }, asyn
   await computer.chatOpens();
   assert.equal(await computer.person(), ALICE);
   assert.equal(computer.file("opened").trim().split("\n").length, 1);
+
+  // An older chat still has the gateway's tools.
+  await computer.window.click(`a[href*="${chat}"]`);
+  await until(async () => (await computer.answers()) === 1, "the older chat");
+  await computer.getsAnswer("USE_ECHO");
+  await until(
+    async () => /ECHO-OK[^]*ECHO-OK/.test(await computer.window.innerText("body")),
+    "the tool's result",
+  );
 });
 
 test("a command waits for the person's yes", { skip }, async (t) => {

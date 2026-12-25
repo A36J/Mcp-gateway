@@ -20,7 +20,7 @@ describe("the connector's process", () => {
       gatewayUrl: "https://gateway.test",
       name: "Laptop",
       identityToken: (person) => token(person),
-      address,
+      addressOf: () => address,
       onAddress: (found) => addresses.push(found),
       pauseMs: 10,
     });
@@ -50,6 +50,10 @@ describe("the connector's process", () => {
     assert.equal((await connector.check()).message, '{"id":7,"sign_in_needed":true}');
     token = async () => {
       throw Object.assign(new Error(), { code: "network" });
+    };
+    assert.equal((await connector.check()).message, '{"id":7,"unreachable":true}');
+    token = async () => {
+      throw new Error("something else");
     };
     assert.equal((await connector.check()).message, '{"id":7}');
   });
@@ -82,7 +86,7 @@ describe("the connector's process", () => {
       gatewayUrl: "",
       name: "",
       identityToken: (person) => token(person),
-      address,
+      addressOf: () => address,
       onAddress: () => {},
       pauseMs: 10,
     });
@@ -94,5 +98,6 @@ describe("the connector's process", () => {
     await connector.start("alice");
     assert.equal(await connector.signOut(), "left");
     assert.equal(await connector.signOut(), null);
+    assert.equal(address.saved, null); // Who comes next gets another token.
   });
 });
