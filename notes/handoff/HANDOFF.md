@@ -4,6 +4,26 @@ Newest entry first. Each agent adds an entry before it stops.
 
 ---
 
+## 2026-12-25: update 18 (ended keys are refused)
+
+`ea99fa322` on `claude/gateway-fork`. The client work found that a person's own key
+kept working after `expires_at` and with `is_active` false. Keys owned by a
+team, business unit or customer with a profile had the same gap.
+
+- `Store.ResolvePermits` now puts the key's own permit first when the key has
+  ended, so governance refuses with "virtual key has expired" or "virtual key
+  is inactive". The profile's permits stay beside it: without them routing
+  can't place a bare model name and answers 400 before the refusal.
+- Model lists are narrowed by permits but never refused, so `Handler.forward`
+  refuses GET requests made with an ended key.
+- The same function now covers the "prefer the key" setting, which had skipped
+  the check on subscription keys over WebSockets.
+
+Tests: `profiles/keystate_test.go`; live on Postgres with Keycloak, including
+renewing an expired key.
+
+---
+
 ## 2026-12-24: update 17 (guardrails finished; gateway additions for the desktop client built)
 
 **On `claude/gateway-fork`.** Phases P4, P4b, the P1 follow-ups and the new
