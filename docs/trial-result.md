@@ -22,7 +22,8 @@ GitHub cost: $0. The runs use standard runners in a public repository, which are
 | Home folder with a space and an accent | Passed | Passed | Passed |
 | A refused key isn't replaced by another one | Passed | Passed | Passed |
 | A failing MCP tool leaves the session usable | Passed | Passed | Passed |
-| Offline gateway: clear error within 60 seconds | **Fails**, known problem below | **Fails**, same problem | **Fails**, same problem |
+| Offline gateway: clear error within 60 seconds | Passed, with the connector | Failed before the connector, not run since | Failed before the connector, not run since |
+| The agent never holds the gateway key | Passed, with the connector | Not run yet | Not run yet |
 | Pi starts without Git Bash | Windows only | Passed | Windows only |
 | Pi's launcher passes arguments unchanged | Passed | Passed | Passed |
 | The session ID is on every request | Passed | Passed | Passed |
@@ -52,31 +53,31 @@ What remains untested:
 
 ## To handle before a product uses this
 
-- Two provider families at one address: the later one's headers replace the earlier one's
-  (patch 0002).
 - With more than 8 active sessions, a tool that asks the person a question can lose its
   connection before they answer.
-- Programs that Pi starts can read the gateway key from their environment.
-- A gateway key lasts 7 days, and the trial's Pi reads it only at the start.
+- A gateway key lasts 7 days, and the connector is given it once, at the start.
+- The connector ignores proxy settings. A company whose gateway can only be reached through
+  a proxy can't use it yet.
+- An address with a certificate that isn't trusted gets the same "Can't reach the gateway"
+  error as one that is offline.
+- Programs that the agent starts can use the gateway through the connector's token while the
+  session runs. They can't read the key.
 - A Databricks address typed in as an ordinary gateway also gets the session header.
 
 ## Problems found
 
 Problems found with Omnigent 0.27.0, Pi 1.11.0 and the gateway. Each one says how it is
-tested, if at all. A test marked `xfail(strict=True)` fails the run once its problem is
-gone.
+tested, if at all.
 
-## An offline gateway takes over 3 minutes and gives no clear error
+## An offline gateway took over 3 minutes and gave no clear error
 
-Test: `trial/tests/test_failures.py::test_gateway_offline`. Seen on Linux.
+Seen on Linux, Windows and macOS. The fix has been run on Linux only.
 
 Expected: with nothing listening at the gateway address, the turn ends with a
 clear error within 60 seconds.
 
-What happens: the turn ends after about 195 seconds with exit code 1. The output
-is an Omnigent crash report saying "Turn did not complete within 120s ...
-subscribe-after-post race". It never mentions the gateway or the refused
-connection; `connect ECONNREFUSED` appears only in Omnigent's runner log.
+What happened: the turn ended after about 195 seconds with an Omnigent crash report
+that never mentioned the gateway.
 
 Why:
 
@@ -85,9 +86,31 @@ Why:
   (`omnigent/inner/pi_executor.py`, `_build_env_and_dir`).
 - The agent's `llm.retry` setting can't shorten it: Omnigent passes that to some
   agents but not to Pi (`omnigent/runtime/workflow.py`, `_build_pi_spawn_env`).
-  Tried with `max_retries: 1`; the turn still took 196 seconds.
 - A headless run replaces the real error with a generic "did not complete within
   120s" message (`omnigent/chat.py`, `_run_bound_turn`).
+
+This one has a fix here: the connector (`connector/server.py`), a small server on the
+person's own computer between Omnigent and the gateway. It waits up to 10 seconds for a
+gateway that can't be reached, then answers "Can't reach the gateway at ..." with status 400.
+Pi decides by the text of an error whether to retry (`pi-ai/dist/utils/retry.js`): it retries
+connection errors and most 5xx answers, but not this one. A turn now ends after about
+22 seconds. If the gateway comes back while the connector waits, the turn goes on.
+
+An address with port 429, 500, 502, 503, 504, 520, 524 or 525 would still be retried, because
+Pi takes the number for a status.
+
+Tests: `trial/tests/test_failures.py::test_gateway_offline` and `connector/tests/test_server.py`.
+
+## The agent and its programs could read the gateway key
+
+Omnigent and Pi had the key in their environment, and so did every program they started. Now
+only the connector has it. Omnigent and Pi get the connector's address and a random token that
+works nowhere else and ends with the session. `python -m trial.by_hand pi` doesn't use the
+connector yet, so there Pi still holds the key.
+
+Test: `trial/tests/test_pi_gateway.py::test_agent_never_holds_the_key` looks for the key in what
+a shell command of the agent prints, in the environment and arguments of every process of the
+turn, and in every file the turn leaves.
 
 ## Windows: npm's `pi.cmd` loses most of Omnigent's command line
 
@@ -101,7 +124,7 @@ its system prompt, which has several lines, as an argument
 first newline is lost: the gateway tools, the limits on Pi's own tools,
 and the hook that enforces the shell rule.
 
-Unlike the problem above, this one has a fix here and no `xfail`: the runner
+This one has a fix here: the runner
 starts Pi through `gateway-pi` (`pi_launcher/`), which runs Pi with `node` and
 no shell. `trial/tests/test_pi_launcher.py` checks that arguments arrive
 unchanged.
@@ -143,11 +166,10 @@ Why: the gateway leaves out tools that the client already offers, but only
 recognises the naming of Claude Code, Gemini CLI, Qwen Code, Codex and OpenCode
 (`core/mcp/toolmanager.go`, `buildIntegrationDuplicateCheckMap`).
 
-This one has a fix here: Pi sends `x-bf-mcp-include-clients: none` with its model
-requests, and the gateway then adds no tools. The header is set in the provider
-config (`trial/runner.py`, `write_provider_config`), and
-`patches/0002-pi-gateway-headers.patch` makes Omnigent pass configured headers on
-to Pi. It must not be sent to `/mcp`, where it empties the tool list.
+This one has a fix here: the connector adds `x-bf-mcp-include-clients: none` to model
+requests, and the gateway then adds no tools. It must not be sent to `/mcp`, where it
+empties the tool list. `python -m trial.by_hand pi` doesn't use the connector yet, so
+there the model still sees both.
 
 Tests: `trial/tests/test_real_gateway.py::test_each_mcp_tool_offered_once` and, for
 `/mcp`, `trial/tests/test_pi_gateway.py::test_only_model_requests_turn_off_the_gateways_own_tools`.

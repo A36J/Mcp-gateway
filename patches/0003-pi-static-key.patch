@@ -8,7 +8,7 @@ A static api_key never changes, so Pi now reads it from its own environment, on
 every system. A key from an auth_command can change, and is still fetched with the
 command.
 
-Made for Omnigent 0.27.0 with 0002-pi-gateway-headers.patch applied.
+Made for Omnigent 0.27.0 with 0001-pi-session-id.patch applied.
 
 --- a/omnigent/inner/pi_executor.py
 +++ b/omnigent/inner/pi_executor.py
@@ -21,7 +21,7 @@ Made for Omnigent 0.27.0 with 0002-pi-gateway-headers.patch applied.
  _STREAM_READ_CHUNK_SIZE = 65536
  # How long _PiRpcSession.close() waits for the Pi subprocess to exit on its own
  # after SIGTERM before falling back to SIGKILL. The interrupt-slice budget in
-@@ -2425,6 +2427,7 @@
+@@ -2420,6 +2422,7 @@
                  "TMPDIR",
                  "PI_CODING_AGENT_DIR",
                  _PI_CONVERSATION_ID_ENV_VAR,
@@ -29,7 +29,7 @@ Made for Omnigent 0.27.0 with 0002-pi-gateway-headers.patch applied.
              ],
              extra_read_roots=_pi_bundle_resource_roots(bundle_dir, bundle_args),
          )
-@@ -2843,9 +2846,21 @@
+@@ -2838,9 +2841,21 @@
          if self._gateway:
              assert tool_server_port is not None and tool_server_token is not None
              assert models_json is not None

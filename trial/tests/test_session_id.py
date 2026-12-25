@@ -88,13 +88,7 @@ def test_databricks_routes_keep_their_headers():
     host = "https://workspace.cloud.databricks.com"
     urls = {"claude": f"{host}/ai-gateway/anthropic", "openai": f"{host}/ai-gateway/codex/v1"}
 
-    config = _build_models_json(
-        host,
-        "token",
-        urls,
-        conversation_id="session-a",
-        gateway_headers={url: {"x-configured": "1"} for url in urls.values()},
-    )
+    config = _build_models_json(host, "token", urls, conversation_id="session-a")
 
     assert config == _build_models_json(host, "token", urls)
 

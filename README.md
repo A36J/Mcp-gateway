@@ -11,7 +11,7 @@ You need Python 3.12 and Node 22.19 or later. In a virtual environment (`python 
 pip install -r requirements.txt
 python scripts/install_omnigent.py
 npm ci
-pytest trial -v
+pytest connector trial -v
 ```
 
 `install_omnigent.py` installs Omnigent 0.27.0 and applies the patches in `patches/`. Run it again after a patch is added.

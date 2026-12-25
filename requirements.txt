@@ -1,5 +1,6 @@
 # Omnigent isn't here: scripts/install_omnigent.py installs and patches it.
-# It brings httpx, PyJWT and cryptography, which the real gateway's tests use.
+# It brings httpx, Starlette and uvicorn, which the connector uses, and PyJWT and
+# cryptography, which the real gateway's tests use.
 psutil==7.2.2
 pytest==9.2.0
 PyYAML==6.0.5

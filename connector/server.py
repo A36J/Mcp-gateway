@@ -1,0 +1,284 @@
+"""A local address for the gateway, so that the agent never holds the gateway key.
+
+Agents get the connector's address and a token that only works there. The connector
+swaps the token for the key, and turns an unreachable gateway into one clear error.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import re
+import secrets
+import socket
+import threading
+import time
+from typing import Protocol
+from urllib.parse import unquote
+
+import anyio
+import httpx
+import uvicorn
+from starlette.requests import ClientDisconnect, Request
+from starlette.responses import JSONResponse
+from starlette.types import Receive, Scope, Send
+
+RETRY_CONNECT_EVERY = 0.25
+# Even a request that needn't wait gives a far-away gateway this many seconds to connect.
+CONNECT_AT_LEAST = 2
+# Failures to connect that are at most this many seconds apart belong to one outage.
+SAME_OUTAGE = 5
+# Sent by the connector itself, or only about one of its two connections.
+NOT_FORWARDED = frozenset(
+    b"authorization x-api-key host content-length expect connection keep-alive "
+    b"proxy-authorization proxy-connection te trailer transfer-encoding upgrade".split()
+)
+NOT_RETURNED = frozenset(b"connection keep-alive trailer transfer-encoding upgrade".split())
+# "none" stops the gateway from adding its MCP tools to a model request. Pi offers
+# them itself, and can't run the gateway's copies. On /mcp it empties the tool list.
+MCP_TOOLS_HEADER = b"x-bf-mcp-include-clients"
+
+
+class KeyUnavailable(Exception):
+    """There is no key to use. The message tells the person why, without any key."""
+
+
+class KeySource(Protocol):
+    async def current(self) -> str:
+        """The key to use now."""
+
+    async def renewed(self, rejected: str) -> str:
+        """A new key, after the gateway refused ``rejected``."""
+
+
+class FixedKey:
+    """A key that can't be renewed."""
+
+    def __init__(self, value: str) -> None:
+        self._value = value
+
+    async def current(self) -> str:
+        return self._value
+
+    async def renewed(self, rejected: str) -> str:
+        raise KeyUnavailable("The gateway refused the key, and this key can't be renewed.")
+
+
+class Connector:
+    """Serve the gateway on a free port of 127.0.0.1 for the duration of a ``with`` block.
+
+    ``connect_wait`` is how many seconds a request waits for a gateway that can't be
+    reached before it fails. Requests that follow each other in one outage share the
+    wait: a prompt makes several, and the person should see the error after the first.
+    """
+
+    def __init__(self, gateway_url: str, keys: KeySource, *, connect_wait: float = 10) -> None:
+        self.url = ""  # Both are set at the start.
+        self.token = ""
+        self._gateway = httpx.URL(gateway_url)
+        self._keys = keys
+        self._connect_wait = connect_wait
+        self._outage_started = 0.0
+        self._last_failure = -math.inf
+
+    def __enter__(self) -> Connector:
+        self.token = secrets.token_urlsafe(32)
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        config = uvicorn.Config(
+            self._app,
+            interface="asgi3",
+            http="h11",
+            ws="none",
+            lifespan="off",
+            log_config=None,  # The program's own logging setup stays as it is.
+            log_level="warning",
+            access_log=False,
+            server_header=False,
+            date_header=False,  # The gateway's own is passed on.
+            # Longer than clients keep an idle connection, so that they never use one
+            # that is being closed here.
+            timeout_keep_alive=60,
+            timeout_graceful_shutdown=1,
+        )
+        self._server = uvicorn.Server(config)
+        self._thread = threading.Thread(
+            target=lambda: asyncio.run(self._serve(listener)), name="connector", daemon=True
+        )
+        self._thread.start()
+        while not self._server.started:
+            if not self._thread.is_alive():
+                raise RuntimeError("The connector didn't start")
+            time.sleep(0.01)
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self._server.should_exit = True
+        self._thread.join()
+
+    async def _serve(self, listener: socket.socket) -> None:
+        async with httpx.AsyncClient(
+            # Only connecting has a limit: a slow answer doesn't mean offline.
+            timeout=httpx.Timeout(None),
+            # A new connection for each request. A kept one may be dead, for example
+            # after the computer slept, and that only shows once the request is sent.
+            limits=httpx.Limits(max_connections=None, max_keepalive_connections=0),
+            follow_redirects=False,
+            # No proxy: the key goes to the gateway's address only. The certificates
+            # named by SSL_CERT_FILE still count.
+            trust_env=False,
+            verify=httpx.create_ssl_context(),
+        ) as self._client:
+            await self._server.serve(sockets=[listener])
+
+    async def _app(self, scope: Scope, receive: Receive, send: Send) -> None:
+        request = Request(scope, receive)
+        if not self._has_token(request):
+            answer = error(401, "authentication_error", "The connector's token is missing.")
+            await answer(scope, receive, send)
+            return
+        if not is_allowed(scope["raw_path"]):
+            answer = error(404, "not_found_error", "The connector doesn't serve this path.")
+            await answer(scope, receive, send)
+            return
+        try:
+            body = await request.body()
+        except ClientDisconnect:
+            return
+        # Once the client has gone, the request to the gateway ends too.
+        async with anyio.create_task_group() as group:
+            group.start_soon(cancel_on_disconnect, receive, group.cancel_scope)
+            await self._forward(scope, body, receive, send)
+            group.cancel_scope.cancel()
+
+    def _has_token(self, request: Request) -> bool:
+        sent = request.headers.get("authorization", "").encode()
+        return secrets.compare_digest(sent, f"Bearer {self.token}".encode())
+
+    async def _forward(self, scope: Scope, body: bytes, receive: Receive, send: Send) -> None:
+        try:
+            answer = await self._ask_gateway(scope, body)
+        except KeyUnavailable as reason:
+            await error(401, "authentication_error", str(reason))(scope, receive, send)
+            return
+        except (httpx.ConnectError, httpx.ConnectTimeout):
+            # 400, because Pi repeats a 5xx answer for 3 minutes.
+            message = (
+                f"Can't reach the gateway at {self._gateway_address()}. "
+                "Check your connection, or ask your administrator whether it is running."
+            )
+            await error(400, "invalid_request_error", message)(scope, receive, send)
+            return
+        except httpx.TransportError:
+            # The gateway may have acted on the request, so only the client can decide
+            # to send it again.
+            message = "The connection to the gateway ended before it answered."
+            await error(502, "api_error", message)(scope, receive, send)
+            return
+
+        try:
+            headers = [
+                (name.lower(), value)
+                for name, value in answer.headers.raw
+                if name.lower() not in NOT_RETURNED
+            ]
+            await send(
+                {"type": "http.response.start", "status": answer.status_code, "headers": headers}
+            )
+            async for piece in answer.aiter_raw():
+                await send({"type": "http.response.body", "body": piece, "more_body": True})
+            await send({"type": "http.response.body", "body": b""})
+        except httpx.TransportError:
+            pass  # Without the last message, the client sees that the answer is cut off.
+        finally:
+            await answer.aclose()
+
+    async def _ask_gateway(self, scope: Scope, body: bytes) -> httpx.Response:
+        """The gateway's answer. A refused key is renewed and the request repeated, once."""
+        key = await self._keys.current()
+        answer = await self._send(scope, body, key)
+        if answer.status_code != 401:
+            return answer
+        try:
+            key = await self._keys.renewed(key)
+        except KeyUnavailable:
+            return answer
+        except BaseException:
+            await answer.aclose()
+            raise
+        await answer.aclose()
+        return await self._send(scope, body, key)
+
+    async def _send(self, scope: Scope, body: bytes, key: str) -> httpx.Response:
+        """Send the request once, as soon as the gateway can be reached."""
+        # The HTTP library refuses other values too, but quotes them in its log.
+        if not re.fullmatch(r"[!-~]+", key):
+            raise KeyUnavailable("The gateway key has characters that a key can't have.")
+        path = scope["raw_path"]
+        headers = [
+            (name, value)
+            for name, value in scope["headers"]
+            if name not in NOT_FORWARDED and name != MCP_TOOLS_HEADER
+        ]
+        headers.append((b"authorization", b"Bearer " + key.encode()))
+        if path.startswith(b"/anthropic/"):
+            headers.append((MCP_TOOLS_HEADER, b"none"))
+        target = self._gateway.raw_path.rstrip(b"/") + path
+        if scope["query_string"]:
+            target += b"?" + scope["query_string"]
+
+        now = time.monotonic()
+        if now - self._last_failure > SAME_OUTAGE:
+            self._outage_started = now
+        deadline = self._outage_started + self._connect_wait
+        while True:
+            request = httpx.Request(
+                scope["method"],
+                self._gateway,
+                headers=headers,
+                content=body,
+                extensions={
+                    # As it came: httpx would tidy up a path that is part of the URL.
+                    "target": target,
+                    "timeout": {"connect": max(deadline - time.monotonic(), CONNECT_AT_LEAST)},
+                },
+            )
+            try:
+                answer = await self._client.send(request, stream=True)
+                self._last_failure = -math.inf
+                return answer
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                self._last_failure = time.monotonic()
+                # Nothing has been sent yet, so trying again is safe.
+                if time.monotonic() + RETRY_CONNECT_EVERY >= deadline:
+                    raise
+            await asyncio.sleep(RETRY_CONNECT_EVERY)
+
+    def _gateway_address(self) -> str:
+        port = self._gateway.port or {"http": 80, "https": 443}[self._gateway.scheme]
+        return f"{self._gateway.host}:{port}"
+
+
+def is_allowed(path: bytes) -> bool:
+    """Whether the gateway may be asked for ``path``, which is as the client sent it."""
+    if path in (b"/mcp", b"/health"):
+        return True
+    if not path.startswith(b"/anthropic/"):
+        return False
+    # The gateway must not be led out of /anthropic/, however ".." is written.
+    decoded = path.decode("latin-1")
+    while (again := unquote(decoded)) != decoded:
+        decoded = again
+    return not any(part.startswith("..") for part in re.split(r"[/\\]", decoded))
+
+
+async def cancel_on_disconnect(receive: Receive, scope: anyio.CancelScope) -> None:
+    while (await receive())["type"] != "http.disconnect":
+        pass
+    scope.cancel()
+
+
+def error(status: int, kind: str, message: str) -> JSONResponse:
+    """An error in the form that Anthropic's API uses."""
+    body = {"type": "error", "error": {"type": kind, "message": message}}
+    return JSONResponse(body, status_code=status)

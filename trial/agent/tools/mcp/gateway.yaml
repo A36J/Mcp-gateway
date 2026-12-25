@@ -2,5 +2,5 @@ name: gateway
 transport: http
 url: ${GATEWAY_URL}/mcp
 headers:
-  Authorization: Bearer ${GATEWAY_KEY}
+  Authorization: Bearer ${GATEWAY_TOKEN}
   x-bf-session-id: ${OMNIGENT_SESSION_ID}

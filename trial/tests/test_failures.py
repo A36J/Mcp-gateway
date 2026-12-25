@@ -3,7 +3,6 @@
 import json
 import os
 import socket
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -35,25 +34,31 @@ def test_home_with_space_and_accent(gateway, tmp_path):
     assert model_requests(gateway), result.output
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=(subprocess.TimeoutExpired, AssertionError),
-    reason="Omnigent has Pi retry for 3 minutes and then loses the error: docs/trial-result.md",
-)
 def test_gateway_offline(home):
     # Bound but never listening: the port refuses, and nothing else can take it.
     with socket.socket() as unused:
         unused.bind(("127.0.0.1", 0))
-        url = f"http://127.0.0.1:{unused.getsockname()[1]}"
+        address = f"127.0.0.1:{unused.getsockname()[1]}"
 
         # Killed at the limit under test: waiting longer would only cost CI minutes.
-        result = run_turn("hello", gateway_url=url, key=KEY, home=home, timeout=60)
+        result = run_turn("hello", gateway_url=f"http://{address}", key=KEY, home=home, timeout=60)
 
     assert result.exit_code != 0, result.output
     assert result.seconds < 60, result.output
-    # The error names the problem: the refused connection, or the address.
-    address = url.removeprefix("http://")
-    assert "refused" in result.output.lower() or address in result.output, result.output
+    assert f"Can't reach the gateway at {address}" in result.output
+
+
+def test_proxy_settings_do_not_catch_the_local_address(gateway, home, monkeypatch):
+    # The way to the gateway starts at a local address, which no proxy can reach.
+    for name in ("HTTP_PROXY", "http_proxy"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+
+    result = run_turn("USE_ECHO", gateway_url=gateway.url, key=KEY, home=home)
+
+    assert result.exit_code == 0, result.output
+    assert "ECHO-OK" in result.output
 
 
 def test_refused_key_has_no_fallback(home):

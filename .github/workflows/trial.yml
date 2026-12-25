@@ -46,4 +46,4 @@ jobs:
         run: |
           where.exe bash
           exit 0
-      - run: pytest trial -v --durations=0
+      - run: pytest connector trial -v --durations=0

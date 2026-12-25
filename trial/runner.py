@@ -15,6 +15,8 @@ from pathlib import Path
 import psutil
 import yaml
 
+from connector.server import Connector, FixedKey
+
 REPO = Path(__file__).resolve().parent.parent
 AGENT_DIR = REPO / "trial" / "agent"
 PI_ENTRY = REPO / "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
@@ -43,25 +45,38 @@ def run_turn(
 ) -> TurnResult:
     """Run ``omnigent run <agent> -p <prompt>`` with ``home`` as the home folder.
 
+    Omnigent gets the address and token of a ``Connector``, never ``key`` itself.
     ``env`` entries are applied last. A turn over ``timeout`` seconds is killed
     with its whole process tree and raises ``subprocess.TimeoutExpired``, with the
     end of its logs as a note. A turn that fails prints the same.
     """
+    with Connector(gateway_url, FixedKey(key)) as connector:
+        return _run(prompt, connector, home, env or {}, timeout, agent)
+
+
+def _run(
+    prompt: str,
+    connector: Connector,
+    home: Path,
+    env: dict[str, str],
+    timeout: float,
+    agent: Path,
+) -> TurnResult:
     # Each turn gets its own Omnigent folders, so nothing carries over.
     turn_dir = Path(tempfile.mkdtemp(prefix="turn-", dir=home))
     config_home = turn_dir / "config"
     config_home.mkdir()
-    write_provider_config(config_home / "config.yaml", gateway_url)
+    write_provider_config(config_home / "config.yaml", connector.url)
 
     data_dir = str(turn_dir / "data")  # unique to this turn
     child_env = environment(home, timeout)
     child_env.update(
         OMNIGENT_CONFIG_HOME=str(config_home),
         OMNIGENT_DATA_DIR=data_dir,
-        GATEWAY_URL=gateway_url,
-        GATEWAY_KEY=key,
+        GATEWAY_URL=connector.url,
+        GATEWAY_TOKEN=connector.token,
     )
-    child_env.update(env or {})
+    child_env.update(env)
 
     command = [
         find_program("omnigent", Path(sys.executable).parent),
@@ -119,12 +134,8 @@ def write_provider_config(path: Path, gateway_url: str) -> None:
         "default": ["anthropic", "pi"],
         "anthropic": {
             "base_url": f"{gateway_url}/anthropic",
-            "api_key_ref": "env:GATEWAY_KEY",
+            "api_key_ref": "env:GATEWAY_TOKEN",
             "models": {"default": MODEL},
-            # Pi offers the gateway's MCP tools itself. Without this the gateway adds
-            # them to each model request again, under names Pi can't run. It must not
-            # be sent to /mcp, where it empties the tool list. Read by patch 0002.
-            "headers": {"x-bf-mcp-include-clients": "none"},
         },
     }
     path.write_text(yaml.safe_dump({"providers": {"gateway": provider}}), encoding="utf-8")
@@ -134,7 +145,8 @@ def environment(home: Path, timeout: float) -> dict[str, str]:
     """This process's environment, without provider settings and with a private home."""
     # XDG_*_HOME would send files to the real home despite HOME. Inherited
     # OMNIGENT_* and PI_* settings would change which agent and gateway run.
-    dropped = ("ANTHROPIC_", "OPENAI_", "XDG_", "OMNIGENT_", "PI_")
+    # GATEWAY_KEY may hold the person's key.
+    dropped = ("ANTHROPIC_", "OPENAI_", "XDG_", "OMNIGENT_", "PI_", "GATEWAY_")
     env = {
         name: value
         for name, value in os.environ.items()
@@ -157,7 +169,12 @@ def environment(home: Path, timeout: float) -> dict[str, str]:
         DO_NOT_TRACK="1",
         PYTHONUTF8="1",  # Omnigent's output is decoded as UTF-8, on Windows too.
     )
-    if os.name == "nt":
+    # A proxy can't reach the connector, which is on this computer.
+    no_proxy = ",".join(filter(None, [env.get("no_proxy") or env.get("NO_PROXY"), "127.0.0.1"]))
+    env["NO_PROXY"] = no_proxy
+    if os.name != "nt":  # On Windows both names are the same variable.
+        env["no_proxy"] = no_proxy
+    else:
         env.update(
             APPDATA=str(home / "AppData" / "Roaming"),
             LOCALAPPDATA=str(home / "AppData" / "Local"),

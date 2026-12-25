@@ -139,7 +139,7 @@ def run_pi(folder: Path) -> None:
         "OMNIGENT_CONFIG_HOME": str(state / "config"),
         "OMNIGENT_DATA_DIR": str(state / "data"),
         "GATEWAY_URL": GATEWAY_URL,
-        "GATEWAY_KEY": key,
+        "GATEWAY_TOKEN": key,
     }
     omnigent = find_program("omnigent", Path(sys.executable).parent)
     # After the session, stop what Omnigent keeps running in the background.
