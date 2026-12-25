@@ -42,8 +42,12 @@ def run_turn(
     env: dict[str, str] | None = None,
     timeout: float = 120,
     agent: Path = AGENT_DIR,
+    session: Path | None = None,
 ) -> TurnResult:
     """Run ``omnigent run <agent> -p <prompt>`` with ``home`` as the home folder.
+
+    Turns given the same ``session`` folder are one conversation. Omnigent and Pi
+    still start anew for each, as after a restart. The first turn creates the folder.
 
     Omnigent gets the address and token of a ``Connector``, never ``key`` itself.
     ``env`` entries are applied last. A turn over ``timeout`` seconds is killed
@@ -52,7 +56,7 @@ def run_turn(
     """
     keys = FixedKey(key) if isinstance(key, str) else key
     with Connector(gateway_url, keys) as connector:
-        return _run(prompt, connector, home, env or {}, timeout, agent)
+        return _run(prompt, connector, home, env or {}, timeout, agent, session)
 
 
 def _run(
@@ -62,14 +66,20 @@ def _run(
     env: dict[str, str],
     timeout: float,
     agent: Path,
+    session: Path | None,
 ) -> TurnResult:
-    # Each turn gets its own Omnigent folders, so nothing carries over.
-    turn_dir = Path(tempfile.mkdtemp(prefix="turn-", dir=home))
+    if session is None:
+        # The turn gets its own Omnigent folders, so nothing carries over.
+        turn_dir = Path(tempfile.mkdtemp(prefix="turn-", dir=home))
+        conversation = ["--no-session"]
+    else:
+        turn_dir = session
+        conversation = ["--continue"] if session.exists() else []
     config_home = turn_dir / "config"
-    config_home.mkdir()
+    config_home.mkdir(parents=True, exist_ok=True)
     write_provider_config(config_home / "config.yaml", connector.url)
 
-    data_dir = str(turn_dir / "data")  # unique to this turn
+    data_dir = str(turn_dir / "data")  # of this turn or session only
     child_env = environment(home, timeout)
     child_env.update(
         OMNIGENT_CONFIG_HOME=str(config_home),
@@ -83,7 +93,7 @@ def _run(
         find_program("omnigent", Path(sys.executable).parent),
         "run",
         str(agent),
-        "--no-session",
+        *conversation,
         "-p",
         prompt,
     ]

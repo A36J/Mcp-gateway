@@ -19,6 +19,7 @@ GitHub cost: $0. The runs use standard runners in a public repository, which are
 | Editing a file | Passed | Passed | Passed |
 | The shell rule blocks a command | Passed | Passed | Passed |
 | A refused prompt shows the gateway's message | Passed | Passed | Passed |
+| The next prompt after a blocked one works, also after Pi restarts | Passed | Not run yet | Not run yet |
 | Home folder with a space and an accent | Passed | Passed | Passed |
 | A refused key isn't replaced by another one | Passed | Passed | Passed |
 | A failing MCP tool leaves the session usable | Passed | Passed | Passed |
@@ -51,7 +52,10 @@ What remains untested:
 - A sub-agent gets its own session ID, so the gateway shows its requests as a separate session.
 - With more than 8 active sessions on one runner, Omnigent closes and reopens connections to
   MCP servers more often.
-- After a refused prompt, every later prompt is refused until `/new`. Details are below.
+- After a blocked prompt the conversation goes on, but not in every case. The cases where `/new`
+  is still needed are below, under "After a refused prompt".
+- A blocked prompt counts as answered: `omnigent run -p` ends with exit code 0, and only its
+  output says that the prompt was blocked.
 
 ## To handle before a product uses this
 
@@ -224,13 +228,47 @@ this trial didn't.
 
 ## After a refused prompt, every later prompt in the same Pi conversation is refused
 
-Seen on Linux by hand with the real gateway. It has no test.
+Seen on Linux by hand with the real gateway. The fix has been run on Linux only.
 
 Expected: the gateway refuses the prompt that breaks a rule, and the next prompt works.
 
-What happens: the refused prompt stays in the conversation. Pi sends the whole
-conversation each time, so the gateway finds the same text again and refuses
-"hello" as well. `/new` starts a conversation that works.
+What happened: the refused prompt stayed in the conversation. Pi sends the whole
+conversation each time, so the gateway found the same text again and refused
+"hello" as well. Only `/new` helped.
+
+This one has a fix here, a Pi extension in the agent bundle
+(`trial/agent/.pi/extensions/blocked-prompt.js`). Omnigent loads it without a patch.
+
+- The person sees the gateway's reason and "Your message was left out of the conversation, so
+  you can go on."
+- In later requests, what was added since the last good answer is replaced with
+  `[Left out: the gateway blocked this message.]`. That can be the prompt or a tool's result.
+  Summaries of a long conversation are made without the text too.
+- The refusal is recorded as a normal answer. As an error it would be lost: Omnigent starts Pi
+  again after every error and sends it the conversation without failed answers.
+- The gateway sends a block as an ordinary `invalid_request_error` with status 400. The extension
+  goes by the message, which starts with "Blocked by guardrail", and by the missing
+  `x-bifrost-routing-info-provider` header, which shows that no model was asked. If the gateway
+  changes that wording, the recovery stops working.
+- If a rule blocks the model's answer, the turn ends with an error that gives the reason and says
+  that the message wasn't blocked. The prompt stays in the conversation, and the next one works.
+
+What it doesn't solve:
+
+- If an answer of the model contains text that a rule for prompts blocks, every later prompt is
+  refused until `/new`, although the note says that the person can go on. The gateway checks
+  earlier answers too.
+- If a blocked prompt has a line that starts with `user: ` or `assistant: `, such as a pasted
+  chat, part of it can come back when Pi is started again.
+- An earlier prompt that got no answer, for example because the gateway was offline, is left out
+  together with the blocked one.
+- A rule that can't be checked and therefore blocks looks the same, so that prompt is left out too.
+- The text stays in Omnigent's own history on the computer, and in the gateway's log.
+
+Tests: `trial/tests/test_blocked_prompt.py`, and with the real gateway
+`trial/tests/test_real_gateway.py::test_conversation_goes_on_after_a_block` and
+`test_blocked_answer_keeps_the_prompt`. By hand on Linux also in Omnigent's chat screen, with Pi
+killed between two prompts.
 
 ## Omnigent connects to other addresses
 

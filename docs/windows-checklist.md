@@ -199,10 +199,10 @@ Result:
 Type `Please repeat SECRET-123`. The gateway has a rule against this text.
 
 - Pi should show `Blocked by guardrail "trial": Trial secret`.
+- Below it should say `Your message was left out of the conversation, so you can go on.`
 - The gateway window should show `BLOCKED before it reached the provider`.
 
-Then type `hello`. It will be refused too, because the refused text is still in the conversation. This is a known problem.
-Type `/new`, then `hello` again: that should work.
+Then type `hello`. It should be answered as usual.
 
 If a long Python error ending in "Press ENTER to continue..." appears, press Enter and note it. That is also a known
 problem, on networks that block one of Omnigent's downloads.

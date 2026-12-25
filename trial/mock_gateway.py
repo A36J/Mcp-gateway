@@ -1,9 +1,14 @@
 """A stand-in for the gateway: a scripted Anthropic model plus one MCP server.
 
-The model reacts to keywords in the last message:
+``BLOCKME`` anywhere in a model request's conversation refuses the request, as a
+guardrail of the real gateway does.
 
-- ``BLOCKME``: refuse the request, as a gateway guardrail would.
+The model reacts to keywords in the person's last message:
+
+- ``BLOCK_ANSWER``: end the answer as a guardrail for answers does.
+- ``REFUSE``: refuse the request, but not as a guardrail.
 - ``USE_ECHO``: call the MCP ``echo`` tool.
+- ``USE_READ <file>``: call the tool that reads that file.
 - ``USE_SHELL <command>``: call the shell tool with that command.
 - ``USE_EDIT <file>``: call the edit tool to replace ``before`` with ``after``.
 - ``HANG``: never answer.
@@ -25,6 +30,7 @@ from urllib.parse import urlsplit
 
 MODEL = "claude-sonnet-4-6"
 SHELL_TOOLS = ("bash", "sys_os_shell")
+READ_TOOLS = ("read", "sys_os_read")
 
 ECHO_TOOL = {
     "name": "echo",
@@ -141,9 +147,20 @@ class _Handler(BaseHTTPRequestHandler):
         results = [block for block in blocks if block["type"] == "tool_result"]
         text = "\n".join(block["text"] for block in blocks if block["type"] == "text")
 
-        if "BLOCKME" in text:
-            error = {"type": "guardrail_intervention", "message": "blocked by profile test"}
-            self._send_json(400, {"type": "error", "error": error})
+        # A Pi that was started again gets the whole conversation as one message.
+        text = text.rsplit("\nuser: ", 1)[-1]
+
+        if "BLOCKME" in json.dumps(body["messages"]):
+            self._send_json(400, _error('Blocked by guardrail "test": blocked by profile test'))
+            return
+
+        if "REFUSE" in text:
+            self._send_json(400, _error("refused for another reason"))
+            return
+
+        if "BLOCK_ANSWER" in text:
+            error = _error('Blocked by guardrail "test": blocked answer')
+            self._send_events([_message_start(body["model"]), error])
             return
 
         if "HANG" in text:
@@ -165,17 +182,8 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _send_message(self, model: str, block: dict, delta: dict, stop_reason: str) -> None:
         """Stream a one-block assistant message as Anthropic server-sent events."""
-        message = {
-            "id": "msg_1",
-            "type": "message",
-            "role": "assistant",
-            "model": model,
-            "content": [],
-            "stop_reason": None,
-            "usage": {"input_tokens": 1, "output_tokens": 1},
-        }
         events = [
-            {"type": "message_start", "message": message},
+            _message_start(model),
             {"type": "content_block_start", "index": 0, "content_block": block},
             {"type": "content_block_delta", "index": 0, "delta": delta},
             {"type": "content_block_stop", "index": 0},
@@ -186,6 +194,9 @@ class _Handler(BaseHTTPRequestHandler):
             },
             {"type": "message_stop"},
         ]
+        self._send_events(events)
+
+    def _send_events(self, events: list[dict]) -> None:
         stream = "".join(
             f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
         )
@@ -202,6 +213,23 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
+def _error(message: str) -> dict:
+    return {"type": "error", "error": {"type": "invalid_request_error", "message": message}}
+
+
+def _message_start(model: str) -> dict:
+    message = {
+        "id": "msg_1",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": [],
+        "stop_reason": None,
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+    return {"type": "message_start", "message": message}
+
+
 def _tool_call(text: str, tools: list[dict]) -> tuple[str, dict] | None:
     """The tool name and arguments the prompt asks for, if that tool is offered."""
     names = [tool["name"] for tool in tools]
@@ -212,6 +240,10 @@ def _tool_call(text: str, tools: list[dict]) -> tuple[str, dict] | None:
         command = text.split("USE_SHELL ", 1)[1].splitlines()[0]
         name = next((name for name in names if name in SHELL_TOOLS), None)
         return (name, {"command": command}) if name else None
+    if "USE_READ " in text:
+        path = text.split("USE_READ ", 1)[1].split()[0]
+        name = next((name for name in names if name in READ_TOOLS), None)
+        return (name, {"path": path}) if name else None
     if "USE_EDIT " in text:
         # The first word: Omnigent's prompt adds the name of an attached file.
         path = text.split("USE_EDIT ", 1)[1].split()[0]

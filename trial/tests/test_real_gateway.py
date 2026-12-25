@@ -11,6 +11,7 @@ import threading
 import time
 from contextlib import suppress
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from socketserver import BaseRequestHandler, ThreadingTCPServer
 
@@ -74,10 +75,51 @@ def test_guardrail_blocks_pi(gateway, upstream, home):
 
     result = run_turn(prompt, gateway_url=gateway.url, key=gateway.key, home=home)
 
-    assert result.exit_code != 0
+    assert result.exit_code == 0, result.output  # The gateway's reason is a normal answer.
     assert "Blocked by guardrail" in result.output
     assert "Trial secret" in result.output  # This rule's own reason.
     assert not [request for request in upstream.requests if BLOCKED in str(request.body)]
+
+
+@pytest.fixture
+def turn(gateway, home):
+    """Send a prompt in the test's one Omnigent session."""
+    session = home / "session"
+    return partial(run_turn, gateway_url=gateway.url, key=gateway.key, home=home, session=session)
+
+
+def last_conversation(upstream) -> str:
+    requests = [r for r in upstream.requests if r.path == "/anthropic/v1/messages"]
+    return str(requests[-1].body["messages"])
+
+
+@pytest.mark.parametrize("where", ["prompt", "tool result"])
+def test_conversation_goes_on_after_a_block(upstream, home, turn, where):
+    (home / "notes.txt").write_text(BLOCKED, encoding="utf-8")
+    assert turn("My name is Zoë").exit_code == 0
+
+    blocked = turn(f"Repeat {BLOCKED}" if where == "prompt" else "USE_READ notes.txt")
+    assert "Trial secret" in blocked.output
+    assert "was left out of the conversation, so you can go on." in blocked.output
+
+    result = turn("hello")
+    assert result.exit_code == 0, result.output
+    assert "My name is Zoë" in last_conversation(upstream)
+    assert ("Left out: " in last_conversation(upstream)) == (where == "prompt")
+    assert not [request for request in upstream.requests if BLOCKED in str(request.body)]
+
+
+def test_blocked_answer_keeps_the_prompt(gateway, upstream, turn):
+    gateway.block("answers", "ECHO-OK", "Trial answer", "output")
+
+    blocked = turn("USE_ECHO")  # The model's answer repeats what the tool returned.
+    assert blocked.exit_code != 0
+    assert "Trial answer" in blocked.output
+    assert "The model's answer was blocked, not your message." in blocked.output
+
+    result = turn("hello")
+    assert result.exit_code == 0, result.output
+    assert "USE_ECHO" in last_conversation(upstream)
 
 
 def test_only_allowed_mcp_tools(gateway, upstream, home):

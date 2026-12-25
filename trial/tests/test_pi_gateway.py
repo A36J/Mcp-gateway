@@ -134,7 +134,8 @@ class ProcessWatch:
 def test_guardrail_refusal(gateway, home):
     result = run_turn("BLOCKME", gateway_url=gateway.url, key=KEY, home=home)
 
-    assert result.exit_code != 0
+    # A normal answer to Omnigent, so that it keeps the note: see blocked-prompt.js.
+    assert result.exit_code == 0, result.output
     assert "blocked by profile test" in result.output
 
 

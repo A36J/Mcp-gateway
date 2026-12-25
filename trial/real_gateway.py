@@ -130,6 +130,21 @@ class RealGateway:
         )
         return _checked(answer)["client_key"]["value"]
 
+    def block(self, name: str, pattern: str, reason: str, apply_to: str) -> None:
+        """Add a rule that blocks ``pattern`` in requests (``input``) or answers (``output``)."""
+        patterns = [{"pattern": pattern, "description": reason, "action": "block"}]
+        profile = {"name": name, "enabled": True, "config": {"patterns": patterns}}
+        profile_id = self._call("POST", "/api/guardrails/regex", profile)["id"]
+        rule = {
+            "name": name,
+            "enabled": True,
+            "target": "llm",
+            "applyTo": apply_to,
+            "celExpression": "true",
+            "selectedGuardrailProfiles": [f"regex:{profile_id}"],
+        }
+        self._call("POST", "/api/guardrails/rules", rule)
+
     def _start_process(self) -> None:
         # By default the gateway downloads model prices. The trial needs none.
         prices = self._data / "prices.json"
@@ -167,7 +182,7 @@ class RealGateway:
         login = {"username": ADMIN_EMAIL, "password": self._password}
         self._call("POST", "/api/session/login", login)
         self._add_upstream()
-        self._add_guardrail()
+        self.block("trial", BLOCKED, "Trial secret", "input")
         self._add_person()
 
     def _add_upstream(self) -> None:
@@ -187,20 +202,6 @@ class RealGateway:
             "tools_to_execute": ["*"],
         }
         self._call("POST", "/api/mcp/client", server)
-
-    def _add_guardrail(self) -> None:
-        patterns = [{"pattern": BLOCKED, "description": "Trial secret", "action": "block"}]
-        profile = {"name": "trial", "enabled": True, "config": {"patterns": patterns}}
-        profile_id = self._call("POST", "/api/guardrails/regex", profile)["id"]
-        rule = {
-            "name": "Block the trial secret",
-            "enabled": True,
-            "target": "llm",
-            "applyTo": "input",
-            "celExpression": "true",
-            "selectedGuardrailProfiles": [f"regex:{profile_id}"],
-        }
-        self._call("POST", "/api/guardrails/rules", rule)
 
     def _add_person(self) -> None:
         provider = {
