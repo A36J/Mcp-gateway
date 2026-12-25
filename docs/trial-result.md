@@ -15,10 +15,11 @@ GitHub cost: $0. The runs use standard runners in a public repository, which are
 | [51755520869](https://github.com/A36J/mcp-gateway/actions/runs/51755520869) | macOS 15 | The same | 224 passed, 16 skipped |
 | [51758839713](https://github.com/A36J/mcp-gateway/actions/runs/51758839713) | Windows Server 2025 | Also with the recovery after a blocked answer, commit 22193db | 234 passed, 19 skipped |
 | [51758839715](https://github.com/A36J/mcp-gateway/actions/runs/51758839715) | macOS 15 | The same | 235 passed, 18 skipped |
+| [51768695376](https://github.com/A36J/mcp-gateway/actions/runs/51768695376) | Windows Server 2025 | Everything, commit 38b5540 | 263 passed, 24 skipped |
+| [51768695254](https://github.com/A36J/mcp-gateway/actions/runs/51768695254) | macOS 15 | The same | 268 passed, 19 skipped |
 
-The table below is about 22193db on Windows and macOS. Later changes have been run on Linux only:
-`python -m trial.by_hand pi` with the connector, and the fixes after the final review. The real gateway was
-tested on Linux only, built from its commit ea99fa3.
+The table below is about 38b5540. The real gateway was tested on Linux only, built from its commit ea99fa3.
+On Windows and macOS a stand-in takes its place.
 
 | Check | Linux | Windows | macOS |
 |---|---|---|---|
@@ -41,7 +42,7 @@ tested on Linux only, built from its commit ea99fa3.
 | An overdue turn leaves no process behind | Passed | Passed | Passed |
 | Real gateway: log, session, guardrail, MCP tools, subscription key | Passed | Not run: no gateway program there | Not run: no gateway program there |
 | Real gateway goes offline and comes back during a conversation | Passed | Not run: no gateway program there | Not run: no gateway program there |
-| Hand-run Pi (`by_hand pi`) leaves nothing running, also when it is killed | Passed | Not run yet | Not run yet |
+| Hand-run Pi (`by_hand pi`) leaves nothing running, also when it is killed (with a stand-in for Omnigent on Windows and macOS) | Passed | Passed | Passed |
 | Checklist: Claude Code with a real subscription, in WSL | Not applicable | Not run yet | Not applicable |
 | Checklist: 30 minutes of real work with Pi | Not applicable | Not run yet | Not applicable |
 
