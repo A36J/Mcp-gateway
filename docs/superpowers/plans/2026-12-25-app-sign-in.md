@@ -59,8 +59,8 @@
 
 **Interfaces:**
 - `python -m connector`, JSON objects, one per line.
-  - In first: `{"gateway_url", "name", "port"?, "token"?}`. Out: `{"event": "ready", "url", "token"}` or `{"event": "failed", "message"}`.
-  - Out: `{"event": "identity_token", "id": n}`. In: `{"id": n, "token": "..."}` or `{"id": n, "sign_in_needed": true}`.
+  - In first: `{"gateway_url", "person", "name", "port"?, "token"?}`; `person` is the token's issuer and subject. Out: `{"event": "ready", "url", "token"}` or `{"event": "failed", "message"}`.
+  - Out: `{"event": "identity_token", "id": n}`. In: `{"id": n, "token": "..."}` or `{"id": n, "sign_in_needed": true}`, or only `{"id": n}` when Keycloak can't be reached.
   - In: `{"command": "check"}`, which makes sure there is a key. Out: `{"event": "checked", "message": null | str}`.
   - In: `{"command": "sign_out"}`. Out: `{"event": "signed_out", "warning": null | str}`, then exit 0.
 - Logs go to standard error only.

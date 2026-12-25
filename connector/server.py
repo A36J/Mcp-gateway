@@ -16,9 +16,10 @@ import socket
 import ssl
 import threading
 import time
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Coroutine, Iterable
+from concurrent.futures import Future
 from functools import partial
-from typing import Protocol
+from typing import Any, Protocol
 from urllib.parse import unquote
 
 import anyio
@@ -186,6 +187,18 @@ class Connector:
         self._server.should_exit = True
         self._thread.join()
 
+    def run[T](self, work: Coroutine[Any, Any, T]) -> Future[T]:
+        """Run ``work`` in the connector's thread, where its key source has to be used."""
+        return asyncio.run_coroutine_threadsafe(work, self._loop)
+
+    async def check(self) -> str | None:
+        """Make sure that there is a key. Returns what to tell the person if there is none."""
+        try:
+            await self._key(self._keys.current)
+        except Exception as reason:
+            return self._refusal(reason)[2]
+        return None
+
     def _run(self, listener: socket.socket) -> None:
         try:
             asyncio.run(self._serve(listener))
@@ -197,6 +210,7 @@ class Connector:
             listener.close()
 
     async def _serve(self, listener: socket.socket) -> None:
+        self._loop = asyncio.get_running_loop()
         async with httpx.AsyncClient(
             # Only connecting has a limit: a slow answer doesn't mean offline.
             timeout=httpx.Timeout(None),
@@ -239,32 +253,8 @@ class Connector:
     async def _forward(self, scope: Scope, body: bytes, receive: Receive, send: Send) -> None:
         try:
             answer = await self._ask_gateway(scope, body)
-        except KeyUnavailable as reason:
-            await error(400, "invalid_request_error", str(reason))(scope, receive, send)
-            return
-        except KeySourceFailed as reason:
-            await error(401, "authentication_error", str(reason))(scope, receive, send)
-            return
-        except UntrustedCertificate as whose:
-            message = (
-                f"{whose} has a certificate that this computer doesn't trust. "
-                "Ask your administrator."
-            )
-            await error(400, "invalid_request_error", message)(scope, receive, send)
-            return
-        except UNREACHABLE as problem:
-            # 400, because Pi repeats a 5xx answer for 3 minutes.
-            message = (
-                f"Can't reach {self._unreachable(problem)}. "
-                "Check your connection, or ask your administrator whether it is running."
-            )
-            await error(400, "invalid_request_error", message)(scope, receive, send)
-            return
-        except httpx.TransportError:
-            # The gateway may have acted on the request, so only the client can decide
-            # to send it again.
-            message = "The connection to the gateway ended before it answered."
-            await error(502, "api_error", message)(scope, receive, send)
+        except Exception as reason:
+            await error(*self._refusal(reason))(scope, receive, send)
             return
 
         try:
@@ -367,6 +357,31 @@ class Connector:
                 if time.monotonic() + RETRY_CONNECT_EVERY >= deadline:
                     raise
             await asyncio.sleep(RETRY_CONNECT_EVERY)
+
+    def _refusal(self, reason: Exception) -> tuple[int, str, str]:
+        """The status, type and message of the error for a request that got no answer."""
+        if isinstance(reason, KeyUnavailable):
+            return 400, "invalid_request_error", str(reason)
+        if isinstance(reason, KeySourceFailed):
+            return 401, "authentication_error", str(reason)
+        if isinstance(reason, UntrustedCertificate):
+            message = (
+                f"{reason} has a certificate that this computer doesn't trust. "
+                "Ask your administrator."
+            )
+            return 400, "invalid_request_error", message
+        if isinstance(reason, UNREACHABLE):
+            # 400, because Pi repeats a 5xx answer for 3 minutes.
+            message = (
+                f"Can't reach {self._unreachable(reason)}. "
+                "Check your connection, or ask your administrator whether it is running."
+            )
+            return 400, "invalid_request_error", message
+        if isinstance(reason, httpx.TransportError):
+            # The gateway may have acted on the request, so only the client can decide
+            # to send it again.
+            return 502, "api_error", "The connection to the gateway ended before it answered."
+        raise reason
 
     def _unreachable(self, problem: BaseException) -> str:
         """What couldn't be reached, for a message."""
