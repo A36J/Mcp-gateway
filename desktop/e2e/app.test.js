@@ -124,7 +124,11 @@ class Computer {
       () => output.match(/DevTools listening on (ws:\S+)/)?.[1],
       "the app's start",
     );
-    const connection = await playwright.chromium.connectOverCDP(address);
+    // Connecting while the window is being made can hang, so it is tried again soon.
+    const connection = await until(
+      () => playwright.chromium.connectOverCDP(address, { timeout: 3_000 }).catch(() => null),
+      "a connection to the app",
+    );
     this.window = await until(
       () =>
         connection
@@ -377,8 +381,12 @@ test("the gateway offline: the chat says so", { skip }, async (t) => {
   await computer.window.waitForTimeout(700);
   const asked = Date.now();
   await computer.say("USE_ECHO again");
-  await computer.window.click("text=/ran into an error/");
+  const notice = computer.window.locator("text=/ran into an error/");
+  await notice.waitFor();
+  const took = Date.now() - asked;
+  await notice.click();
   await computer.window.waitForSelector("text=/Can't reach the gateway/");
-  assert.ok(Date.now() - asked < 10_000);
+  // The connector first tries for 10 seconds, so that a short drop doesn't end a chat.
+  assert.ok(took < 15_000, `the error took ${took} ms`);
   await computer.picture("gateway offline");
 });

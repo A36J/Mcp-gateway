@@ -41,3 +41,8 @@ The first runs a gateway on port 8080 with a practice model, and prints a key fo
 The second opens Pi in a folder, in another window; it takes that key from the environment variable `GATEWAY_KEY`.
 
 `docs/windows-checklist.md` is the checklist for a real Windows 11 computer. It uses both.
+
+## The desktop app
+
+`desktop/` turns Omnigent's desktop app into ours: see `docs/app-result.md` for what works and how to run its tests.
+`server/` has the central server's settings, and `chain/` tests both ends together: see `docs/chain-result.md`.

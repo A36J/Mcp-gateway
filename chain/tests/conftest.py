@@ -10,11 +10,11 @@ from pathlib import Path
 
 import pytest
 
-from chain.central import CentralServer
+from chain.central import CentralServer, port_for_later
 from chain.keycloak import GATEWAY_CLIENT, Keycloak
 from chain.person import Person
 from trial.mock_gateway import MockGateway
-from trial.real_gateway import RealGateway, _free_port
+from trial.real_gateway import RealGateway
 
 ALICE = "alice@trial.test"
 BOB = "bob@trial.test"
@@ -36,7 +36,7 @@ def bench(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Bench]:
     if missing := {"GATEWAY_BIN", "KEYCLOAK_HOME"} - os.environ.keys():
         pytest.skip(f"{' and '.join(sorted(missing))} not set")
     # Keycloak has to know the server's address, and the server Keycloak's.
-    port = _free_port()
+    port = port_for_later()
     with ExitStack() as stack:
         upstream = stack.enter_context(MockGateway())
         keycloak = stack.enter_context(

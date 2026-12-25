@@ -12,10 +12,10 @@ import tempfile
 from contextlib import ExitStack
 from pathlib import Path
 
-from chain.central import CentralServer
+from chain.central import CentralServer, port_for_later
 from chain.keycloak import DESKTOP_CLIENT, GATEWAY_CLIENT, Keycloak
 from trial.mock_gateway import MockGateway
-from trial.real_gateway import RealGateway, _free_port
+from trial.real_gateway import RealGateway
 
 ALICE = "alice@trial.test"
 CAROL = "carol@trial.test"  # Has an account, but no access to the gateway.
@@ -23,7 +23,7 @@ PASSWORDS = {ALICE: "alice-trial-password", CAROL: "carol-trial-password"}
 
 
 def main() -> None:
-    port = _free_port()
+    port = port_for_later()
     with ExitStack() as stack:
         folder = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="app-bench-")))
         for name in ("keycloak", "gateway", "central"):

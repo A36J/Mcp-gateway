@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import random
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -18,6 +20,18 @@ from trial.runner import REPO, find_program
 
 SETTINGS = REPO / "server"
 START_TIMEOUT = 60
+
+
+def port_for_later() -> int:
+    """A free port that the system doesn't give to another program in the meantime.
+
+    Keycloak has to know the server's address, and starts most of a minute before it.
+    """
+    while True:
+        port = random.randrange(20_000, 30_000)
+        with socket.socket() as probe:
+            if probe.connect_ex(("127.0.0.1", port)):
+                return port
 
 
 class CentralServer:
