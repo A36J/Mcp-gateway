@@ -115,6 +115,10 @@ class RealGateway:
         tools = self._call("GET", "/api/mcp-logs?limit=100")["logs"]
         return sorted(models + tools, key=lambda entry: entry["timestamp"])
 
+    async def identity_token(self) -> str:
+        """The person's sign-in, as the desktop app passes it to ``StoredKey``."""
+        return self._token
+
     def create_key(self, kind: str) -> str:
         """A new key of the person's own: ``gateway``, or ``subscription`` to use
         beside their own Claude login."""

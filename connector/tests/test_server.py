@@ -17,7 +17,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from connector.server import Connector, FixedKey, KeyUnavailable, is_allowed
+from connector.server import Connector, FixedKey, KeySource, KeyUnavailable, is_allowed
 
 KEY = "sk-bf-test"
 MESSAGES = "/anthropic/v1/messages"
@@ -447,7 +447,7 @@ def test_request_the_gateway_may_have_is_not_sent_again():
     assert len(gateway.requests) == 1
 
 
-class RenewingKeys:
+class RenewingKeys(KeySource):
     def __init__(self):
         self.rejected = []
 
@@ -483,9 +483,39 @@ def test_no_key_at_all_says_why():
     with Gateway() as gateway, connected(gateway.url, NoKey()) as client:
         answer = client.post(MESSAGES)
 
-    assert answer.status_code == 401
-    assert answer.json()["error"]["message"] == "Sign in again."
+    assert answer.status_code == 400
+    error = {"type": "invalid_request_error", "message": "Sign in again."}
+    assert answer.json() == {"type": "error", "error": error}
     assert gateway.requests == []
+
+
+def test_failed_renewal_says_why():
+    class Refused(RenewingKeys):
+        async def renewed(self, rejected):
+            raise KeyUnavailable("Sign in again.")
+
+    with (
+        Gateway(lambda handler: reply(handler, 401, b"{}")) as gateway,
+        connected(gateway.url, Refused()) as client,
+    ):
+        answer = client.post(MESSAGES)
+
+    assert (answer.status_code, answer.json()["error"]["message"]) == (400, "Sign in again.")
+    assert len(gateway.requests) == 1
+
+
+def test_model_providers_refusal_does_not_renew_the_key():
+    # The gateway names the provider only once it has accepted the key.
+    headers = {"x_bifrost_routing_info_provider": "anthropic"}
+    keys = RenewingKeys()
+    with (
+        Gateway(lambda handler: reply(handler, 401, b"{}", **headers)) as gateway,
+        connected(gateway.url, keys) as client,
+    ):
+        assert client.post(MESSAGES).status_code == 401
+
+    assert keys.rejected == []
+    assert len(gateway.requests) == 1
 
 
 @pytest.mark.parametrize("failing", ["current", "renewed"])
@@ -551,6 +581,26 @@ def test_each_start_has_its_own_token_on_this_computer_only():
     assert len(first.token) >= 43  # 32 bytes in base64.
     with pytest.raises(httpx.ConnectError):
         httpx.get(second.url, trust_env=False)
+
+
+def test_connector_can_start_again_at_the_same_address():
+    token = "t" * 32
+    with Gateway() as gateway:
+        with Connector(gateway.url, FixedKey(KEY), token=token) as first:
+            url = first.url
+        port = int(url.rpartition(":")[2])
+        for _ in range(2):
+            with Connector(gateway.url, FixedKey(KEY), port=port, token=token) as again:
+                assert (again.url, again.token) == (url, token)
+                headers = {"Authorization": f"Bearer {token}"}
+                answer = httpx.post(url + MESSAGES, headers=headers, trust_env=False)
+                assert answer.status_code == 200
+
+
+def test_short_token_is_refused():
+    with pytest.raises(ValueError, match="32 characters") as refusal:
+        Connector("http://127.0.0.1:1", FixedKey(KEY), token="t" * 31)
+    assert "ttt" not in str(refusal.value)
 
 
 def test_proxy_settings_are_ignored(monkeypatch):

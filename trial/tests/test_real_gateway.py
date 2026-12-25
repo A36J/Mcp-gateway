@@ -3,6 +3,7 @@
 Skipped unless ``GATEWAY_BIN`` is the path of a gateway program.
 """
 
+import asyncio
 import os
 import re
 import socket
@@ -15,6 +16,10 @@ from socketserver import BaseRequestHandler, ThreadingTCPServer
 import httpx
 import pytest
 
+from connector import keys as keys_module
+from connector.keys import StoredKey
+from connector.server import Connector
+from connector.tests.test_keys import KEYS, MemoryStore
 from trial.by_hand import describe
 from trial.mock_gateway import MODEL, MockGateway
 from trial.real_gateway import BLOCKED, PERSON_EMAIL, RealGateway
@@ -97,6 +102,55 @@ def test_each_mcp_tool_offered_once(gateway, upstream, home):
     for request in model_requests:
         names = [tool["name"] for tool in request.body["tools"]]
         assert [name for name in names if "echo" in name] == ["gateway__tools-echo"]
+
+
+@pytest.fixture
+def stored_key(gateway, monkeypatch, tmp_path):
+    monkeypatch.setattr(keys_module, "LOCK_FILE", tmp_path / "key.lock")
+    return StoredKey(
+        gateway.url, gateway.identity_token, name="Trial laptop", store=MemoryStore()
+    )
+
+
+def client_keys(gateway: RealGateway, method: str = "GET", path: str = "") -> httpx.Response:
+    headers = {"Authorization": f"Bearer {asyncio.run(gateway.identity_token())}"}
+    answer = httpx.request(method, gateway.url + KEYS + path, headers=headers, trust_env=False)
+    return answer.raise_for_status()
+
+
+def test_dead_key_is_renewed_during_a_turn(gateway, stored_key, home):
+    first = asyncio.run(stored_key.current())
+    [listed] = [
+        key for key in client_keys(gateway).json()["client_keys"] if key["name"] == "Trial laptop"
+    ]
+    client_keys(gateway, "POST", f"/{listed['id']}/renew")  # Ends the value that is stored.
+
+    result = run_turn("USE_ECHO", gateway_url=gateway.url, key=stored_key, home=home)
+
+    assert result.exit_code == 0, result.output
+    assert "ECHO-OK" in result.output
+    assert asyncio.run(stored_key.current()) != first
+
+    assert asyncio.run(stored_key.sign_out()) is None
+    names = [key["name"] for key in client_keys(gateway).json()["client_keys"]]
+    assert "Trial laptop" not in names
+
+
+def test_model_providers_refusal_leaves_the_key_alone(gateway, upstream, stored_key):
+    first = asyncio.run(stored_key.current())
+    upstream._server.refuse_key = True
+    body = {"model": MODEL, "max_tokens": 9, "messages": [{"role": "user", "content": "hello"}]}
+    with Connector(gateway.url, stored_key) as connector:
+        for stream in (False, True):
+            answer = httpx.post(
+                f"{connector.url}/anthropic/v1/messages",
+                headers={"Authorization": f"Bearer {connector.token}"},
+                json=body | {"stream": stream},
+                trust_env=False,
+            )
+            assert answer.status_code == 401
+            assert "key refused by gateway" in answer.text  # The stand-in provider's words.
+    assert asyncio.run(stored_key.current()) == first
 
 
 def test_subscription_key_uses_only_own_login(gateway, upstream):

@@ -24,6 +24,8 @@ GitHub cost: $0. The runs use standard runners in a public repository, which are
 | A failing MCP tool leaves the session usable | Passed | Passed | Passed |
 | Offline gateway: clear error within 60 seconds | Passed, with the connector | Failed before the connector, not run since | Failed before the connector, not run since |
 | The agent never holds the gateway key | Passed, with the connector | Not run yet | Not run yet |
+| A key that has died is renewed during a turn (real gateway) | Passed | Not run: no gateway program there | Not run: no gateway program there |
+| The system's credential store keeps the key | Not run: this computer has none, and the error says so | Not run yet | Not run yet |
 | Pi starts without Git Bash | Windows only | Passed | Windows only |
 | Pi's launcher passes arguments unchanged | Passed | Passed | Passed |
 | The session ID is on every request | Passed | Passed | Passed |
@@ -55,7 +57,10 @@ What remains untested:
 
 - With more than 8 active sessions, a tool that asks the person a question can lose its
   connection before they answer.
-- A gateway key lasts 7 days, and the connector is given it once, at the start.
+- The app must supply the person's sign-in (`identity_token` of `connector/keys.py`). Until
+  then the trial's turns are given a key that isn't renewed.
+- The app must call `sign_out` before another person signs in on the same computer account.
+  The stored key doesn't say whose it is.
 - The connector ignores proxy settings. A company whose gateway can only be reached through
   a proxy can't use it yet.
 - The connector trusts the usual public certificates and those named by `SSL_CERT_FILE`, not
@@ -111,6 +116,25 @@ connector yet, so there Pi still holds the key.
 Test: `trial/tests/test_pi_gateway.py::test_agent_never_holds_the_key` looks for the key in what
 a shell command of the agent prints, in the environment and arguments of every process of the
 turn, and in every file the turn leaves.
+
+## A gateway key stopped working after 7 days
+
+A key lasts 7 days, and nothing renewed it. Now the connector can keep the key in the
+computer's credential store and renew it (`connector/keys.py`, `StoredKey`):
+
+- It renews the key in the last 24 hours, or when the gateway refuses it, and then repeats the
+  refused request once. If the key can't be renewed, the person is told what to do.
+- A renewal ends the old key at once. So a renewal under way is finished even if the client
+  leaves, and connectors on the same computer take turns, with a lock file in
+  `~/.gateway-client`.
+- A model provider can refuse the gateway's own key with 401 too, and the gateway passes that
+  on. It then names the provider in `x-bifrost-routing-info-provider`, which it doesn't do when
+  it refuses the person's key. The connector doesn't renew for those.
+- Only Windows Credential Manager, the macOS Keychain, GNOME Keyring and KWallet are used.
+  Without one of them there is an error that says so; the key is never put in a plain file.
+
+Tests: `connector/tests/test_keys.py`, and with the real gateway
+`trial/tests/test_real_gateway.py::test_dead_key_is_renewed_during_a_turn`.
 
 ## Windows: npm's `pi.cmd` loses most of Omnigent's command line
 

@@ -15,7 +15,7 @@ from pathlib import Path
 import psutil
 import yaml
 
-from connector.server import Connector, FixedKey
+from connector.server import Connector, FixedKey, KeySource
 
 REPO = Path(__file__).resolve().parent.parent
 AGENT_DIR = REPO / "trial" / "agent"
@@ -37,7 +37,7 @@ def run_turn(
     prompt: str,
     *,
     gateway_url: str,
-    key: str,
+    key: str | KeySource,
     home: Path,
     env: dict[str, str] | None = None,
     timeout: float = 120,
@@ -50,7 +50,8 @@ def run_turn(
     with its whole process tree and raises ``subprocess.TimeoutExpired``, with the
     end of its logs as a note. A turn that fails prints the same.
     """
-    with Connector(gateway_url, FixedKey(key)) as connector:
+    keys = FixedKey(key) if isinstance(key, str) else key
+    with Connector(gateway_url, keys) as connector:
         return _run(prompt, connector, home, env or {}, timeout, agent)
 
 

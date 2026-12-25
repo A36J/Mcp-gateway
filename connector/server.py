@@ -15,7 +15,8 @@ import socket
 import ssl
 import threading
 import time
-from collections.abc import Awaitable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
+from functools import partial
 from typing import Protocol
 from urllib.parse import unquote
 
@@ -44,12 +45,24 @@ NOT_RETURNED = frozenset(b"connection keep-alive trailer transfer-encoding upgra
 # "none" stops the gateway from adding its MCP tools to a model request. Pi offers
 # them itself, and can't run the gateway's copies. On /mcp it empties the tool list.
 MCP_TOOLS_HEADER = b"x-bf-mcp-include-clients"
+# The gateway names the provider it asked, so a refusal with this header is the provider's
+# and not about our key.
+ASKED_PROVIDER = "x-bifrost-routing-info-provider"
 # How often a path may be percent-encoded. Real ones are encoded once.
 MAX_ENCODINGS = 4
+SHORTEST_TOKEN = 32
 
 
 class KeyUnavailable(Exception):
     """There is no key to use. The message tells the person why, without any key."""
+
+
+class KeyNotRenewable(KeyUnavailable):
+    """The key source has only the refused key, so the gateway's own refusal says it best."""
+
+
+class GatewayUnreachable(Exception):
+    """The key source couldn't connect to the gateway."""
 
 
 class KeySourceFailed(Exception):
@@ -67,8 +80,11 @@ class KeySource(Protocol):
     async def renewed(self, rejected: str) -> str:
         """A new key, after the gateway refused ``rejected``."""
 
+    async def finish(self) -> None:
+        """Called when the connector stops. A new key on its way should be kept."""
 
-class FixedKey:
+
+class FixedKey(KeySource):
     """A key that can't be renewed."""
 
     def __init__(self, value: str) -> None:
@@ -78,20 +94,35 @@ class FixedKey:
         return self._value
 
     async def renewed(self, rejected: str) -> str:
-        raise KeyUnavailable("The gateway refused the key, and this key can't be renewed.")
+        raise KeyNotRenewable("The gateway refused the key, and this key can't be renewed.")
 
 
 class Connector:
-    """Serve the gateway on a free port of 127.0.0.1 for the duration of a ``with`` block.
+    """Serve the gateway on 127.0.0.1 for the duration of a ``with`` block.
+
+    It takes a free port and a new token at each start. With the ``port`` and ``token`` of
+    an earlier start, programs that know that address can go on using it.
 
     ``connect_wait`` is how many seconds a request waits for a gateway that can't be
     reached before it fails. Requests that follow each other in one outage share the
     wait: a prompt makes several, and the person should see the error after the first.
     """
 
-    def __init__(self, gateway_url: str, keys: KeySource, *, connect_wait: float = 10) -> None:
+    def __init__(
+        self,
+        gateway_url: str,
+        keys: KeySource,
+        *,
+        port: int = 0,
+        token: str | None = None,
+        connect_wait: float = 10,
+    ) -> None:
+        if token is not None and len(token) < SHORTEST_TOKEN:
+            raise ValueError(f"The token must have at least {SHORTEST_TOKEN} characters.")
         self.url = ""  # Both are set at the start.
         self.token = ""
+        self._port = port
+        self._given_token = token
         self._gateway = httpx.URL(gateway_url)
         self._keys = keys
         self._connect_wait = connect_wait
@@ -100,8 +131,8 @@ class Connector:
         self._start_problem: BaseException | None = None
 
     def __enter__(self) -> Connector:
-        self.token = secrets.token_urlsafe(32)
-        listener = socket.create_server(("127.0.0.1", 0))
+        self.token = self._given_token or secrets.token_urlsafe(32)
+        listener = socket.create_server(("127.0.0.1", self._port))
         self.url = f"http://127.0.0.1:{listener.getsockname()[1]}"
         config = uvicorn.Config(
             self._app,
@@ -158,6 +189,7 @@ class Connector:
             verify=httpx.create_ssl_context(),
         ) as self._client:
             await self._server.serve(sockets=[listener])
+            await self._keys.finish()
 
     async def _app(self, scope: Scope, receive: Receive, send: Send) -> None:
         request = Request(scope, receive)
@@ -186,7 +218,10 @@ class Connector:
     async def _forward(self, scope: Scope, body: bytes, receive: Receive, send: Send) -> None:
         try:
             answer = await self._ask_gateway(scope, body)
-        except (KeyUnavailable, KeySourceFailed) as reason:
+        except KeyUnavailable as reason:
+            await error(400, "invalid_request_error", str(reason))(scope, receive, send)
+            return
+        except KeySourceFailed as reason:
             await error(401, "authentication_error", str(reason))(scope, receive, send)
             return
         except UntrustedCertificate:
@@ -196,7 +231,7 @@ class Connector:
             )
             await error(400, "invalid_request_error", message)(scope, receive, send)
             return
-        except (httpx.ConnectError, httpx.ConnectTimeout):
+        except (httpx.ConnectError, httpx.ConnectTimeout, GatewayUnreachable):
             # 400, because Pi repeats a 5xx answer for 3 minutes.
             message = (
                 f"Can't reach the gateway at {self._gateway_address()}. "
@@ -231,19 +266,23 @@ class Connector:
 
     async def _ask_gateway(self, scope: Scope, body: bytes) -> httpx.Response:
         """The gateway's answer. A refused key is renewed and the request repeated, once."""
-        key = await key_from(self._keys.current())
+        key = await self._key(self._keys.current)
         answer = await self._send(scope, body, key)
-        if answer.status_code != 401:
+        if answer.status_code != 401 or ASKED_PROVIDER in answer.headers:
             return answer
         try:
-            key = await key_from(self._keys.renewed(key))
-        except KeyUnavailable:
+            key = await self._key(partial(self._keys.renewed, key))
+        except KeyNotRenewable:
             return answer
         except BaseException:
             await answer.aclose()
             raise
         await answer.aclose()
         return await self._send(scope, body, key)
+
+    async def _key(self, ask: Callable[[], Awaitable[str]]) -> str:
+        # Getting a key may need the gateway too.
+        return await self._once_reachable(lambda connect_timeout: key_from(ask()))
 
     async def _send(self, scope: Scope, body: bytes, key: str) -> httpx.Response:
         """Send the request once, as soon as the gateway can be reached."""
@@ -263,11 +302,7 @@ class Connector:
         if scope["query_string"]:
             target += b"?" + scope["query_string"]
 
-        now = time.monotonic()
-        if now - self._last_failure > SAME_OUTAGE:
-            self._outage_started = now
-        deadline = self._outage_started + self._connect_wait
-        while True:
+        async def send(connect_timeout: float) -> httpx.Response:
             request = httpx.Request(
                 scope["method"],
                 self._gateway,
@@ -276,14 +311,26 @@ class Connector:
                 extensions={
                     # As it came: httpx would tidy up a path that is part of the URL.
                     "target": target,
-                    "timeout": {"connect": max(deadline - time.monotonic(), CONNECT_AT_LEAST)},
+                    "timeout": {"connect": connect_timeout},
                 },
             )
+            answer = await self._client.send(request, stream=True)
+            self._last_failure = -math.inf
+            return answer
+
+        return await self._once_reachable(send)
+
+    async def _once_reachable[T](self, attempt: Callable[[float], Awaitable[T]]) -> T:
+        """What ``attempt`` returns. It gets a limit for connecting, in seconds, and is
+        repeated while the gateway can't be reached, until the outage's wait is over."""
+        now = time.monotonic()
+        if now - self._last_failure > SAME_OUTAGE:
+            self._outage_started = now
+        deadline = self._outage_started + self._connect_wait
+        while True:
             try:
-                answer = await self._client.send(request, stream=True)
-                self._last_failure = -math.inf
-                return answer
-            except (httpx.ConnectError, httpx.ConnectTimeout) as problem:
+                return await attempt(max(deadline - time.monotonic(), CONNECT_AT_LEAST))
+            except (httpx.ConnectError, httpx.ConnectTimeout, GatewayUnreachable) as problem:
                 if is_about_certificate(problem):
                     raise UntrustedCertificate from problem
                 self._last_failure = time.monotonic()
@@ -311,7 +358,7 @@ async def key_from(asked: Awaitable[str]) -> str:
     its type is told."""
     try:
         return await asked
-    except KeyUnavailable:
+    except (KeyUnavailable, GatewayUnreachable):
         raise
     except Exception as problem:
         logger.error("Getting the gateway key failed: %s", type(problem).__name__)
