@@ -406,7 +406,7 @@ func (h *Handler) serveOther(ctx *fasthttp.RequestCtx, method, path string, next
 				sendError(ctx, fasthttp.StatusBadRequest, "send either an identity token or a virtual key, not both")
 				return
 			case "prefer_vk":
-				next(ctx) // the virtual key governs; the token is left for MCP token exchange
+				h.forward(ctx, method, path, next) // the virtual key governs; the token is left for MCP token exchange
 				return
 			default: // prefer_idp: the token governs, the key is ignored
 				stripVirtualKeyHeaders(ctx)
@@ -418,27 +418,45 @@ func (h *Handler) serveOther(ctx *fasthttp.RequestCtx, method, path string, next
 		sendError(ctx, fasthttp.StatusUnauthorized, "authentication required")
 		return
 	}
-	if h.ownLoginSocket(ctx, path) {
-		sendError(ctx, fasthttp.StatusForbidden, profiles.ErrOwnLoginOnly())
-		return
+	h.forward(ctx, method, path, next)
+}
+
+// forward passes an inference request on, after refusing what governance
+// is asked about too late or not at all.
+func (h *Handler) forward(ctx *fasthttp.RequestCtx, method, path string, next fasthttp.RequestHandler) {
+	if h.GovStore != nil {
+		if len(ctx.Request.Header.Peek("Sec-WebSocket-Key")) > 0 {
+			// The Responses socket dials the provider with a gateway key
+			// before governance can refuse the request. Codex's signs in with
+			// the caller's own login.
+			if !strings.HasPrefix(path, "/chatgpt_passthrough/") && h.anyKey(ctx, func(v string) bool { return h.GovStore.IsOwnLoginKey(ctx, v) }) {
+				sendError(ctx, fasthttp.StatusForbidden, profiles.ErrOwnLoginOnly())
+				return
+			}
+		}
+		if method == "GET" {
+			// Model lists are narrowed to the key's permits without asking
+			// whether the key still counts.
+			refusal := ""
+			h.anyKey(ctx, func(v string) (known bool) { refusal, known = h.GovStore.EndedKey(ctx, v); return known })
+			if refusal != "" {
+				sendError(ctx, fasthttp.StatusForbidden, refusal)
+				return
+			}
+		}
 	}
 	next(ctx)
 }
 
-// ownLoginSocket reports a WebSocket opened with a subscription key
-// anywhere but on the route that signs in with the caller's own login. The
-// Responses socket dials the provider with a gateway key before governance
-// can refuse the request.
-func (h *Handler) ownLoginSocket(ctx *fasthttp.RequestCtx, path string) bool {
-	if h.GovStore == nil || len(ctx.Request.Header.Peek("Sec-WebSocket-Key")) == 0 || strings.HasPrefix(path, "/chatgpt_passthrough/") {
-		return false
-	}
+// anyKey calls fn with each key value the request presents, x-bf-vk first,
+// until one answers true.
+func (h *Handler) anyKey(ctx *fasthttp.RequestCtx, fn func(string) bool) bool {
 	values := []string{string(ctx.Request.Header.Peek(vkHeader)), bearerToken(ctx)}
 	for _, k := range vkKeyHeaders {
 		values = append(values, string(ctx.Request.Header.Peek(k)))
 	}
 	for _, v := range values {
-		if v = strings.TrimSpace(v); v != "" && h.GovStore.IsOwnLoginKey(ctx, v) {
+		if v = strings.TrimSpace(v); v != "" && fn(v) {
 			return true
 		}
 	}

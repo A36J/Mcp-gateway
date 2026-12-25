@@ -157,6 +157,14 @@ func (s *Store) ResolvePermits(ctx *schemas.BifrostContext) ([]schemas.Permit, g
 			return nil, "", nil, "" // no profile: refused (upstream's model)
 		}
 	}
+	if st.vk != nil && !st.ownLimits {
+		if own := s.endedKey(ctx, st.vk); own != nil {
+			// First, so that the refusal is worded from it. What the
+			// profiles grant stays beside it: routing finds a provider for a
+			// bare model name in it, before the refusal.
+			bases = append([]schemas.Permit{own}, bases...)
+		}
+	}
 	if managedDenied && len(bases) == 0 {
 		bases = append(bases, noPermit())
 	}
@@ -247,6 +255,16 @@ func (s *Store) groupPermits(ctx *schemas.BifrostContext, snap *Snapshot, groups
 		}
 	}
 	return out
+}
+
+// endedKey is the key's own permit when the key has expired or is switched
+// off, and nil while it may be used. A profile decides what a governed key
+// reaches, never for how long: upstream words the refusal from this permit.
+func (s *Store) endedKey(ctx *schemas.BifrostContext, vk *registry.VirtualKey) schemas.Permit {
+	if vk.Active && !vk.IsExpiredAt(s.now()) {
+		return nil
+	}
+	return s.vkPermit(ctx, vk)
 }
 
 // vkPermit is the key's own permit, as upstream builds it.

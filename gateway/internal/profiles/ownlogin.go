@@ -59,5 +59,21 @@ func (s *Store) IsOwnLoginKey(ctx context.Context, value string) bool {
 	return ok && vk != nil && s.Index.Get(ctx).OwnLogin[vk.ID]
 }
 
+// EndedKey is the refusal of a key that is switched off or has expired, in
+// governance's words, "" for one that may be used or doesn't exist. known
+// reports whether value is a key at all.
+func (s *Store) EndedKey(ctx context.Context, value string) (refusal string, known bool) {
+	vk, ok := s.GetVirtualKey(ctx, value)
+	switch {
+	case !ok || vk == nil:
+		return "", false
+	case !vk.Active:
+		return "virtual key is inactive", true
+	case vk.IsExpiredAt(s.now()):
+		return "virtual key has expired", true
+	}
+	return "", true
+}
+
 // ErrOwnLoginOnly is the refusal of a subscription key without a login.
 func ErrOwnLoginOnly() string { return errOwnLoginOnly.Error() }
