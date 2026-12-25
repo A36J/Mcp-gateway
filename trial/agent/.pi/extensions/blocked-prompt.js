@@ -6,6 +6,9 @@
 // The conversation itself says where that is needed: the failed answer becomes a normal one, a
 // note with the gateway's reason. It can't stay a failure: Omnigent then starts Pi again and
 // sends it the conversation as a single text, without the failed answer.
+//
+// The blocked text can also be in the model's last answer, which no rule had checked as part of a
+// request yet. Then the next prompt is blocked as well, and that answer is left out too.
 
 import {
   anthropicMessagesApi,
@@ -15,8 +18,16 @@ import {
 // What the model gets in place of a blocked message.
 const LEFT_OUT = "[Left out: the gateway blocked this message.]";
 // The ends of the notes. The model never gets a note, so it can't repeat one.
-const PROMPT_NOTE = "Your message was left out of the conversation, so you can go on.";
-const TOOL_NOTE = "A tool's result was left out of the conversation, so you can go on.";
+const PROMPT_NOTE = "Your message was left out of the conversation. You can send another one.";
+const TOOL_NOTE = "A tool's result was left out of the conversation. You can send another message.";
+// After a second block in a row.
+const ANSWER_NOTE =
+  "Your message was left out, and now the model's last answer too, in case that was the cause. " +
+  "If your message was harmless, send it again.";
+// After a third one.
+const NEW_NOTE =
+  "Your message was left out, but something earlier may still be blocked. Start over with /new.";
+const NOTES = [PROMPT_NOTE, TOOL_NOTE, ANSWER_NOTE, NEW_NOTE];
 // Not a note: nothing is left out when the answer was blocked.
 const ANSWER_ADVICE = "The model's answer was blocked, not your message. You can go on.";
 
@@ -32,11 +43,12 @@ const REPLAY_END =
   "\n\nRespond to the latest user message, using the conversation above as context.";
 
 export default function (pi) {
-  let inConversation = false; // Not so for a request that makes a summary.
+  let nextNote; // For a block of the next request. None for a request that makes a summary.
 
   pi.on("context", ({ messages }) => {
-    inConversation = true;
-    return { messages: leaveOut(messages).filter(Boolean) };
+    const { kept, promptNote } = leaveOut(messages);
+    nextNote = promptNote;
+    return { messages: kept.filter(Boolean) };
   });
 
   pi.on("session_start", (_event, { model }) => {
@@ -44,27 +56,29 @@ export default function (pi) {
     pi.registerProvider(model.provider, {
       api: model.api,
       streamSimple: (...request) => {
-        const stream = inConversation ? streamWithNote : anthropicMessagesApi().streamSimple;
-        inConversation = false;
-        return stream(...request);
+        const note = nextNote;
+        nextNote = undefined;
+        if (note) return streamWithNote(note, ...request);
+        return anthropicMessagesApi().streamSimple(...request);
       },
     });
   });
 
   // Pi makes a summary from the messages as they are stored, without the "context" event.
   pi.on("session_before_compact", ({ branchEntries, preparation }) => {
+    nextNote = undefined; // Still set if the last prompt was stopped before it was sent.
     const stored = branchEntries.flatMap((e) => (e.type === "message" ? [e.message] : []));
-    const cleaned = leaveOut(stored);
-    const replacements = new Map(stored.map((message, i) => [message, cleaned[i]]));
+    const { kept } = leaveOut(stored);
+    const replacements = new Map(stored.map((message, i) => [message, kept[i]]));
     for (const list of [preparation.messagesToSummarize, preparation.turnPrefixMessages]) {
-      const kept = list.map((m) => (replacements.has(m) ? replacements.get(m) : m));
-      list.splice(0, list.length, ...kept.filter(Boolean));
+      const cleaned = list.map((m) => (replacements.has(m) ? replacements.get(m) : m));
+      list.splice(0, list.length, ...cleaned.filter(Boolean));
     }
   });
 }
 
 /** Pi's own request to the model, with a note as the answer if a guardrail blocks the request. */
-function streamWithNote(model, context, options) {
+function streamWithNote(promptNote, model, context, options) {
   let modelAsked = false;
   const onResponse = (response, ...rest) => {
     modelAsked = response.status === 200 || ASKED_PROVIDER in response.headers;
@@ -77,7 +91,7 @@ function streamWithNote(model, context, options) {
       const reason = event.type === "error" && blockReason(event.error.errorMessage);
       if (reason && !modelAsked) {
         const byTool = context.messages.at(-1)?.role === "toolResult";
-        answer(stream, event.error, `${reason}\n\n${byTool ? TOOL_NOTE : PROMPT_NOTE}`);
+        answer(stream, event.error, `${reason}\n\n${byTool ? TOOL_NOTE : promptNote}`);
         return;
       }
       if (reason) event.error.errorMessage = `${reason}\n${ANSWER_ADVICE}`;
@@ -111,55 +125,100 @@ function blockReason(errorMessage) {
   }
 }
 
-/** The messages without the blocked ones' text, in the same places. A note becomes null. */
+/**
+ * The messages without the blocked text, in the same places, with undefined for a note.
+ * Also the note for the next prompt, if that is blocked.
+ */
 function leaveOut(messages) {
-  const result = messages.map((message) => editReplay(message) ?? message);
-  let added = 0; // Where the messages since the last good answer start.
-  messages.forEach((message, i) => {
+  const parts = messages.map((message) => replayParts(message) ?? [message]);
+  const all = parts.flat();
+  const result = new Map(all.map((message) => [message, message]));
+  let added = 0; // Where the messages since the last answer or note start.
+  let answer; // The last good one.
+  let note; // The last one since that answer.
+  all.forEach((message, i) => {
     if (message.role !== "assistant") return;
     if (message.stopReason === "error" || message.stopReason === "aborted") return;
-    const text = textOf(message);
-    const isNote = (end) => text.startsWith(BLOCKED) && text.endsWith(end);
-    if (isNote(PROMPT_NOTE) || isNote(TOOL_NOTE)) {
-      result[i] = null;
+    note = noteIn(message);
+    if (note) {
+      result.set(message, undefined);
       // Omnigent's single text has no tool results, so nothing there was blocked.
-      const end = isNote(TOOL_NOTE) && message.fromReplay ? added : i;
-      for (let j = added; j < end; j++) result[j] = withoutText(result[j]);
+      if (note !== TOOL_NOTE || !message.fromReplay) {
+        let from = added;
+        if (from === i && message.fromReplay) {
+          // Sent during an answer. Omnigent stores such a message before that answer.
+          while (all[from - 1]?.role === "assistant") from--;
+          while (all[from - 1]?.role === "user") from--;
+        }
+        for (const blocked of all.slice(from, i)) result.set(blocked, withoutText(blocked));
+      }
+      if (note === ANSWER_NOTE && answer) result.set(answer, withoutAnswer(answer));
+    } else {
+      answer = message;
     }
     added = i + 1;
   });
-  return result;
+
+  const kept = messages.map((message, i) => {
+    if (parts[i][0] === message) return result.get(message);
+    return asReplay(message, parts[i].map((part) => result.get(part)).filter(Boolean));
+  });
+  let promptNote = PROMPT_NOTE;
+  if (note && answer) promptNote = ANSWER_NOTE;
+  if (note === ANSWER_NOTE || note === NEW_NOTE) promptNote = NEW_NOTE;
+  return { kept, promptNote };
+}
+
+function noteIn(message) {
+  const text = textOf(message);
+  return text.startsWith(BLOCKED) ? NOTES.find((note) => text.endsWith(note)) : undefined;
 }
 
 function withoutText(message) {
   const content = [{ type: "text", text: LEFT_OUT }];
   if (message.role === "toolResult") return { ...message, content }; // Its call needs a result.
   if (["user", "custom", "bashExecution"].includes(message.role)) {
-    const { timestamp } = message;
-    return editReplay(message, true) ?? { role: "user", content, timestamp };
+    return { role: "user", content, timestamp: message.timestamp };
   }
   return message; // Failed answers aren't sent, and a summary was made without blocked text.
 }
 
-/** The same for a conversation that Omnigent wrote as one text; undefined for other messages. */
-function editReplay(message, endIsBlocked = false) {
+/** An answer without its text and its tool calls' arguments. The calls' results need the calls. */
+function withoutAnswer(message) {
+  const calls = message.content.filter((block) => block.type === "toolCall");
+  const emptied = calls.map((call) => ({ ...call, arguments: {} }));
+  return { ...message, content: [{ type: "text", text: LEFT_OUT }, ...emptied] };
+}
+
+/** The messages in a conversation that Omnigent wrote as one text; undefined for other messages. */
+function replayParts(message) {
   const text = textOf(message);
   if (message.role !== "user" || !text.startsWith(REPLAY_START) || !text.endsWith(REPLAY_END)) {
     return undefined;
   }
-  const messages = text
+  return text
     .slice(REPLAY_START.length, -REPLAY_END.length)
     .split(/\n(?=(?:user|assistant): )/)
-    .map((part) => {
-      const [role] = part.split(": ", 1);
-      return { role, content: part.slice(role.length + 2), fromReplay: true };
+    .flatMap((line) => {
+      const [role] = line.split(": ", 1);
+      const said = line.slice(role.length + 2);
+      // Omnigent joins the texts of one turn, so a note can follow an answer directly.
+      const noteStart = said.lastIndexOf(BLOCKED);
+      const joined =
+        role === "assistant" && noteStart > 0 && NOTES.some((note) => said.endsWith(note));
+      const texts = joined ? [said.slice(0, noteStart), said.slice(noteStart)] : [said];
+      return texts.map((part) => ({
+        role,
+        content: [{ type: "text", text: part }],
+        fromReplay: true,
+      }));
     });
-  if (endIsBlocked) messages.push({ role: "assistant", content: `${BLOCKED} ${PROMPT_NOTE}` });
-  const lines = leaveOut(messages)
-    .filter(Boolean)
-    .map((m) => `${m.role}: ${textOf(m)}`);
-  const edited = REPLAY_START + lines.join("\n") + REPLAY_END;
-  return { ...message, content: [{ type: "text", text: edited }] };
+}
+
+function asReplay(message, parts) {
+  const lines = parts.map((part) => `${part.role}: ${textOf(part)}`);
+  const text = REPLAY_START + lines.join("\n") + REPLAY_END;
+  return { ...message, content: [{ type: "text", text }] };
 }
 
 function textOf({ content }) {

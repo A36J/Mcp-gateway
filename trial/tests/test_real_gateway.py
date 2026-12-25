@@ -26,6 +26,13 @@ from trial.by_hand import describe
 from trial.mock_gateway import MODEL, MockGateway
 from trial.real_gateway import BLOCKED, PERSON_EMAIL, RealGateway
 from trial.runner import run_turn
+from trial.tests.test_blocked_prompt import (
+    ANSWER_NOTE,
+    PROMPT_NOTE,
+    TOOL_NOTE,
+    PiSession,
+    said,
+)
 
 pytestmark = pytest.mark.skipif(
     "GATEWAY_BIN" not in os.environ, reason="GATEWAY_BIN is not set"
@@ -100,12 +107,34 @@ def test_conversation_goes_on_after_a_block(upstream, home, turn, where):
 
     blocked = turn(f"Repeat {BLOCKED}" if where == "prompt" else "USE_READ notes.txt")
     assert "Trial secret" in blocked.output
-    assert "was left out of the conversation, so you can go on." in blocked.output
+    assert (PROMPT_NOTE if where == "prompt" else TOOL_NOTE) in blocked.output
 
     result = turn("hello")
     assert result.exit_code == 0, result.output
     assert "My name is Zoë" in last_conversation(upstream)
     assert ("Left out: " in last_conversation(upstream)) == (where == "prompt")
+    assert not [request for request in upstream.requests if BLOCKED in str(request.body)]
+
+
+def test_conversation_goes_on_after_blocked_text_in_an_answer(upstream, turn):
+    assert turn("My name is Zoë").exit_code == 0
+    assert BLOCKED in turn("SAY SECRET{+}-123").output  # No rule checks answers.
+
+    assert PROMPT_NOTE in turn("hello").output
+    assert ANSWER_NOTE in turn("hello").output
+    assert "DONE" in turn("hello").output
+    assert "My name is Zoë" in last_conversation(upstream)
+    assert not [request for request in upstream.requests if BLOCKED in str(request.body)]
+
+
+def test_conversation_goes_on_after_blocked_text_in_a_tool_call(gateway, upstream, tmp_path):
+    with (
+        Connector(gateway.url, FixedKey(gateway.key)) as connector,
+        PiSession(connector, tmp_path / "pi") as pi,
+    ):
+        assert said(pi.prompt("USE_READ SECRET{+}-123.txt")).endswith(TOOL_NOTE)
+        assert said(pi.prompt("hello")).endswith(ANSWER_NOTE)
+        assert said(pi.prompt("hello")).startswith("DONE")
     assert not [request for request in upstream.requests if BLOCKED in str(request.body)]
 
 

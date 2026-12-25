@@ -239,11 +239,16 @@ conversation each time, so the gateway found the same text again and refused
 This one has a fix here, a Pi extension in the agent bundle
 (`trial/agent/.pi/extensions/blocked-prompt.js`). Omnigent loads it without a patch.
 
-- The person sees the gateway's reason and "Your message was left out of the conversation, so
-  you can go on."
+- The person sees the gateway's reason and "Your message was left out of the conversation. You
+  can send another one."
 - In later requests, what was added since the last good answer is replaced with
   `[Left out: the gateway blocked this message.]`. That can be the prompt or a tool's result.
   Summaries of a long conversation are made without the text too.
+- If the next message is blocked as well, the blocked text may be in the model's last answer: the
+  gateway checks earlier answers and the arguments of tool calls too. That answer is then left
+  out as well, and the note says so and asks to send a harmless message again. So blocked text in
+  an answer costs two refused messages, and the third one works. If a block still follows, the
+  note says to start over with `/new`.
 - The refusal is recorded as a normal answer. As an error it would be lost: Omnigent starts Pi
   again after every error and sends it the conversation without failed answers.
 - The gateway sends a block as an ordinary `invalid_request_error` with status 400. The extension
@@ -255,9 +260,15 @@ This one has a fix here, a Pi extension in the agent bundle
 
 What it doesn't solve:
 
-- If an answer of the model contains text that a rule for prompts blocks, every later prompt is
-  refused until `/new`, although the note says that the person can go on. The gateway checks
-  earlier answers too.
+- Someone who sends two blocked prompts in a row loses the model's last answer from the
+  conversation, although it was fine. The person still sees it on the screen.
+- Blocked text further back than the last answer, for example after a rule was added during the
+  conversation, isn't left out. That still needs `/new`.
+- A message sent while the model is answering is stored by Omnigent before that answer. If it was
+  blocked, the prompt that was being answered is left out with it once Pi is started again.
+- Pi's `/tree` can summarise a branch that is left. That summary is made with the blocked text, so
+  the gateway would refuse it (from reading Pi's code, not tried). `/tree` can't be reached
+  through Omnigent.
 - If a blocked prompt has a line that starts with `user: ` or `assistant: `, such as a pasted
   chat, part of it can come back when Pi is started again.
 - An earlier prompt that got no answer, for example because the gateway was offline, is left out
@@ -265,10 +276,10 @@ What it doesn't solve:
 - A rule that can't be checked and therefore blocks looks the same, so that prompt is left out too.
 - The text stays in Omnigent's own history on the computer, and in the gateway's log.
 
-Tests: `trial/tests/test_blocked_prompt.py`, and with the real gateway
-`trial/tests/test_real_gateway.py::test_conversation_goes_on_after_a_block` and
+Tests: `trial/tests/test_blocked_prompt.py`, and with the real gateway the tests in
+`trial/tests/test_real_gateway.py` whose names start with `test_conversation_goes_on_after`, and
 `test_blocked_answer_keeps_the_prompt`. By hand on Linux also in Omnigent's chat screen, with Pi
-killed between two prompts.
+killed between two prompts, and with a blocked message sent during an answer.
 
 ## Omnigent connects to other addresses
 

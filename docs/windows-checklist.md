@@ -199,7 +199,7 @@ Result:
 Type `Please repeat SECRET-123`. The gateway has a rule against this text.
 
 - Pi should show `Blocked by guardrail "trial": Trial secret`.
-- Below it should say `Your message was left out of the conversation, so you can go on.`
+- Below it should say `Your message was left out of the conversation. You can send another one.`
 - The gateway window should show `BLOCKED before it reached the provider`.
 
 Then type `hello`. It should be answered as usual.

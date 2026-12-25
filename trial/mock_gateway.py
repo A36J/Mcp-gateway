@@ -7,17 +7,22 @@ The model reacts to keywords in the person's last message:
 
 - ``BLOCK_ANSWER``: end the answer as a guardrail for answers does.
 - ``REFUSE``: refuse the request, but not as a guardrail.
+- ``PROVIDER_REFUSE``: the same, with a guardrail's words but from the model's provider.
+- ``SAY <words>``: answer with the rest of that line.
 - ``USE_ECHO``: call the MCP ``echo`` tool.
 - ``USE_READ <file>``: call the tool that reads that file.
 - ``USE_SHELL <command>``: call the shell tool with that command.
 - ``USE_EDIT <file>``: call the edit tool to replace ``before`` with ``after``.
 - ``HANG``: never answer.
 
+``{+}`` in a prompt is left out of what the model does: ``SAY BLOCK{+}ME`` gets a
+blocked word into the model's answer that wasn't in the prompt.
+
 ``refuse_key`` refuses every request's key, and ``tool_error`` makes the MCP tool
 fail.
 
 After a tool has run, the model repeats the tool's result, so a test can read it
-in the agent's output.
+in the agent's output. If the result asks for a tool, it calls that one instead.
 """
 
 from __future__ import annotations
@@ -154,6 +159,13 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(400, _error('Blocked by guardrail "test": blocked by profile test'))
             return
 
+        text = text.replace("{+}", "")
+
+        if "PROVIDER_REFUSE" in text:
+            error = _error('Blocked by guardrail "test": the provider said this')
+            self._send_json(400, error, {"x-bifrost-routing-info-provider": "anthropic"})
+            return
+
         if "REFUSE" in text:
             self._send_json(400, _error("refused for another reason"))
             return
@@ -168,14 +180,18 @@ class _Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
 
-        tool_call = None if results else _tool_call(text, body.get("tools", []))
+        asked = json.dumps([block["content"] for block in results]) if results else text
+        tool_call = _tool_call(asked, body.get("tools", []))
         if tool_call:
             name, arguments = tool_call
-            block = {"type": "tool_use", "id": "toolu_1", "name": name, "input": {}}
+            call_id = f"toolu_{len(body['messages'])}"  # Each call in a conversation has its own.
+            block = {"type": "tool_use", "id": call_id, "name": name, "input": {}}
             delta = {"type": "input_json_delta", "partial_json": json.dumps(arguments)}
             self._send_message(body["model"], block, delta, "tool_use")
         else:
             reply = "DONE " + json.dumps([result["content"] for result in results])
+            if "SAY " in text:
+                reply = text.split("SAY ", 1)[1].splitlines()[0]
             block = {"type": "text", "text": ""}
             delta = {"type": "text_delta", "text": reply}
             self._send_message(body["model"], block, delta, "end_turn")
@@ -202,11 +218,15 @@ class _Handler(BaseHTTPRequestHandler):
         )
         self._send(200, "text/event-stream", stream.encode())
 
-    def _send_json(self, status: int, payload: dict) -> None:
-        self._send(status, "application/json", json.dumps(payload).encode())
+    def _send_json(self, status: int, payload: dict, headers: dict | None = None) -> None:
+        self._send(status, "application/json", json.dumps(payload).encode(), headers)
 
-    def _send(self, status: int, content_type: str, data: bytes) -> None:
+    def _send(
+        self, status: int, content_type: str, data: bytes, headers: dict | None = None
+    ) -> None:
         self.send_response(status)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
