@@ -518,6 +518,40 @@ def test_model_providers_refusal_does_not_renew_the_key():
     assert len(gateway.requests) == 1
 
 
+EXPIRED = (
+    b'{"type":"error","error":'
+    b'{"type":"permission_error","message":"virtual key has expired"}}'
+)
+
+
+@pytest.mark.parametrize(
+    ("body", "provider", "renews"),
+    [
+        (EXPIRED, None, True),
+        (EXPIRED, "anthropic", False),
+        (EXPIRED.replace(b"has expired", b"is inactive"), None, False),
+        (EXPIRED.replace(b"virtual key", b"access profile"), None, False),
+        (b"\x1f\x8bnot JSON", None, False),
+        (b'["virtual key has expired"]', None, False),
+    ],
+)
+def test_only_a_403_for_an_expired_key_renews_it(body, provider, renews):
+    headers = {"Content_Type": "application/json", "X_Twice": "1"}
+    if provider:
+        headers["x_bifrost_routing_info_provider"] = provider
+    keys = RenewingKeys()
+    with (
+        Gateway(lambda handler: reply(handler, 403, body, **headers)) as gateway,
+        connected(gateway.url, keys) as client,
+    ):
+        answer = client.post(MESSAGES)
+
+    assert (answer.status_code, answer.content) == (403, body)
+    assert answer.headers["x-twice"] == "1"
+    assert keys.rejected == (["sk-bf-old"] if renews else [])
+    assert len(gateway.requests) == (2 if renews else 1)
+
+
 @pytest.mark.parametrize("failing", ["current", "renewed"])
 # A renewal over HTTP can fail like this too. It doesn't mean that the gateway is offline.
 @pytest.mark.parametrize("problem", [ValueError, httpx.ConnectError])

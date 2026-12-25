@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -20,7 +21,7 @@ import keyring
 from filelock import AsyncFileLock
 from keyring.backends.chainer import ChainerBackend
 
-from connector.server import GatewayUnreachable, KeySource, KeyUnavailable
+from connector.server import GatewayUnreachable, KeyNotRenewable, KeySource, KeyUnavailable
 
 logger = logging.getLogger(__name__)
 
@@ -29,8 +30,12 @@ RENEW_BEFORE_EXPIRY = timedelta(hours=24)
 NEXT_RENEWAL_AFTER = timedelta(minutes=5)
 KEYS_PATH = "/api/governance/users/me/client-keys"
 TIMEOUT = httpx.Timeout(30, connect=5)
-# Seconds that a stopping connector waits for a renewal under way.
-FINISH_WAIT = 5
+# Seconds for saving a new key. The system may ask the person first, and requests wait.
+SAVE_WAIT = 10
+# Seconds that a stopping connector waits for a new key under way: as long as one request to
+# the gateway may take, and then the saving. The old key is dead by then, so leaving sooner
+# could lose the new one. It is only this long if the gateway or the store hardly answers.
+FINISH_WAIT = 35 + SAVE_WAIT
 # Held while a key is made or deleted, by all connectors of this person on this computer:
 # a renewal ends the old value at once, so two at a time would leave one with a dead key.
 # The file stays empty.
@@ -76,7 +81,10 @@ class SignInNeeded(Exception):
 
 
 class KeyStore(Protocol):
-    """Keeps one record for each gateway, with the key's ``id``, ``value`` and ``expires_at``."""
+    """Keeps records with a key's ``id``, ``value`` and ``expires_at``.
+
+    What ``StoredKey`` passes as ``gateway_url`` also names the kind of key and the person.
+    """
 
     def load(self, gateway_url: str) -> dict | None: ...
 
@@ -134,8 +142,10 @@ class StoredKey(KeySource):
     """A key that the gateway gives to the signed-in person, for this computer.
 
     ``identity_token`` returns the person's identity token or raises ``SignInNeeded``.
-    ``name`` tells the person's keys apart. After ``sign_out``, signing in again needs a
-    new ``StoredKey``.
+    ``person`` is an ID of that person that never changes, such as the token's issuer and
+    subject: people who share a computer account each have their own key. ``name`` is this
+    computer's, and must differ from the person's other computers: a key with that name is
+    taken over. After ``sign_out``, signing in again needs a new ``StoredKey``.
     """
 
     def __init__(
@@ -143,22 +153,29 @@ class StoredKey(KeySource):
         gateway_url: str,
         identity_token: Callable[[], Awaitable[str]],
         *,
+        person: str,
         name: str,
         kind: str = "gateway",
         store: KeyStore = SystemKeyStore(),
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
+        if not person:
+            raise ValueError("The person's ID is empty.")
         self._gateway = gateway_url.rstrip("/")
         self._identity_token = identity_token
-        self._description = {"name": name, "kind": kind}
+        self._description = {"name": name.strip(), "kind": kind}  # As the gateway keeps it.
         # A person can hold a key of each kind at the same gateway.
-        self._entry = self._gateway if kind == "gateway" else f"{self._gateway}#{kind}"
+        self._entry = f"{self._gateway}#{kind}#{hashlib.sha256(person.encode()).hexdigest()}"
         self._store = store
         self._clock = clock
         self._record: dict | None = None  # The newest known, even if it couldn't be saved.
         self._dead: set[str] = set()  # Values that the gateway refused or replaced.
         self._next_renewal = datetime.min.replace(tzinfo=UTC)
+        self._last_new_key = datetime.min.replace(tzinfo=UTC)
         self._update: asyncio.Task[dict] | None = None
+        self._getting_new_key = False
+        self._is_stored = False  # Whether the store has had an entry for this key.
+        self._entry_gone = False
         self._told_unsaved = False
         self._signed_out = False
 
@@ -170,11 +187,23 @@ class StoredKey(KeySource):
         return (await self._updated())["value"]
 
     async def renewed(self, rejected: str) -> str:
+        if (
+            self._record
+            and self._record["value"] == rejected
+            and self._clock() < self._last_new_key + NEXT_RENEWAL_AFTER
+        ):
+            # A gateway that refuses even a new key would refuse the next one too. But
+            # another connector may have replaced this one.
+            async with only_one_at_a_time():
+                found = await self._find_under_lock()
+            if found is None or found["value"] == rejected:
+                raise KeyNotRenewable("The gateway refused a key that it has just given out.")
+            return found["value"]
         self._dead.add(rejected)
         return await self.current()
 
     async def finish(self) -> None:
-        if self._update and not self._update.done():
+        if self._getting_new_key:
             await asyncio.wait([self._update], timeout=FINISH_WAIT)
 
     async def sign_out(self) -> str | None:
@@ -183,10 +212,16 @@ class StoredKey(KeySource):
         self._signed_out = True
         warnings = []
         async with only_one_at_a_time():
+            stored = None
             try:
                 stored = await self._load()
             except Exception:
-                stored = None  # Deleting it, below, fails as well and is told.
+                if self._record is None:
+                    warnings.append(
+                        "This computer's credential store didn't give access to the gateway "
+                        "key, so the gateway couldn't be told to delete it. The key may still "
+                        "work. Ask your administrator to delete it."
+                    )
             # Two different ones, if the newest couldn't be saved.
             keys = {record["id"]: record for record in (stored, self._record) if record}
             for record in keys.values():
@@ -240,34 +275,55 @@ class StoredKey(KeySource):
 
     async def _find(self) -> dict | None:
         """The stored key, if it is good. Another connector may have renewed it."""
+        self._entry_gone = False
         try:
             stored = await self._load()
         except Exception:
             if self._record is None:
                 raise
             stored = None
+        else:
+            self._entry_gone = stored is None and self._is_stored
         if stored and (self._record is None or stored["value"] not in self._dead):
             self._record = stored
         return self._record if self._is_good(self._record) else None
 
+    async def _find_under_lock(self) -> dict | None:
+        """As ``_find``. If the entry has gone, the person signed out in another connector.
+
+        That only shows under the lock: some stores replace an entry by deleting it first.
+        """
+        found = await self._find()
+        if self._entry_gone:
+            self._signed_out = True
+        if self._signed_out:
+            raise KeyUnavailable(SIGNED_OUT)
+        return found
+
     async def _load(self) -> dict | None:
-        return checked(await in_thread(self._store.load, self._entry))
+        record = checked(await in_thread(self._store.load, self._entry))
+        if record:
+            self._is_stored = True
+        return record
 
     async def _renew(self) -> dict:
         token = await self._token()
         async with only_one_at_a_time():
-            if self._signed_out:
-                raise KeyUnavailable(SIGNED_OUT)
-            if found := await self._find():
+            if found := await self._find_under_lock():
                 return found
-            old = self._record
-            new = await self._ask_for_key(token, old)
-            if old:
-                self._dead.add(old["value"])
-            self._record = new
-            self._next_renewal = self._clock() + NEXT_RENEWAL_AFTER
-            await self._save(new)
-            return new
+            self._getting_new_key = True
+            try:
+                old = self._record
+                new = await self._ask_for_key(token, old)
+                if old:
+                    self._dead.add(old["value"])
+                self._record = new
+                self._last_new_key = self._clock()
+                self._next_renewal = self._last_new_key + NEXT_RENEWAL_AFTER
+                await self._save(new)
+                return new
+            finally:
+                self._getting_new_key = False
 
     async def _token(self) -> str:
         try:
@@ -280,12 +336,21 @@ class StoredKey(KeySource):
         return token
 
     async def _ask_for_key(self, token: str, old: dict | None) -> dict:
-        """``old`` renewed, or a new key if there is none or the gateway doesn't know it."""
+        """``old`` renewed. If there is none or the gateway doesn't know it, this computer's
+        key at the gateway is renewed, or a new one made."""
         answer = None
         if old:
             answer = await self._ask("POST", f"/{quote(old['id'], safe='')}/renew", token)
         if answer is None or error_code(answer) == "key_not_found":
-            answer = await self._ask("POST", "", token, self._description)
+            # A key that couldn't be saved is still there. Without this, each start would
+            # add one.
+            answer = await self._ask("GET", "", token)
+            if answer.is_success:
+                if found := self._own_key(answer.json()["client_keys"] or []):
+                    path = f"/{quote(found['id'], safe='')}/renew"
+                    answer = await self._ask("POST", path, token)
+                else:
+                    answer = await self._ask("POST", "", token, self._description)
         if not answer.is_success:
             code = error_code(answer)
             logger.warning("The gateway gave no key: %s %s", answer.status_code, code)
@@ -294,6 +359,13 @@ class StoredKey(KeySource):
         if new is None:
             raise ValueError("The gateway's answer has no complete key.")
         return new
+
+    def _own_key(self, listed: list[dict]) -> dict | None:
+        """The key with this computer's name and kind: the newest, or a disabled one if there
+        is no other."""
+        own = [key for key in listed if self._description.items() <= key.items()]
+        own.sort(key=lambda key: key["is_active"])  # The gateway lists the newest last.
+        return own[-1] if own else None
 
     async def _ask(
         self, method: str, path: str, token: str, body: dict | None = None
@@ -320,8 +392,10 @@ class StoredKey(KeySource):
 
     async def _save(self, record: dict) -> None:
         try:
-            await in_thread(self._store.save, self._entry, record)
+            await asyncio.wait_for(in_thread(self._store.save, self._entry, record), SAVE_WAIT)
+            self._is_stored = True
         except Exception as problem:
+            self._is_stored = False  # The old entry may be lost too.
             if not self._told_unsaved:
                 self._told_unsaved = True
                 logger.warning(

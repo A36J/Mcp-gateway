@@ -59,14 +59,20 @@ What remains untested:
   connection before they answer.
 - The app must supply the person's sign-in (`identity_token` of `connector/keys.py`). Until
   then the trial's turns are given a key that isn't renewed.
-- The app must call `sign_out` before another person signs in on the same computer account.
-  The stored key doesn't say whose it is.
+- The app must also give `StoredKey` a stable ID of the person (`person`, the token's issuer and
+  subject). People who share a computer account then each have their own stored key.
+- The app must give each of a person's computers a different `name`. A connector without a stored
+  key takes over the person's key with its name, so two computers with one name would keep ending
+  each other's key.
 - The connector ignores proxy settings. A company whose gateway can only be reached through
   a proxy can't use it yet.
 - The connector trusts the usual public certificates and those named by `SSL_CERT_FILE`, not
   the ones added to the computer's own store. The error says so if a gateway's isn't trusted.
 - Programs that the agent starts can use the gateway through the connector's token while the
-  session runs. They can't read the key.
+  session runs. The agent isn't given the key, and the key isn't in its environment. But with
+  `StoredKey` the key is in the computer's credential store, and a program that runs as the same
+  user can generally fetch it from there. Closing that needs the agent to be isolated, in a
+  sandbox or under a separate account.
 - A Databricks address typed in as an ordinary gateway also gets the session header.
 
 ## Problems found
@@ -123,7 +129,9 @@ A key lasts 7 days, and nothing renewed it. Now the connector can keep the key i
 computer's credential store and renew it (`connector/keys.py`, `StoredKey`):
 
 - It renews the key in the last 24 hours, or when the gateway refuses it, and then repeats the
-  refused request once. If the key can't be renewed, the person is told what to do.
+  refused request once. If the key can't be renewed, the person is told what to do. A gateway that
+  refuses a new key too is asked for another one at most every 5 minutes.
+- Signing out in one connector ends the key for the others on the same computer.
 - A renewal ends the old key at once. So a renewal under way is finished even if the client
   leaves, and connectors on the same computer take turns, with a lock file in
   `~/.gateway-client`.

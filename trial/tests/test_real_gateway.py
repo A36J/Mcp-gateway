@@ -10,6 +10,7 @@ import socket
 import threading
 import time
 from contextlib import suppress
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from socketserver import BaseRequestHandler, ThreadingTCPServer
 
@@ -18,7 +19,7 @@ import pytest
 
 from connector import keys as keys_module
 from connector.keys import StoredKey
-from connector.server import Connector
+from connector.server import Connector, FixedKey
 from connector.tests.test_keys import KEYS, MemoryStore
 from trial.by_hand import describe
 from trial.mock_gateway import MODEL, MockGateway
@@ -104,12 +105,25 @@ def test_each_mcp_tool_offered_once(gateway, upstream, home):
         assert [name for name in names if "echo" in name] == ["gateway__tools-echo"]
 
 
-@pytest.fixture
-def stored_key(gateway, monkeypatch, tmp_path):
-    monkeypatch.setattr(keys_module, "LOCK_FILE", tmp_path / "key.lock")
+def key_in(store: MemoryStore, gateway: RealGateway) -> StoredKey:
     return StoredKey(
-        gateway.url, gateway.identity_token, name="Trial laptop", store=MemoryStore()
+        gateway.url,
+        gateway.identity_token,
+        person=PERSON_EMAIL,
+        name="Trial laptop",
+        store=store,
     )
+
+
+@pytest.fixture
+def store(monkeypatch, tmp_path):
+    monkeypatch.setattr(keys_module, "LOCK_FILE", tmp_path / "key.lock")
+    return MemoryStore()
+
+
+@pytest.fixture
+def stored_key(gateway, store):
+    return key_in(store, gateway)
 
 
 def client_keys(gateway: RealGateway, method: str = "GET", path: str = "") -> httpx.Response:
@@ -118,8 +132,10 @@ def client_keys(gateway: RealGateway, method: str = "GET", path: str = "") -> ht
     return answer.raise_for_status()
 
 
-def test_dead_key_is_renewed_during_a_turn(gateway, stored_key, home):
-    first = asyncio.run(stored_key.current())
+def test_dead_key_is_renewed_during_a_turn(gateway, store, home):
+    first = asyncio.run(key_in(store, gateway).current())
+    # As after a restart: a key that this one had just got wouldn't be renewed again.
+    stored_key = key_in(store, gateway)
     [listed] = [
         key for key in client_keys(gateway).json()["client_keys"] if key["name"] == "Trial laptop"
     ]
@@ -151,6 +167,39 @@ def test_model_providers_refusal_leaves_the_key_alone(gateway, upstream, stored_
             assert answer.status_code == 401
             assert "key refused by gateway" in answer.text  # The stand-in provider's words.
     assert asyncio.run(stored_key.current()) == first
+
+
+def test_lost_key_is_renewed_instead_of_adding_another(gateway, store):
+    for _ in range(2):
+        asyncio.run(key_in(store, gateway).current())
+        store.records.clear()
+    names = [key["name"] for key in client_keys(gateway).json()["client_keys"]]
+    assert names.count("Trial laptop") == 1
+
+
+@pytest.mark.parametrize("path", ["/anthropic/v1/messages", "/mcp"])
+def test_gateways_refusal_of_an_expired_key_is_recognised(gateway, path):
+    """With an ordinary key: this gateway goes on accepting a person's own expired key."""
+    soon = (datetime.now(UTC) + timedelta(seconds=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    body = {"name": "short", "allow_all_providers": True, "expires_at": soon}
+    expired = gateway._call("POST", "/api/governance/virtual-keys", body)["virtual_key"]["value"]
+
+    class Keys(FixedKey):
+        async def renewed(self, rejected):
+            return gateway.key
+
+    time.sleep(3)
+    question = {"model": MODEL, "max_tokens": 9, "stream": True}
+    question["messages"] = [{"role": "user", "content": "hello"}]
+    if path == "/mcp":
+        question = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+    for keys, status in ((FixedKey(expired), 403), (Keys(expired), 200)):
+        with Connector(gateway.url, keys) as connector:
+            headers = {"Authorization": f"Bearer {connector.token}"}
+            headers["Accept"] = "application/json, text/event-stream"
+            url = connector.url + path
+            answer = httpx.post(url, headers=headers, json=question, trust_env=False)
+        assert answer.status_code == status, answer.text
 
 
 def test_subscription_key_uses_only_own_login(gateway, upstream):

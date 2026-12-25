@@ -7,6 +7,7 @@ swaps the token for the key, and turns an unreachable gateway into one clear err
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import re
@@ -48,6 +49,8 @@ MCP_TOOLS_HEADER = b"x-bf-mcp-include-clients"
 # The gateway names the provider it asked, so a refusal with this header is the provider's
 # and not about our key.
 ASKED_PROVIDER = "x-bifrost-routing-info-provider"
+# What the gateway says, with 403, about a key that has expired.
+EXPIRED = "virtual key has expired"
 # How often a path may be percent-encoded. Real ones are encoded once.
 MAX_ENCODINGS = 4
 SHORTEST_TOKEN = 32
@@ -58,7 +61,7 @@ class KeyUnavailable(Exception):
 
 
 class KeyNotRenewable(KeyUnavailable):
-    """The key source has only the refused key, so the gateway's own refusal says it best."""
+    """There is no better key than the refused one, so the gateway's own refusal says it best."""
 
 
 class GatewayUnreachable(Exception):
@@ -268,8 +271,16 @@ class Connector:
         """The gateway's answer. A refused key is renewed and the request repeated, once."""
         key = await self._key(self._keys.current)
         answer = await self._send(scope, body, key)
-        if answer.status_code != 401 or ASKED_PROVIDER in answer.headers:
+        if ASKED_PROVIDER in answer.headers or answer.status_code not in (401, 403):
             return answer
+        if answer.status_code == 403:
+            content = b"".join([piece async for piece in answer.aiter_raw()])
+            # It can only be read once, so what may be passed on is a copy.
+            answer = httpx.Response(
+                403, headers=answer.headers, stream=httpx.ByteStream(content)
+            )
+            if not is_about_expired_key(content):
+                return answer
         try:
             key = await self._key(partial(self._keys.renewed, key))
         except KeyNotRenewable:
@@ -363,6 +374,15 @@ async def key_from(asked: Awaitable[str]) -> str:
     except Exception as problem:
         logger.error("Getting the gateway key failed: %s", type(problem).__name__)
         raise KeySourceFailed("The connector couldn't get the gateway key.") from None
+
+
+def is_about_expired_key(content: bytes) -> bool:
+    """Whether the body of a 403 is the gateway's refusal of an expired key. Other refusals
+    with 403, such as for a disabled key, look the same but for the message."""
+    try:
+        return json.loads(content)["error"]["message"] == EXPIRED
+    except (ValueError, KeyError, TypeError):
+        return False
 
 
 def named_by_connection(headers: Iterable[tuple[bytes, bytes]]) -> set[bytes]:
