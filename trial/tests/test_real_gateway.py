@@ -126,6 +126,11 @@ def stored_key(gateway, store):
     return key_in(store, gateway)
 
 
+def full_name() -> str:
+    """The name of ``key_in``'s key at the gateway. Tests differ, as ``store`` is per test."""
+    return f"Trial laptop ({keys_module.installation_id()})"
+
+
 def client_keys(gateway: RealGateway, method: str = "GET", path: str = "") -> httpx.Response:
     headers = {"Authorization": f"Bearer {asyncio.run(gateway.identity_token())}"}
     answer = httpx.request(method, gateway.url + KEYS + path, headers=headers, trust_env=False)
@@ -137,7 +142,7 @@ def test_dead_key_is_renewed_during_a_turn(gateway, store, home):
     # As after a restart: a key that this one had just got wouldn't be renewed again.
     stored_key = key_in(store, gateway)
     [listed] = [
-        key for key in client_keys(gateway).json()["client_keys"] if key["name"] == "Trial laptop"
+        key for key in client_keys(gateway).json()["client_keys"] if key["name"] == full_name()
     ]
     client_keys(gateway, "POST", f"/{listed['id']}/renew")  # Ends the value that is stored.
 
@@ -149,7 +154,7 @@ def test_dead_key_is_renewed_during_a_turn(gateway, store, home):
 
     assert asyncio.run(stored_key.sign_out()) is None
     names = [key["name"] for key in client_keys(gateway).json()["client_keys"]]
-    assert "Trial laptop" not in names
+    assert full_name() not in names
 
 
 def test_model_providers_refusal_leaves_the_key_alone(gateway, upstream, stored_key):
@@ -174,7 +179,7 @@ def test_lost_key_is_renewed_instead_of_adding_another(gateway, store):
         asyncio.run(key_in(store, gateway).current())
         store.records.clear()
     names = [key["name"] for key in client_keys(gateway).json()["client_keys"]]
-    assert names.count("Trial laptop") == 1
+    assert names.count(full_name()) == 1
 
 
 @pytest.mark.parametrize("path", ["/anthropic/v1/messages", "/mcp"])

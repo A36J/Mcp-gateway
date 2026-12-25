@@ -22,19 +22,26 @@ from keyring.backends import chainer, fail, null
 
 from connector import keys as keys_module
 from connector.keys import SignInNeeded, StoredKey, SystemKeyStore
-from connector.server import KeyUnavailable
+from connector.server import Connector, KeyUnavailable
 from connector.tests.test_server import MESSAGES, Gateway, connected, reply, unused_port
 
 KEYS = "/api/governance/users/me/client-keys"
 TOKEN = "identity-token"
 PERSON = "https://login.test alice"
 START = datetime(2026, 12, 25, 12, tzinfo=UTC)
+INSTALLATION = "0123abcd"
+LAPTOP = f"Laptop ({INSTALLATION})"  # The name that the gateway gets for "Laptop".
 SIGN_IN_AGAIN = "Your sign-in has ended. Sign in again."
 
 
 @pytest.fixture(autouse=True)
-def lock_file(monkeypatch, tmp_path):
-    monkeypatch.setattr(keys_module, "LOCK_FILE", tmp_path / "locks" / "key.lock")
+def folder(monkeypatch, tmp_path):
+    """The folder with the lock and the installation's ID."""
+    folder = tmp_path / "gateway-client"
+    folder.mkdir()
+    (folder / "installation").write_text(INSTALLATION)
+    monkeypatch.setattr(keys_module, "LOCK_FILE", folder / "key.lock")
+    return folder
 
 
 def entry_of(url, person=PERSON, kind="gateway"):
@@ -45,12 +52,14 @@ def entry_of(url, person=PERSON, kind="gateway"):
 class Clock:
     def __init__(self):
         self.now = START
+        self.elapsed = 0.0  # As time.monotonic(), which setting the clock doesn't change.
 
     def __call__(self):
         return self.now
 
     def advance(self, **duration):
         self.now += timedelta(**duration)
+        self.elapsed += timedelta(**duration).total_seconds()
 
 
 class MemoryStore:
@@ -70,13 +79,17 @@ class MemoryStore:
         self.records.pop(gateway_url, None)
 
 
+def about_key(name=LAPTOP, kind="gateway", is_active=True, created_at="2026-12-20T12:00:00Z"):
+    return {"name": name, "kind": kind, "is_active": is_active, "created_at": created_at}
+
+
 class KeyGateway(Gateway):
     """Accepts only the newest value of each key, as the real gateway does."""
 
     def __init__(self, port=0):
         super().__init__(self.respond, port)
         self.keys = {}  # Each key's ID and present value.
-        self.about = {}  # Each key's name, kind and whether it is active.
+        self.about = {}  # What else the list says about each key.
         self.made = 0
         self.expires_at = START + timedelta(days=7)
         self.problem = None  # A status and code that every key route answers with.
@@ -112,7 +125,7 @@ class KeyGateway(Gateway):
             self.made += 1
             if not name:
                 name = f"id-{self.made}"
-                self.about[name] = json.loads(handler.body) | {"is_active": True}
+                self.about[name] = about_key(**json.loads(handler.body))
             value = self.keys[name] = f"sk-bf-{self.made}"
             self.before_answer()
             key = {"id": name, "value": value} | self.about[name]
@@ -152,8 +165,10 @@ def store():
 
 
 @pytest.fixture
-def clock():
-    return Clock()
+def clock(monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(keys_module, "monotonic", lambda: clock.elapsed)
+    return clock
 
 
 @pytest.fixture
@@ -176,7 +191,7 @@ def hold(gateway, store):
 
     def hold(left, url=gateway.url):
         gateway.keys["id-0"] = "sk-bf-0"
-        gateway.about["id-0"] = {"name": "Laptop", "kind": "gateway", "is_active": True}
+        gateway.about["id-0"] = about_key()
         expires_at = (START + left).strftime("%Y-%m-%dT%H:%M:%SZ")
         record = {"id": "id-0", "value": "sk-bf-0", "expires_at": expires_at}
         store.records[entry_of(url)] = record
@@ -198,7 +213,7 @@ def test_without_a_key_one_is_created_and_stored(gateway, store, make):
     assert gateway.calls() == ["GET", "POST"]
     request = gateway.requests[1]
     assert request.path == KEYS
-    assert json.loads(request.body) == {"name": "Laptop", "kind": "gateway"}
+    assert json.loads(request.body) == {"name": LAPTOP, "kind": "gateway"}
     record = {"id": "id-1", "value": "sk-bf-1", "expires_at": "2027-01-01T12:00:00Z"}
     assert store.records == {entry_of(gateway.url): record}
 
@@ -231,8 +246,8 @@ def test_person_must_be_named(make):
 def test_keys_that_were_not_saved_do_not_pile_up(gateway, store, make):
     gateway.keys = {"id-a": "a", "id-b": "b"}
     gateway.about = {
-        "id-a": {"name": "Laptop", "kind": "subscription", "is_active": True},
-        "id-b": {"name": "Desktop", "kind": "gateway", "is_active": True},
+        "id-a": about_key(kind="subscription"),
+        "id-b": about_key(name=f"Desktop ({INSTALLATION})"),
     }
     store.saving_fails = True
     # The gateway takes the spaces off a name.
@@ -245,11 +260,56 @@ def test_keys_that_were_not_saved_do_not_pile_up(gateway, store, make):
 def test_disabled_key_is_only_picked_if_there_is_no_other(gateway, make, another):
     gateway.keys = {"id-a": "a", "id-b": "b"} if another else {"id-b": "b"}
     gateway.about = {
-        "id-a": {"name": "Laptop", "kind": "gateway", "is_active": True},
-        "id-b": {"name": "Laptop", "kind": "gateway", "is_active": False},
+        "id-a": about_key(),
+        "id-b": about_key(is_active=False, created_at="2026-12-21T12:00:00Z"),
     }
     asyncio.run(make().current())
     assert gateway.calls() == ["GET", f"POST /{'id-a' if another else 'id-b'}/renew"]
+
+
+@pytest.mark.parametrize("newest", ["id-a", "id-b"])
+def test_newest_of_several_keys_is_picked_by_its_date(gateway, make, newest):
+    gateway.keys = {"id-a": "a", "id-b": "b"}
+    # As the gateway writes them: with as many decimals as needed.
+    gateway.about = {key: about_key(created_at="2026-12-20T12:00:00Z") for key in gateway.keys}
+    gateway.about[newest]["created_at"] = "2026-12-20T12:00:00.123456789Z"
+    asyncio.run(make().current())
+    assert gateway.calls() == ["GET", f"POST /{newest}/renew"]
+
+
+def test_installations_with_the_same_name_leave_each_others_key_alone(
+    monkeypatch, tmp_path, gateway, make
+):
+    # Two computers, or two accounts of one person on a computer.
+    def current(installation, store):
+        monkeypatch.setattr(keys_module, "LOCK_FILE", tmp_path / installation / "key.lock")
+        return asyncio.run(make(store=store).current())
+
+    one, other = MemoryStore(), MemoryStore()
+    assert current("one", one) == "sk-bf-1"
+    assert current("other", other) == "sk-bf-2"
+    assert current("one", one) == "sk-bf-1"
+    assert gateway.keys == {"id-1": "sk-bf-1", "id-2": "sk-bf-2"}
+
+    # Each still finds its own key when its store has lost it.
+    assert current("one", MemoryStore()) == "sk-bf-3"
+    assert gateway.keys == {"id-1": "sk-bf-3", "id-2": "sk-bf-2"}
+
+
+def test_long_name_fits_the_gateways_limit(gateway, make):
+    asyncio.run(make(name="ä" * 200).current())
+    name = json.loads(gateway.requests[1].body)["name"]
+    assert len(name) == 100
+    assert name.endswith(f"ä ({INSTALLATION})")
+
+
+@pytest.mark.parametrize("content", [b"", b"\xff\xfe", b"0123"])
+def test_unreadable_installation_id_is_replaced(folder, gateway, make, content):
+    (folder / "installation").write_bytes(content)
+    asyncio.run(make().current())
+    new = (folder / "installation").read_text()
+    assert len(new) == 8
+    assert json.loads(gateway.requests[1].body)["name"] == f"Laptop ({new})"
 
 
 def test_key_with_more_than_a_day_left_is_used_as_it_is(gateway, make, hold):
@@ -278,6 +338,21 @@ def test_short_lived_key_is_not_renewed_for_each_request(gateway, clock, make):
     assert asyncio.run(use()) == ["sk-bf-1"] * 3
     clock.advance(minutes=5)
     assert asyncio.run(use()) == ["sk-bf-2"] * 3
+
+
+def test_clock_that_is_set_back_does_not_put_off_a_renewal(gateway, clock, make, hold):
+    hold(timedelta(hours=1))
+    key = make()
+    assert asyncio.run(key.current()) == "sk-bf-1"
+    clock.advance(minutes=5)
+    clock.now -= timedelta(hours=3)
+    assert asyncio.run(key.renewed("sk-bf-1")) == "sk-bf-2"
+    gateway.expires_at = clock.now + timedelta(hours=8)
+    clock.advance(minutes=5)
+    assert asyncio.run(key.renewed("sk-bf-2")) == "sk-bf-3"
+    clock.advance(minutes=5)
+    clock.now -= timedelta(hours=3)
+    assert asyncio.run(key.current()) == "sk-bf-4"
 
 
 @pytest.mark.parametrize("problem", ["refused", "signed out", "offline", "identity provider"])
@@ -498,16 +573,15 @@ def test_two_connectors_at_once_renew_the_key_once(gateway, make, hold):
 
 
 @pytest.mark.parametrize("problem", ["no folder", "never free"])
-def test_without_the_lock_the_key_is_renewed_all_the_same(
-    monkeypatch, tmp_path, make, hold, problem
+def test_without_the_lock_there_is_a_key_all_the_same(
+    monkeypatch, folder, gateway, make, problem
 ):
-    hold(timedelta(hours=-1))
     if problem == "no folder":
-        (tmp_path / "locks").write_text("a file")
+        (folder / "file").touch()
+        monkeypatch.setattr(keys_module, "LOCK_FILE", folder / "file" / "key.lock")
         assert asyncio.run(make().current()) == "sk-bf-1"
     else:
         monkeypatch.setattr(keys_module, "LOCK_WAIT", 0.5)
-        (tmp_path / "locks").mkdir()
         with FileLock(keys_module.LOCK_FILE):
             assert asyncio.run(make().current()) == "sk-bf-1"
 
@@ -531,9 +605,9 @@ def test_key_that_cannot_be_saved_is_used_and_told_about_once(caplog, clock, sto
 
 
 def test_store_that_hangs_while_saving_does_not_hold_requests(
-    monkeypatch, gateway, store, make, hold
+    caplog, monkeypatch, gateway, store, make, hold
 ):
-    monkeypatch.setattr(keys_module, "SAVE_WAIT", 0.5)
+    monkeypatch.setattr(keys_module, "STORE_WAIT", 0.5)
     hold(timedelta(hours=-1))
     answered = threading.Event()
     store.save = lambda *args: answered.wait(30)
@@ -544,34 +618,124 @@ def test_store_that_hangs_while_saving_does_not_hold_requests(
     assert time.monotonic() - started < 5
     answered.set()
     assert gateway.calls() == ["POST /id-0/renew"]
+    [warning] = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert "isn't saved yet" in warning.getMessage()
 
 
-@pytest.mark.parametrize("leaving", ["the client", "the connector"])
-def test_renewal_is_finished_and_stored_after_leaving(gateway, store, make, hold, leaving):
+@pytest.fixture
+def save_late(monkeypatch, store):
+    """Makes the store's first save outlast the wait. Calling it lets that save complete."""
+    monkeypatch.setattr(keys_module, "STORE_WAIT", 0.3)
+    answered = threading.Event()
+    threads = []
+    save = store.save
+
+    def slow_save(entry, record):
+        if not threads:
+            threads.append(threading.current_thread())
+            answered.wait(30)
+        save(entry, record)
+
+    def complete():
+        answered.set()
+        threads[0].join(10)
+        assert not threads[0].is_alive()
+
+    store.save = slow_save
+    yield complete
+    answered.set()
+
+
+def test_sign_out_elsewhere_counts_after_a_late_save(gateway, clock, store, make, hold, save_late):
+    hold(timedelta(hours=-1))
+    key = make()
+    assert asyncio.run(key.current()) == "sk-bf-1"
+    save_late()
+    assert store.records[entry_of(gateway.url)]["value"] == "sk-bf-1"
+    assert asyncio.run(make().sign_out()) is None
+
+    clock.advance(minutes=5)
+    calls = gateway.calls()
+    with pytest.raises(KeyUnavailable, match="You have signed out"):
+        asyncio.run(key.renewed("sk-bf-1"))
+    assert gateway.calls() == calls
+    assert gateway.keys == {}
+
+
+def test_late_save_does_not_replace_a_newer_key(gateway, clock, store, make, hold, save_late):
+    hold(timedelta(hours=-1))
+    key = make()
+    assert asyncio.run(key.current()) == "sk-bf-1"
+    clock.advance(minutes=5)
+    assert asyncio.run(key.renewed("sk-bf-1")) == "sk-bf-2"
+    save_late()
+    assert store.records[entry_of(gateway.url)]["value"] == "sk-bf-2"
+
+
+def test_late_save_does_not_undo_a_sign_out(store, make, hold, save_late):
+    hold(timedelta(hours=-1))
+    key = make()
+    assert asyncio.run(key.current()) == "sk-bf-1"
+    assert asyncio.run(key.sign_out()) is None
+    save_late()
+    assert store.records == {}
+
+
+def test_store_that_hangs_while_reading_does_not_hold_a_refusal(
+    monkeypatch, gateway, store, make, hold
+):
+    monkeypatch.setattr(keys_module, "STORE_WAIT", 0.5)
+    hold(timedelta(hours=-1))
+    gateway.refuse_all = True
+    answered = threading.Event()
+    with connected(gateway.url, make()) as client:
+        assert client.post(MESSAGES).status_code == 401
+        store.load = lambda entry: answered.wait(30)
+        started = time.monotonic()
+        assert client.post(MESSAGES).status_code == 401
+        assert time.monotonic() - started < 5
+    answered.set()
+    assert gateway.calls() == ["POST /id-0/renew"]
+
+
+def test_renewal_is_finished_and_stored_after_the_client_leaves(gateway, store, make, hold):
+    hold(timedelta(hours=-1))
+    gateway.before_answer = lambda: time.sleep(1.5)
+    with connected(gateway.url, make()) as client:
+        with pytest.raises(httpx.ReadTimeout):
+            client.post(MESSAGES, timeout=0.7)
+        assert store.records[entry_of(gateway.url)]["value"] == "sk-bf-0"
+        deadline = time.monotonic() + 10
+        while store.records[entry_of(gateway.url)]["value"] == "sk-bf-0":
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+    assert store.records[entry_of(gateway.url)]["value"] == "sk-bf-1"
+
+
+def test_renewal_is_finished_and_stored_after_the_connector_stops(gateway, store, make, hold):
     hold(timedelta(hours=-1))
     renewing = threading.Event()
 
     def slowly():
         renewing.set()
-        time.sleep(1.5 if leaving == "the client" else 7)
+        time.sleep(7)
 
     gateway.before_answer = slowly
-    with connected(gateway.url, make()) as client:
-        if leaving == "the client":
-            with pytest.raises(httpx.ReadTimeout):
-                client.post(MESSAGES, timeout=0.7)
-            assert store.records[entry_of(gateway.url)]["value"] == "sk-bf-0"
-            deadline = time.monotonic() + 10
-            while store.records[entry_of(gateway.url)]["value"] == "sk-bf-0":
-                assert time.monotonic() < deadline
-                time.sleep(0.05)
-        else:
-            pool = ThreadPoolExecutor(1)
-            asking = pool.submit(client.post, MESSAGES)
+    with ThreadPoolExecutor(1) as pool:
+        with Connector(gateway.url, make()) as connector:
+            # Not with ``connected``: it closes the client before the connector stops, and on
+            # macOS a thread that waits for a socket closed that way isn't woken.
+            asking = pool.submit(
+                httpx.post,
+                connector.url + MESSAGES,
+                headers={"Authorization": f"Bearer {connector.token}"},
+                timeout=30,
+                trust_env=False,
+            )
             assert renewing.wait(10)
-    assert store.records[entry_of(gateway.url)]["value"] == "sk-bf-1"
-    if leaving == "the connector":
-        assert isinstance(asking.exception(10), httpx.TransportError)
+        assert store.records[entry_of(gateway.url)]["value"] == "sk-bf-1"
+        # The client was told when the connector stopped.
+        assert isinstance(asking.exception(1), httpx.TransportError)
 
 
 def test_question_from_the_credential_store_does_not_hold_up_leaving(store, make):
@@ -598,14 +762,16 @@ def test_expired_key_and_offline_gateway_give_the_offline_error(make, hold):
     url = f"http://{address}"
     hold(timedelta(hours=-1), url)
     started = time.monotonic()
-    with connected(url, make(url), connect_wait=3) as client:
+    with connected(url, make(url), connect_wait=4) as client:
         for _ in range(3):  # They share the wait.
             answer = client.post(MESSAGES)
             assert answer.status_code == 400
             assert answer.json()["error"]["message"].startswith(
                 f"Can't reach the gateway at {address}."
             )
-    assert 2 < time.monotonic() - started < 8
+    # Without sharing it would be 12. Each request does try once, and Windows takes 2 s to
+    # report a refused connection.
+    assert 3 < time.monotonic() - started < 11
 
 
 def test_expired_key_is_renewed_after_a_short_outage(make, hold):
@@ -714,7 +880,6 @@ def test_entry_that_is_being_replaced_is_not_a_sign_out(gateway, clock, store, m
     asyncio.run(key.current())
     clock.advance(hours=2)
     record = store.records.pop(entry_of(gateway.url))
-    keys_module.LOCK_FILE.parent.mkdir()
     lock = FileLock(keys_module.LOCK_FILE)
     lock.acquire()
 

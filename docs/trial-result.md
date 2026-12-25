@@ -61,9 +61,6 @@ What remains untested:
   then the trial's turns are given a key that isn't renewed.
 - The app must also give `StoredKey` a stable ID of the person (`person`, the token's issuer and
   subject). People who share a computer account then each have their own stored key.
-- The app must give each of a person's computers a different `name`. A connector without a stored
-  key takes over the person's key with its name, so two computers with one name would keep ending
-  each other's key.
 - The connector ignores proxy settings. A company whose gateway can only be reached through
   a proxy can't use it yet.
 - The connector trusts the usual public certificates and those named by `SSL_CERT_FILE`, not
@@ -135,6 +132,14 @@ computer's credential store and renew it (`connector/keys.py`, `StoredKey`):
 - A renewal ends the old key at once. So a renewal under way is finished even if the client
   leaves, and connectors on the same computer take turns, with a lock file in
   `~/.gateway-client`.
+- If the credential store has lost the key, the connector finds it at the gateway by its name and
+  renews it. The name ends with a random ID of this installation, kept in
+  `~/.gateway-client/installation`, so that a person's other computers and computer accounts keep
+  their own keys, even under the same name. A home folder that is copied to or shared with
+  another computer takes the ID with it, and then the two can end each other's key.
+- If the credential store takes longer than 10 seconds to save a new key, the requests go on. If
+  it does so only after the person signed out in another connector, the deleted key's entry comes
+  back, and the next renewal makes a new key as if nobody had signed out.
 - A model provider can refuse the gateway's own key with 401 too, and the gateway passes that
   on. It then names the provider in `x-bifrost-routing-info-provider`, which it doesn't do when
   it refuses the person's key. The connector doesn't renew for those.
