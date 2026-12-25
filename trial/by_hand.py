@@ -16,6 +16,7 @@ import getpass
 import logging
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -28,12 +29,14 @@ from pathlib import Path
 import httpx
 
 from connector.server import Connector, FixedKey
+from trial.clean_up import ENDED_WELL, logs_of
 from trial.mock_gateway import MockGateway
 from trial.real_gateway import RealGateway
 from trial.runner import AGENT_DIR, REPO, find_program, set_up_omnigent, stop_session
 
 PORT = 8080
 GATEWAY_URL = f"http://localhost:{PORT}"
+WINDOWS = os.name == "nt"
 
 
 def main() -> None:
@@ -165,33 +168,55 @@ def run_pi(folder: Path) -> None:
     key = os.environ.pop("GATEWAY_KEY", None)
     if not key:
         sys.exit("Set GATEWAY_KEY to the key for Pi first.")
+    refuse_a_second_omnigent()
     folder.mkdir(parents=True, exist_ok=True)
     omnigent = find_program("omnigent", Path(sys.executable).parent)
     exit_on_signals()
     # The person's own home folder, as in the product. Only Omnigent's settings and data are
     # kept apart, from those of an Omnigent they already use and of other sessions like this.
+    # Its server's port isn't: see refuse_a_second_omnigent.
     sessions = Path(tempfile.gettempdir()) / "gateway-trial-omnigent"
     sessions.mkdir(exist_ok=True)
     session = Path(tempfile.mkdtemp(dir=sessions))
     with (
         warnings_at_the_end(),
-        nothing_left_of(session),
+        nothing_left_of(session) as helper,
         Connector(GATEWAY_URL, FixedKey(key)) as connector,
     ):
         env = set_up_omnigent(session, connector, Path.home(), timeout=120)
         # After the session, stop what Omnigent keeps running in the background.
         try:
-            subprocess.run([omnigent, "run", str(AGENT_DIR)], cwd=folder, env=env)
+            run = subprocess.run([omnigent, "run", str(AGENT_DIR)], cwd=folder, env=env)
+            failed = run.returncode != 0
         except KeyboardInterrupt:
-            pass
+            failed = False
         finally:
             subprocess.run([omnigent, "stop"], cwd=folder, env=env)
+        if not failed:
+            helper.stdin.write(ENDED_WELL)
+    if failed and logs_of(session).exists():
+        print(f"Omnigent ended with an error. Its logs are in {logs_of(session)}")
+
+
+def refuse_a_second_omnigent() -> None:
+    """On Windows two Omnigent servers can listen on the same port, and a session could then
+    reach the other one's. Elsewhere the second server takes a free port."""
+    if not WINDOWS:
+        return
+    from omnigent.host import local_server  # Slow to load, and only needed here.
+
+    try:
+        socket.create_connection(("127.0.0.1", local_server._DEFAULT_LOCAL_PORT), 1).close()
+    except OSError:
+        return  # Nothing answers.
+    sys.exit("Close the other Pi or Omnigent window first, then try again.")
 
 
 @contextlib.contextmanager
-def nothing_left_of(session: Path) -> Iterator[None]:
+def nothing_left_of(session: Path) -> Iterator[subprocess.Popen]:
     """Stop what still runs with this session's folder and delete the folder, however this
-    program ends."""
+    program ends. Omnigent's logs stay, unless the helper, which this returns, is sent
+    ``ENDED_WELL``."""
     # A closed window must not end this helper too: Windows gives it a console of its own.
     apart = (
         {"creationflags": subprocess.CREATE_NO_WINDOW}
@@ -208,7 +233,7 @@ def nothing_left_of(session: Path) -> Iterator[None]:
     )
     with helper:  # Its end closes the helper's input and waits for it.
         try:
-            yield
+            yield helper
         finally:
             stop_session(str(session / "data"))
 

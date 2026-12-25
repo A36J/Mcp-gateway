@@ -3,6 +3,7 @@
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -11,8 +12,9 @@ import time
 import httpx
 import psutil
 import pytest
+from omnigent.host import local_server
 
-from trial import by_hand
+from trial import by_hand, clean_up
 from trial.runner import REPO
 from trial.tests.conftest import KEY
 
@@ -163,10 +165,15 @@ left = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"], 
 config = Path(os.environ["OMNIGENT_CONFIG_HOME"], "config.yaml").read_text()
 seen = {"env": dict(os.environ), "config": config, "status": status}
 seen["pids"] = [os.getpid(), left.pid]
+logs = Path(os.environ["OMNIGENT_DATA_DIR"], "logs", "server")
+logs.mkdir(parents=True)
+(logs / "server.log").write_text("what went wrong")
+(logs.parent.parent / "chat.db").touch()
 Path("seen.tmp").write_text(json.dumps(seen))
 os.replace("seen.tmp", "seen.json")
 while not Path("quit").exists():
     time.sleep(0.05)
+sys.exit(Path("quit").read_text() or 0)
 """
 
 
@@ -196,8 +203,16 @@ class OpenPi:
         # The helper too.
         self.started += psutil.Process(self.process.pid).children(recursive=True)
 
-    def quit(self):
-        (self.folder / "quit").touch()
+    def quit(self, error=""):
+        # Renamed, so that it is never seen half written.
+        (self.folder / "quit.tmp").write_text(error)
+        os.replace(self.folder / "quit.tmp", self.folder / "quit")
+
+    def only_logs_are_left(self):
+        """Whether only the logs of its one session are left. Its settings and chats aren't."""
+        [session] = self.sessions.iterdir()
+        files = [path for path in session.rglob("*") if path.is_file()]
+        return files == [session / "data" / "logs" / "server" / "server.log"]
 
     def nothing_is_left(self):
         return not any(map(is_alive, self.started))
@@ -271,7 +286,73 @@ def test_killing_the_program_leaves_nothing_running(pi):
     pi.process.kill()
 
     wait_until(pi.nothing_is_left)
-    assert list(pi.sessions.iterdir()) == []
+    assert pi.only_logs_are_left()
+
+
+def test_an_error_keeps_the_logs_and_says_where(pi):
+    pi.quit(error="Omnigent crashed")
+    output, _ = pi.process.communicate(timeout=30)
+
+    assert "Omnigent crashed" in output
+    [session] = pi.sessions.iterdir()
+    assert str(session / "data" / "logs") in output
+    assert pi.only_logs_are_left()
+    assert KEY not in output
+    assert pi.nothing_is_left()
+
+
+def test_clean_up_tries_again_while_a_file_is_in_use(tmp_path, monkeypatch):
+    session = tmp_path / "session"
+    (session / "data").mkdir(parents=True)
+    delete = clean_up.shutil.rmtree
+    attempts = []
+
+    def in_use_at_first(folder, **options):
+        attempts.append(folder)
+        if len(attempts) > 2:
+            delete(folder, **options)
+
+    monkeypatch.setattr(clean_up.shutil, "rmtree", in_use_at_first)
+    clean_up.delete(session, keep_logs=False)
+
+    assert not session.exists()
+
+
+def test_clean_up_gives_up_on_a_file_that_stays_in_use(tmp_path, monkeypatch):
+    monkeypatch.setattr(clean_up.shutil, "rmtree", lambda folder, **options: None)
+    monkeypatch.setattr(clean_up, "SECONDS", 0.5)
+
+    clean_up.delete(tmp_path, keep_logs=False)
+
+    assert tmp_path.exists()
+
+
+@pytest.fixture
+def omnigent_port(monkeypatch):
+    """A port that something listens on, in place of Omnigent's own."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        port = server.getsockname()[1]
+        monkeypatch.setattr(local_server, "_DEFAULT_LOCAL_PORT", port)
+        yield server
+
+
+def test_windows_refuses_a_second_omnigent(omnigent_port, tmp_path, monkeypatch):
+    monkeypatch.setattr(by_hand, "WINDOWS", True)
+    monkeypatch.setenv("GATEWAY_KEY", KEY)
+
+    with pytest.raises(SystemExit, match="^Close the other Pi or Omnigent window first, then try"):
+        by_hand.run_pi(tmp_path / "work")
+
+    assert not (tmp_path / "work").exists()  # It ended before it did anything.
+
+    omnigent_port.close()
+    by_hand.refuse_a_second_omnigent()  # The other one was closed.
+
+
+def test_other_systems_allow_a_second_omnigent(omnigent_port, monkeypatch):
+    monkeypatch.setattr(by_hand, "WINDOWS", False)
+
+    by_hand.refuse_a_second_omnigent()
 
 
 @pytest.mark.parametrize("closed", ["first", "second"])

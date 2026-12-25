@@ -74,6 +74,10 @@ What remains untested:
   conversation started. Omnigent keeps both with the conversation. With new ones the chat works, but the gateway's tools are
   missing, and only a line in a log says so. `Connector` takes a fixed `port` and `token` for this;
   `by_hand` and the tests don't use them. Checked by hand on Linux, both ways.
+- On Windows two Omnigent servers can listen on the same port, 6767, because Omnigent 0.27.0 binds it with `SO_REUSEADDR`
+  (`omnigent/host/local_server.py`, `pick_local_port`). One session could then reach the other's server. The app needs its own port
+  for each Omnigent server on Windows, or a patch that makes Omnigent use `SO_EXCLUSIVEADDRUSE`. `by_hand pi` only refuses to start
+  while something answers on that port. From reading the source; not tried on Windows.
 - Such a fixed token is a long-lived secret that Omnigent keeps on disk. While the app is closed, another account on the
   computer could listen on that port, and would get the token and the prompts. A product needs a random
   token for each installation and person, kept in the credential store and replaced at sign-out.

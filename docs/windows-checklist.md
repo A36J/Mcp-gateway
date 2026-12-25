@@ -150,6 +150,7 @@ you are testing is everything around it: Pi, Omnigent, the rules and the gateway
 
 In PowerShell. The second command asks for the key; paste the **key for Pi** from the gateway window. A small
 program on your computer, the connector, keeps that key and passes Pi's requests on. Pi itself never gets the key.
+Open one Pi at a time: on Windows a second one could reach the first one's Omnigent, so it refuses to start.
 
 ```powershell
 cd $HOME\gateway-client
@@ -403,6 +404,8 @@ Work for 30 minutes. Esc cancels an answer that hangs. Then type `/quit` and lis
 
 Copy this file with your results somewhere safe first, and check that it contains no key. The commands below delete the
 repository, including this file.
+
+If Pi crashed, first copy the folder `$env:TEMP\gateway-trial-omnigent` somewhere safe too: it holds Omnigent's logs.
 
 Press Ctrl+C in the gateway window. If you made an API key for this test, delete it in the Anthropic Console. In PowerShell:
 
