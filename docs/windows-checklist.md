@@ -7,7 +7,7 @@ Allow about an hour, of which half is ordinary work with Pi, plus the downloads.
 
 | Part | You need | Cost |
 |---|---|---|
-| 1. Set up | An administrator account on the computer, and access to the gateway's GitHub repository | Free |
+| 1. Set up | An administrator account on the computer | Free |
 | 2. Pi on Windows | Nothing more. A built-in practice model gives scripted answers | Free |
 | 3. Claude Code in WSL | A paid Claude subscription | Uses your subscription's limits |
 | 4. Half an hour of real work with Pi | An Anthropic API key with credit | **Anthropic bills the key for every request.** Set a spend limit in the Anthropic Console first, for example 5 dollars |
@@ -41,13 +41,11 @@ Result:
 
 ### 1.2 Get this repository. *Tried on Linux, except the copies between Windows and Linux*
 
-Download `gateway-client.bundle` from the project's files into your Windows Downloads folder. It contains the whole
-repository. Then, in the WSL window:
+In the WSL window:
 
 ```bash
-sudo apt update && sudo apt install -y curl git gh golang-go gcc python3-venv tmux
-cp /mnt/c/Users/*/Downloads/gateway-client.bundle ~/
-git clone -b windows-trial ~/gateway-client.bundle ~/gateway-client
+sudo apt update && sudo apt install -y curl git golang-go gcc python3-venv tmux
+git clone --single-branch -b claude/gateway-client https://github.com/A36J/mcp-gateway ~/gateway-client
 ```
 
 You should see "Cloning into" and no error. Now copy it to Windows. In a normal PowerShell window, not an
@@ -62,13 +60,12 @@ You should see the folders `docs`, `trial` and others.
 
 Result:
 
-### 1.3 Build the gateway in WSL. *Tried on Linux, except the GitHub sign-in*
+### 1.3 Build the gateway in WSL. *Tried on Linux*
 
-In the WSL window. The first command signs in to GitHub in your browser; accept the suggested answers.
+In the WSL window:
 
 ```bash
-gh auth login
-gh repo clone A36J/mcp-gateway ~/mcp-gateway -- --branch claude/gateway-fork --depth 1
+git clone --depth 1 -b claude/gateway-fork https://github.com/A36J/mcp-gateway ~/mcp-gateway
 SKIP_UI=1 ~/mcp-gateway/gateway/scripts/build.sh ~/gateway-program
 git -C ~/mcp-gateway log -1 --oneline
 ```
@@ -389,8 +386,8 @@ left behind, which can include your API key:
 cd ~
 rm -rf /tmp/gateway-*
 go clean -cache -modcache
-rm -rf ~/mcp-gateway ~/gateway-program ~/gateway-client ~/gateway-client.bundle ~/claude-trial
+rm -rf ~/mcp-gateway ~/gateway-program ~/gateway-client ~/claude-trial
 ```
 
-The `go` command frees about 4 GB. It empties Go's caches for all your projects; Go downloads what it needs again. If you signed in
-to GitHub in WSL only for this test, also run `gh auth logout`. For Claude Code, see 3.5.
+The `go` command frees about 4 GB. It empties Go's caches for all your projects; Go downloads what it needs again.
+For Claude Code, see 3.5.

@@ -17,7 +17,7 @@
 - No provider key or gateway key is committed. Tests use the fake key `sk-bf-test`.
 - Every model and MCP request goes to the gateway address, and nowhere else.
 - The gateway's code isn't changed by this plan.
-- GitHub Actions: `workflow_dispatch` only, never on push or schedule. The free plan's monthly runner allowance is shared with the gateway. Total trial spend stays under $3 (Windows $0.010/min, macOS $0.062/min). Everything is proven on Linux locally first.
+- GitHub Actions: changed on 2026-12-25, when the client moved to a branch of the public gateway repository, where standard runners are free. Runs start only by pushing to `claude/client-run/windows` or `claude/client-run/macos`, never on ordinary pushes or a schedule. Everything is proven on Linux locally first.
 
 ## Review Focus
 
@@ -88,7 +88,7 @@ A working spike to start from is in `/home/user/spike/t` (`mock.py`, `home/confi
 - Consumes: `run_turn` from Task 1.
 - Produces: a console script `gateway-pi`, which pip installs as a real `.exe` on Windows. It runs `node <Pi's cli.js> <args unchanged>` without a shell, passes stdin, stdout and stderr through untouched, and exits with Pi's exit code. It reads the location of Pi's JavaScript entry file from `GATEWAY_PI_ENTRY`, and finds `node` on `PATH`.
 
-- [ ] **Step 1:** Write the workflow: `workflow_dispatch` only, with a required choice input `system` of `windows-2025` or `macos-15` that runs one job, `timeout-minutes: 12`, `permissions: contents: read`, actions pinned by commit SHA, and pip and npm caches. It installs the pinned versions, runs `pytest trial -v`, and uploads nothing.
+- [ ] **Step 1:** (Superseded by the Global Constraints: see `trial.yml`.) Write the workflow: `workflow_dispatch` only, with a required choice input `system` of `windows-2025` or `macos-15` that runs one job, `timeout-minutes: 12`, `permissions: contents: read`, actions pinned by commit SHA, and pip and npm caches. It installs the pinned versions, runs `pytest trial -v`, and uploads nothing.
 - [ ] **Step 2:** Check it with `actionlint`. Expected: no output. Commit the workflow by itself.
 - [ ] **Step 3:** Write `test_launcher_passes_arguments_unchanged`: with `GATEWAY_PI_ENTRY` pointing at a small test script that prints its arguments and stdin as JSON and exits with 7, and stored in a folder named `Zoë Test`, call `gateway-pi` with the arguments `first\n\nsecond line`, `quote"inside`, `100%PATH%`, an empty string and `Zoë`, and UTF-8 text on stdin. Every argument and stdin arrive unchanged, and the exit code is 7. Run it and check it fails.
 - [ ] **Step 4:** Write the launcher, install it through `requirements.txt`, and make `runner.py` set `OMNIGENT_PI_PATH` to it and `GATEWAY_PI_ENTRY` to Pi's entry file on every system. If Omnigent filters `GATEWAY_PI_ENTRY` out of Pi's environment, choose the simplest mechanism that survives and say which.

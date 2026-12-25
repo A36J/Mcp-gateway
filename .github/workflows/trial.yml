@@ -1,24 +1,20 @@
 name: trial
 
-# Manual only: the free plan's runner minutes are shared with the gateway.
+# Started by pushing a commit to one of these branches, so ordinary pushes cost no
+# runner time. GitHub offers a manual button only for files on the default branch.
 on:
-  workflow_dispatch:
-    inputs:
-      system:
-        description: Runner to test on
-        required: true
-        type: choice
-        options:
-          - windows-2025
-          - macos-15
+  push:
+    branches:
+      - claude/client-run/windows
+      - claude/client-run/macos
 
 permissions:
   contents: read
 
 jobs:
   trial:
-    runs-on: ${{ inputs.system }}
-    timeout-minutes: ${{ inputs.system == 'windows-2025' && 30 || 20 }}
+    runs-on: ${{ endsWith(github.ref_name, '/macos') && 'macos-15' || 'windows-2025' }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -50,5 +46,4 @@ jobs:
         run: |
           where.exe bash
           exit 0
-      # Stop after a few failures, so their tracebacks are printed before any timeout.
-      - run: pytest trial -v --maxfail=3 --durations=0
+      - run: pytest trial -v --durations=0
