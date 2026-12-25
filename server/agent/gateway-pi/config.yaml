@@ -1,0 +1,8 @@
+spec_version: 1
+name: gateway-pi
+description: Works in a folder on your computer, with the models and tools your organisation allows.
+executor:
+  type: omnigent
+  config: {harness: pi}
+prompt: You are a helpful assistant.
+os_env: {type: caller_process, cwd: ., sandbox: {type: none}}

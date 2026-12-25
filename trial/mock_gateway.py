@@ -13,6 +13,7 @@ The model reacts to keywords in the person's last message:
 - ``USE_READ <file>``: call the tool that reads that file.
 - ``USE_SHELL <command>``: call the shell tool with that command.
 - ``USE_EDIT <file>``: call the edit tool to replace ``before`` with ``after``.
+- ``USE_TOOL <name> <arguments>``: call any tool, with arguments in JSON on one line.
 - ``HANG``: never answer.
 
 ``{+}`` in a prompt is left out of what the model does: ``SAY BLOCK{+}ME`` gets a
@@ -269,4 +270,7 @@ def _tool_call(text: str, tools: list[dict]) -> tuple[str, dict] | None:
         path = text.split("USE_EDIT ", 1)[1].split()[0]
         arguments = {"path": path, "oldText": "before", "newText": "after"}
         return ("sys_os_edit", arguments) if "sys_os_edit" in names else None
+    if "USE_TOOL " in text:
+        name, arguments = text.split("USE_TOOL ", 1)[1].splitlines()[0].split(" ", 1)
+        return (name, json.JSONDecoder().raw_decode(arguments)[0]) if name in names else None
     return None

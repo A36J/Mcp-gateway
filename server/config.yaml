@@ -1,0 +1,38 @@
+# Settings of the central server. Addresses and secrets come from its environment.
+branding:
+  app_name: "Gateway Client"  # A placeholder until the owner picks the name.
+  heading: "How can I help?"
+restrict_to_agent_names: [gateway-pi]
+default_agent_name: gateway-pi
+# The gateway's default rules, until the server reads them from the gateway:
+# ask before shell commands and file changes. Reading isn't asked about.
+policies:
+  # Omnigent offers the agent many more tools, and some of them would go around the
+  # question below: sys_watch_set runs a command, sys_call_async runs another tool, and
+  # read opens files outside the project. gateway__ is the only MCP server.
+  only_these_tools:
+    type: function
+    handler: omnigent.policies.builtins.tool_allowlist.allow_only_tools
+    factory_params:
+      deny_reason: This tool isn't one your organisation allows.
+      tools:
+        - gateway__*
+        - sys_os_read
+        - sys_os_write
+        - sys_os_edit
+        - sys_os_shell
+        - load_skill
+        - list_comments
+        - update_comment
+        - ui_open_file
+        - sys_session_rename
+        - sys_session_compact
+  ask_before_changes:
+    type: function
+    handler: omnigent.policies.builtins.cel.cel_policy
+    factory_params:
+      expression: >-
+        event.type == "tool_call" && event.data.name in
+        ["sys_os_shell", "sys_os_write", "sys_os_edit"]
+        ? {"result": "ASK"} : {"result": "ALLOW"}
+      reason: Your organisation asks you to approve commands and file changes.

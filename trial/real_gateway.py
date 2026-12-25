@@ -57,6 +57,9 @@ class RealGateway:
     ``anthropic=True`` models are answered by Anthropic itself instead of
     ``upstream``, paid with ``provider_key``; an empty one leaves only a person's
     own subscription to pay.
+
+    ``sign_in_at`` is the issuer and client ID of a real identity provider, where
+    ``people`` have accounts. They then get no key here: each one's connector asks for it.
     """
 
     def __init__(
@@ -67,9 +70,13 @@ class RealGateway:
         port: int = 0,
         anthropic: bool = False,
         provider_key: str = "sk-upstream-test",
+        sign_in_at: tuple[str, str] | None = None,
+        people: tuple[str, ...] = (PERSON_EMAIL,),
     ) -> None:
         self.url = f"http://127.0.0.1:{port or _free_port()}"
         self.key = ""  # Set once the person is set up.
+        self._sign_in_at = sign_in_at
+        self._people = people
         self._anthropic = anthropic
         self._provider_key = provider_key
         self._token = ""  # The person's sign-in.
@@ -222,11 +229,12 @@ class RealGateway:
         self._call("POST", "/api/mcp/client", server)
 
     def _add_person(self) -> None:
+        issuer, client_id = self._sign_in_at or (self._identity_provider.url, CLIENT_ID)
         provider = {
             "name": "trial",
             "type": "generic",
-            "issuer_url": self._identity_provider.url,
-            "client_id": CLIENT_ID,
+            "issuer_url": issuer,
+            "client_id": client_id,
             "enabled": True,
         }
         provider_id = self._call("POST", "/api/gw/identity-providers", provider)["id"]
@@ -237,13 +245,18 @@ class RealGateway:
         }
         self._call("POST", "/api/governance/access-profiles", profile)
         # Signing in gives the person a role and the access profile.
-        match = {"attribute": "email", "operator": "equals", "value": PERSON_EMAIL}
         rules = [
-            match | {"kind": "role", "target": "Viewer"},
-            match | {"kind": "access_profile", "target": "trial"},
+            {"attribute": "email", "operator": "equals", "value": person} | gives
+            for person in self._people
+            for gives in (
+                {"kind": "role", "target": "Viewer"},
+                {"kind": "access_profile", "target": "trial"},
+            )
         ]
         self._call("PUT", f"/api/gw/identity-providers/{provider_id}/rules", {"rules": rules})
 
+        if self._sign_in_at:
+            return
         # From here on the person acts, as the desktop app does for them.
         self._token = self._identity_provider.sign_in(PERSON_EMAIL)
         self.key = self.create_key("gateway")

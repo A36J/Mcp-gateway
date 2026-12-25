@@ -45,7 +45,8 @@
   - `test_nobody_opens_another_persons_chat`: Bob's `GET /v1/sessions/{alice's}` and `/items` answer 403 or 404, and Alice's session isn't in his list; he can't start a session on her host;
   - `test_only_our_agent_is_offered`: `GET /v1/agents` lists `gateway-pi` alone;
   - `test_shell_and_file_changes_ask_first`: `USE_SHELL` and `USE_EDIT` wait for an answer. Approving runs them, refusing doesn't;
-  - `test_paths_outside_the_project_are_blocked`: a write to a file beside the project folder is refused without asking;
+  - `test_file_changes_outside_the_project_are_blocked`: a write to a file beside the project folder is refused, even after the person approves it (Omnigent asks first; the file tools on the person's computer then refuse);
+  - `test_other_tools_are_blocked`: tools that would go around the question, such as `sys_watch_set`, are refused;
   - `test_blocked_prompt_shows_the_gateways_reason`;
   - `test_server_never_sees_a_persons_values`: the connector's token and the gateway key are in no file under the server's data folder, nor in its log.
 - [ ] **Step 2:** Write the settings and helpers until they pass. The server gets placeholder values for `GATEWAY_URL` and `GATEWAY_TOKEN`.
@@ -76,7 +77,8 @@
 - Patch: `runLoopbackAuthorization` takes `nextUrl?: string`; when given, a good callback answers 302 to it instead of a page.
 - `keycloak.js`: `createKeycloak({issuer, clientId, store, fetch})` with `authorizeUrl`, `exchange`, `accessToken(): Promise<string>` (throws `code: "sign_in_needed"`), `signOut()`. One refresh at a time; a replaced offline token is saved before the access token is returned.
 - `joined_sign_in.js`: `signIn({serverUrl, keycloak, openExternal, signal, differentAccount})` resolves `{email, window: {token, refreshToken}, host: {token, refreshToken, expiresAt}}`, or throws with `code` in `different_people`, `canceled`, `timed_out`, `refused`, `network`. It opens the browser once.
-- `writeHostSignIn(serverUrl, host)` writes `~/.omnigent/auth_tokens.json` as `store_token` in `omnigent/cli_auth.py` does, keeping other servers' entries and using mode 0600.
+- The order is central server for the window, central server for the host, Keycloak last. Keycloak ends the browser's session after a sign-in for offline access that started it (seen in Task 1), so Keycloak first means a second password.
+- `writeHostSignIn(serverUrl, host)` writes `auth_tokens.json` in the app's own `OMNIGENT_DATA_DIR` as `store_token` in `omnigent/cli_auth.py` does, keeping other servers' entries and using mode 0600.
 
 - [ ] **Step 1:** Write failing tests with a fake Keycloak and server: the browser is opened once; the five Review Focus cases that belong here; an offline token renews after a restart; `different_account` adds `prompt=login`; Omnigent's own `load_token` in Python reads what `writeHostSignIn` wrote.
 - [ ] **Step 2:** Implement. Run the same code against the real Keycloak and central server of Task 1, with `Browser` as the browser. Commit.
