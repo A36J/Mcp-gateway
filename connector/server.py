@@ -33,17 +33,13 @@ RETRY_CONNECT_EVERY = 0.25
 CONNECT_AT_LEAST = 2
 # Failures to connect that are at most this many seconds apart belong to one outage.
 SAME_OUTAGE = 5
-# Sent by the connector itself, only about one of its two connections, or able to replace
-# the key: the gateway takes one from several headers.
-NOT_FORWARDED = frozenset(
-    b"authorization x-api-key x-goog-api-key api-key xi-api-key cookie host content-length "
-    b"expect connection keep-alive proxy-authorization proxy-connection te trailer "
-    b"transfer-encoding upgrade".split()
+# The only request headers passed on. The gateway takes a key, or an order such as "don't
+# log this", from many others, and a new version may add more.
+FORWARDED = frozenset(
+    b"accept accept-encoding accept-language content-type content-encoding user-agent "
+    b"last-event-id x-bf-session-id".split()
 )
-# Headers that start like this steer the gateway: another key, no logging, other tools.
-# Only the session ID may come from the client.
-STEERING_PREFIX = b"x-bf-"
-SESSION_HEADER = b"x-bf-session-id"
+FORWARDED_PREFIXES = (b"anthropic-", b"mcp-")
 NOT_RETURNED = frozenset(b"connection keep-alive trailer transfer-encoding upgrade".split())
 # "none" stops the gateway from adding its MCP tools to a model request. Pi offers
 # them itself, and can't run the gateway's copies. On /mcp it empties the tool list.
@@ -255,12 +251,10 @@ class Connector:
         if not re.fullmatch(r"[!-~]+", key):
             raise KeyUnavailable("The gateway key has characters that a key can't have.")
         path = scope["raw_path"]
-        dropped = NOT_FORWARDED | named_by_connection(scope["headers"])
         headers = [
             (name, value)
             for name, value in scope["headers"]
-            if name not in dropped
-            and (name == SESSION_HEADER or not name.startswith(STEERING_PREFIX))
+            if name in FORWARDED or name.startswith(FORWARDED_PREFIXES)
         ]
         headers.append((b"authorization", b"Bearer " + key.encode()))
         if path.startswith(b"/anthropic/"):

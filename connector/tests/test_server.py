@@ -109,44 +109,74 @@ def test_request_reaches_the_gateway_with_the_key():
     assert token not in str(request.headers)
 
 
-def test_client_cannot_bring_another_key_or_steer_the_gateway():
-    dropped = {
+def test_only_known_headers_reach_the_gateway():
+    known = {
+        "Accept": "application/json, text/event-stream",
+        "Accept-Encoding": "gzip",
+        "Accept-Language": "de",
+        "Content-Type": "application/json",
+        "Content-Encoding": "gzip",
+        "User-Agent": "pi/1.11.0",
+        "Anthropic-Version": "2023-06-01",
+        "anthropic-beta": "b1",
+        "anthropic-dangerous-direct-browser-access": "true",
+        "Mcp-Session-Id": "m1",
+        "mcp-protocol-version": "2025-11-25",
+        "mcp-method": "tools/call",
+        "mcp-name": "echo",
+        "mcp-param-region": "eu",
+        "Last-Event-ID": "7",
+        "X-BF-Session-Id": "s1",
+    }
+    others = {
+        # The gateway takes a key from each of these.
+        "x-bf-vk": "sk-bf-other",
         "x-api-key": "sk-bf-other",
         "x-goog-api-key": "sk-bf-other",
         "api-key": "sk-bf-other",
         "xi-api-key": "sk-bf-other",
+        "Ocp-Apim-Subscription-Key": "sk-bf-other",
+        "X-Bifrost-Temp-Token": "other",
         "Cookie": "token=other",
-        "x-bf-vk": "sk-bf-other",
-        "X-BF-API-Key": "other",
+        "Proxy-Authorization": "Bearer other",
+        # These steer it.
+        "x-bf-api-key": "other",
         "x-bf-api-key-id": "other",
         "x-bf-direct-key": "true",
         "x-bf-eh-authorization": "other",
         "x-bf-mcp-include-clients": "other",
+        "x-bf-mcp-session-id": "other",
         "x-bf-disable-content-logging": "true",
-        "x-bf-not-invented-yet": "other",
+        "x-bf-session-id-2": "other",
+        "baggage": "session-id=other",
+        "X-Forwarded-For": "10.0.0.1",
+        # These are about the client's connection to the connector.
+        "Connection": "keep-alive, X-Hop",
+        "X-Hop": "1",
+        "TE": "trailers",
+        "x-not-invented-yet": "other",
     }
-    kept = {"x-bf-session-id": "s1", "anthropic-beta": "b1", "mcp-session-id": "m1"}
     with Gateway() as gateway, connected(gateway.url) as client:
-        client.post("/mcp", headers=dropped | kept)
+        client.post("/mcp", content=b"{}", headers=known | others)
 
     [request] = gateway.requests
-    assert request.headers.get_all("Authorization") == [f"Bearer {KEY}"]
-    assert [name for name in dropped if name in request.headers] == []
-    assert {name: request.headers[name] for name in kept} == kept
+    received = {name.lower(): value for name, value in request.headers.items()}
+    # The connector's own.
+    assert received.pop("authorization") == f"Bearer {KEY}"
+    assert received.pop("host") == gateway.url.removeprefix("http://")
+    assert received.pop("content-length") == "2"
+    assert received == {name.lower(): value for name, value in known.items()}
 
 
-def test_headers_about_one_connection_stay_there():
+def test_answers_headers_about_one_connection_stay_there():
     def answer(handler):
         reply(handler, 200, b"{}", Connection="close, X-Hop", X_Hop="1", X_End="2")
 
-    headers = {"Connection": "keep-alive, X-Hop", "X-Hop": "1", "X-End": "2"}
     with Gateway(answer) as gateway, connected(gateway.url) as client:
-        answer = client.post(MESSAGES, headers=headers)
+        answer = client.post(MESSAGES)
 
-    [request] = gateway.requests
-    for received in (request.headers, answer.headers):
-        assert "X-Hop" not in received
-        assert received["X-End"] == "2"
+    assert "X-Hop" not in answer.headers
+    assert answer.headers["X-End"] == "2"
 
 
 def test_only_model_requests_turn_off_the_gateways_own_tools():
