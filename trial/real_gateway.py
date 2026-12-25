@@ -80,8 +80,13 @@ class RealGateway:
         self._identity_provider = IdentityProvider()
         self._process: subprocess.Popen | None = None
         # trust_env: never through a proxy. Origin: the gateway asks for it on writes.
+        # No kept connections: the gateway would wait for them when it stops.
         self._admin = httpx.Client(
-            base_url=self.url, headers={"Origin": self.url}, timeout=30, trust_env=False
+            base_url=self.url,
+            headers={"Origin": self.url},
+            timeout=30,
+            trust_env=False,
+            limits=httpx.Limits(max_keepalive_connections=0),
         )
 
     def __enter__(self) -> RealGateway:
@@ -98,13 +103,18 @@ class RealGateway:
     def __exit__(self, *exc_info: object) -> None:
         self._admin.close()
         if self._process is not None:  # None when the program couldn't be run.
-            self._process.terminate()
-            try:
-                self._process.wait(timeout=20)
-            except subprocess.TimeoutExpired:
-                self._process.kill()
-                self._process.wait()
+            self._stop_process(patience=20)
         self._identity_provider.stop()
+
+    def go_offline(self) -> None:
+        """Stop the gateway program. Its data stays, and with it the keys."""
+        # It would wait much longer for an open Pi, which keeps a connection for its tools.
+        self._stop_process(patience=3)
+
+    def go_online(self) -> None:
+        """Start the gateway program again after ``go_offline``."""
+        self._start_process()
+        self._wait_until_healthy()
 
     def log_entries(self) -> list[dict]:
         """The gateway's log of model requests and MCP tool calls, oldest first.
@@ -161,10 +171,18 @@ class RealGateway:
         address = httpx.URL(self.url)
         command = [self._binary, "-host", address.host, "-port", str(address.port)]
         command += ["-app-dir", self._data]
-        with (self._data / "gateway.log").open("wb") as log:
+        with (self._data / "gateway.log").open("ab") as log:
             self._process = subprocess.Popen(
                 command, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log
             )
+
+    def _stop_process(self, patience: float) -> None:
+        self._process.terminate()
+        try:
+            self._process.wait(timeout=patience)
+        except subprocess.TimeoutExpired:
+            self._process.kill()
+            self._process.wait()
 
     def _wait_until_healthy(self) -> None:
         deadline = time.monotonic() + START_TIMEOUT

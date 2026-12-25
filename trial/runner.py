@@ -228,6 +228,12 @@ def _wait_and_clean_up(process: subprocess.Popen, timeout: float, data_dir: str)
         process.wait()
 
 
+def stop_session(data_dir: str) -> None:
+    """Kill what is running with this ``OMNIGENT_DATA_DIR``, and what that has started."""
+    found = _processes_with_data_dir(data_dir)
+    _kill(found.union(*map(_descendants, found)))
+
+
 def _descendants(process: psutil.Process) -> list[psutil.Process]:
     try:
         return process.children(recursive=True)

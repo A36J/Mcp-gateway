@@ -95,6 +95,20 @@ def turn(gateway, home):
     return partial(run_turn, gateway_url=gateway.url, key=gateway.key, home=home, session=session)
 
 
+def test_conversation_goes_on_after_the_gateway_was_offline(gateway, turn):
+    assert "DONE" in turn("hello").output
+
+    gateway.go_offline()
+    offline = turn("hello")
+    gateway.go_online()
+    online = turn("hello")
+
+    assert "Can't reach the gateway at" in offline.output
+    assert offline.seconds < 60
+    assert online.exit_code == 0, online.output  # With the same key.
+    assert "DONE" in online.output
+
+
 def last_conversation(upstream) -> str:
     requests = [r for r in upstream.requests if r.path == "/anthropic/v1/messages"]
     return str(requests[-1].body["messages"])

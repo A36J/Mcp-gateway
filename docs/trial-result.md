@@ -11,6 +11,12 @@ GitHub cost: $0. The runs use standard runners in a public repository, which are
 | [51731867666](https://github.com/A36J/mcp-gateway/actions/runs/51731867666) | Windows Server 2025 | Omnigent and Pi as published, 3 tests | 1 passed, 2 failed: the gateway tools were missing and **the shell rule wasn't enforced** |
 | [51731919568](https://github.com/A36J/mcp-gateway/actions/runs/51731919568) | Windows Server 2025 | With our launcher and patches | 43 passed, 8 skipped, 1 known problem. Run twice with the same result |
 | [51731871053](https://github.com/A36J/mcp-gateway/actions/runs/51731871053) | macOS 15 | With our launcher and patches | 44 passed, 7 skipped, 1 known problem |
+| [51755521341](https://github.com/A36J/mcp-gateway/actions/runs/51755521341) | Windows Server 2025 | With the connector and the recovery after a blocked prompt, commit 3170b5b | 223 passed, 17 skipped |
+| [51755520869](https://github.com/A36J/mcp-gateway/actions/runs/51755520869) | macOS 15 | The same | 224 passed, 16 skipped |
+
+The table below is about 3170b5b on Windows and macOS. Two later changes have been run on Linux only: recovery when
+the model's *answer* holds the blocked text, and `python -m trial.by_hand pi` with the connector. The real gateway was
+tested on Linux only, built from its commit ea99fa3.
 
 | Check | Linux | Windows | macOS |
 |---|---|---|---|
@@ -19,19 +25,21 @@ GitHub cost: $0. The runs use standard runners in a public repository, which are
 | Editing a file | Passed | Passed | Passed |
 | The shell rule blocks a command | Passed | Passed | Passed |
 | A refused prompt shows the gateway's message | Passed | Passed | Passed |
-| The next prompt after a blocked one works, also after Pi restarts | Passed | Not run yet | Not run yet |
+| The next prompt after a blocked one works, also after Pi restarts | Passed | Passed | Passed |
 | Home folder with a space and an accent | Passed | Passed | Passed |
 | A refused key isn't replaced by another one | Passed | Passed | Passed |
 | A failing MCP tool leaves the session usable | Passed | Passed | Passed |
-| Offline gateway: clear error within 60 seconds | Passed, with the connector | Failed before the connector, not run since | Failed before the connector, not run since |
-| The agent never holds the gateway key | Passed, with the connector | Not run yet | Not run yet |
+| Offline gateway: clear error within 60 seconds | Passed | Passed | Passed |
+| The agent never holds the gateway key | Passed | Passed | Passed |
 | A key that has died is renewed during a turn (real gateway) | Passed | Not run: no gateway program there | Not run: no gateway program there |
-| The system's credential store keeps the key | Not run: this computer has none, and the error says so | Not run yet | Not run yet |
+| The system's credential store keeps the key | Not run: this computer has none, and the error says so | Passed | Passed |
 | Pi starts without Git Bash | Windows only | Passed | Windows only |
 | Pi's launcher passes arguments unchanged | Passed | Passed | Passed |
 | The session ID is on every request | Passed | Passed | Passed |
 | An overdue turn leaves no process behind | Passed | Passed | Passed |
 | Real gateway: log, session, guardrail, MCP tools, subscription key | Passed | Not run: no gateway program there | Not run: no gateway program there |
+| Real gateway goes offline and comes back during a conversation | Passed | Not run: no gateway program there | Not run: no gateway program there |
+| Hand-run Pi (`by_hand pi`) leaves nothing running, also when it is killed | Passed | Not run yet | Not run yet |
 | Checklist: Claude Code with a real subscription, in WSL | Not applicable | Not run yet | Not applicable |
 | Checklist: 30 minutes of real work with Pi | Not applicable | Not run yet | Not applicable |
 
@@ -40,7 +48,8 @@ GitHub cost: $0. The runs use standard runners in a public repository, which are
 What remains untested:
 
 - Omnigent's desktop and chat screens on Windows and macOS, and Windows 11 itself: the runner is Windows Server 2025.
-- On Windows, stopping the hand-run gateway cleanly when its window closes. Those two tests need Linux or macOS.
+- On Windows, stopping the hand-run gateway cleanly when its window closes, and closing Pi's window. Those tests
+  need Linux or macOS. Another test kills the program that opened Pi, which is close to a closed window.
 - Pi with a real model, and Claude Code with a real subscription.
 - The real gateway with Pi on Windows or macOS. The GitHub workflow has no gateway program
   and skips those tests. The checklist covers it on Windows; nothing covers it on macOS.
@@ -59,20 +68,30 @@ What remains untested:
 
 ## To handle before a product uses this
 
+- A conversation that is continued needs the connector at the address and with the token it had when the
+  conversation started. Omnigent keeps both with the conversation. With new ones the chat works, but the gateway's tools are
+  missing, and only a line in a log says so. `Connector` takes a fixed `port` and `token` for this;
+  `by_hand` and the tests don't use them. Checked by hand on Linux, both ways.
 - With more than 8 active sessions, a tool that asks the person a question can lose its
   connection before they answer.
 - The app must supply the person's sign-in (`identity_token` of `connector/keys.py`). Until
-  then the trial's turns are given a key that isn't renewed.
+  then `by_hand` and most tests use a key that isn't renewed.
 - The app must also give `StoredKey` a stable ID of the person (`person`, the token's issuer and
   subject). People who share a computer account then each have their own stored key.
-- The connector ignores proxy settings. A company whose gateway can only be reached through
-  a proxy can't use it yet.
+- The connector doesn't support web proxies: it ignores proxy settings. A company whose gateway can only be
+  reached through a proxy can't use it yet.
+- The connector passes on only the request headers in its list (`FORWARDED` in `connector/server.py`). A gateway
+  can be set up to read others, for example for webhooks or for MCP servers. Those are dropped until they are added there.
+- When the gateway itself answers 429, 500, 502, 503 or 504, Pi tries again for minutes before the person sees an
+  error. Measured on Linux with a stand-in: 8 requests in about 3 minutes for 429 and for 500; 503 and 504 hadn't ended when the
+  turn was stopped after 280 seconds. 501 fails at once. Pi's code also repeats 520, 524 and 525.
+- If the installation's ID can't be written to `~/.gateway-client/installation` and the credential store can't
+  save the key either, each start adds a key at the gateway, until the person has the most keys allowed.
 - The connector trusts the usual public certificates and those named by `SSL_CERT_FILE`, not
   the ones added to the computer's own store. The error says so if a gateway's isn't trusted.
-- Programs that the agent starts can use the gateway through the connector's token while the
-  session runs. The agent isn't given the key, and the key isn't in its environment. But with
-  `StoredKey` the key is in the computer's credential store, and a program that runs as the same
-  user can generally fetch it from there. Closing that needs the agent to be isolated, in a
+- A program that runs as the same user can generally fetch the key from the computer's credential store,
+  where `StoredKey` keeps it. That includes programs that the agent starts, although the agent isn't given the key.
+  They can also use the gateway through the connector's token while the session runs. Closing that needs the agent to be isolated, in a
   sandbox or under a separate account.
 - A Databricks address typed in as an ordinary gateway also gets the session header.
 
@@ -83,7 +102,7 @@ tested, if at all.
 
 ## An offline gateway took over 3 minutes and gave no clear error
 
-Seen on Linux, Windows and macOS. The fix has been run on Linux only.
+Seen on Linux, Windows and macOS. The fix passes on all three.
 
 Expected: with nothing listening at the gateway address, the turn ends with a
 clear error within 60 seconds.
@@ -117,8 +136,8 @@ Tests: `trial/tests/test_failures.py::test_gateway_offline` and `connector/tests
 
 Omnigent and Pi had the key in their environment, and so did every program they started. Now
 only the connector has it. Omnigent and Pi get the connector's address and a random token that
-works nowhere else and ends with the session. `python -m trial.by_hand pi` doesn't use the
-connector yet, so there Pi still holds the key.
+works nowhere else and ends with the session. `python -m trial.by_hand pi` does the same with the key
+that the person pastes. That key stays in the environment of the window it was pasted in.
 
 Test: `trial/tests/test_pi_gateway.py::test_agent_never_holds_the_key` looks for the key in what
 a shell command of the agent prints, in the environment and arguments of every process of the
@@ -209,8 +228,7 @@ recognises the naming of Claude Code, Gemini CLI, Qwen Code, Codex and OpenCode
 
 This one has a fix here: the connector adds `x-bf-mcp-include-clients: none` to model
 requests, and the gateway then adds no tools. It must not be sent to `/mcp`, where it
-empties the tool list. `python -m trial.by_hand pi` doesn't use the connector yet, so
-there the model still sees both.
+empties the tool list.
 
 Tests: `trial/tests/test_real_gateway.py::test_each_mcp_tool_offered_once` and, for
 `/mcp`, `trial/tests/test_pi_gateway.py::test_only_model_requests_turn_off_the_gateways_own_tools`.
@@ -228,7 +246,8 @@ this trial didn't.
 
 ## After a refused prompt, every later prompt in the same Pi conversation is refused
 
-Seen on Linux by hand with the real gateway. The fix has been run on Linux only.
+Seen on Linux by hand with the real gateway. The fix passes on Linux, Windows and macOS, except that
+leaving out the model's last answer, which was added later, has been run on Linux only.
 
 Expected: the gateway refuses the prompt that breaks a rule, and the next prompt works.
 

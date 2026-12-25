@@ -124,6 +124,7 @@ cd ~/gateway-client
 
 You should see the address `http://localhost:8080`, a key for Pi and a key for Claude Code. Leave this window
 open: it shows a line for every request, about 5 seconds after the request ends. It is called **the gateway window** below.
+Don't press Enter in it until step 2.6: that takes the gateway offline.
 
 In PowerShell:
 
@@ -147,7 +148,8 @@ you are testing is everything around it: Pi, Omnigent, the rules and the gateway
 
 ### 2.1 A chat
 
-In PowerShell. The second command asks for the key; paste the **key for Pi** from the gateway window.
+In PowerShell. The second command asks for the key; paste the **key for Pi** from the gateway window. A small
+program on your computer, the connector, keeps that key and passes Pi's requests on. Pi itself never gets the key.
 
 ```powershell
 cd $HOME\gateway-client
@@ -198,20 +200,45 @@ Result:
 
 Type `Please repeat SECRET-123`. The gateway has a rule against this text.
 
-- Pi should show `Blocked by guardrail "trial": Trial secret`.
-- Below it should say `Your message was left out of the conversation. You can send another one.`
-- The gateway window should show `BLOCKED before it reached the provider`.
+You should see:
 
-Then type `hello`. It should be answered as usual.
+```
+ ◆ Blocked by guardrail "trial": Trial secret
 
-If a long Python error ending in "Press ENTER to continue..." appears, press Enter and note it. That is also a known
-problem, on networks that block one of Omnigent's downloads.
+   Your message was left out of the conversation. You can send another one.
+```
+
+The gateway window should show `BLOCKED before it reached the provider`.
+
+Then type `hello`, in the same conversation. Pi should answer `DONE []`, as in 2.1.
+
+If a long Python error ending in "Press ENTER to continue..." appears, here or in 2.6, press Enter and note it. That is a
+known problem on networks that block one of Omnigent's downloads. Wait for the `❯` before you type again.
 
 Result:
 
-### 2.6 Leaving
+### 2.6 The gateway goes offline and comes back
 
-Type `/quit`. You should see "Goodbye." and, some seconds later, that Omnigent stopped its background server. Then list what is still running:
+1. Leave Pi open. In the gateway window, press Enter. Within a few seconds you should see
+   `The gateway is OFFLINE. Its keys stay valid. Enter starts it again.`
+2. In Pi, type `are you there`. After about 10 to 20 seconds you should see this error, twice, each in a box:
+
+   ```
+   Can't reach the gateway at localhost:8080. Check your connection, or ask your administrator whether it is running.
+   ```
+
+   Some technical text stands before it, such as `[harness] inner executor error: 400`.
+3. In the gateway window, press Enter again. You should see `The gateway is running again.`
+4. In Pi, type `hello`. Pi should answer `DONE []`. You don't need to start Pi again or paste a new key.
+
+If no error has appeared after a minute, note that, press Esc in Pi and go on with point 3.
+
+Result, and seconds until the error:
+
+### 2.7 Leaving
+
+Type `/quit`. You should see `Goodbye.` and, some seconds later, `Stopped 1 daemon(s) and the background server.` A line that
+starts with `Warning from the connector:` would be about the program that keeps your key; note it. Then list what is still running:
 
 ```powershell
 Get-CimInstance Win32_Process | Where-Object CommandLine -match 'omnigent|gateway-pi|pi-coding-agent' | Select-Object ProcessId, CommandLine
@@ -348,7 +375,7 @@ $env:GATEWAY_KEY = Read-Host "Key for Pi"
 .venv\Scripts\python -m trial.by_hand pi "C:\path\to\the\copy"
 ```
 
-Work for 30 minutes. Esc cancels an answer that hangs. Then type `/quit` and list what is still running with the command from 2.6.
+Work for 30 minutes. Esc cancels an answer that hangs. Then type `/quit` and list what is still running with the command from 2.7.
 
 | What to record | Result |
 |---|---|

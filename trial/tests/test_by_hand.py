@@ -1,14 +1,20 @@
-"""What ``by_hand`` does around the gateway. Needs no gateway program."""
+"""What ``by_hand`` does around the gateway and Pi. Needs neither program."""
 
+import json
 import os
 import signal
 import subprocess
 import sys
+import threading
+import time
 
 import httpx
+import psutil
 import pytest
 
 from trial import by_hand
+from trial.runner import REPO
+from trial.tests.conftest import KEY
 
 # run_gateway with a stand-in that keeps the provider key on disk, as the gateway does,
 # and whose clean-up takes long enough for a second signal to arrive during it.
@@ -28,6 +34,10 @@ class Gateway:
         time.sleep(1)
     def create_key(self, kind):
         return "key"
+    def go_offline(self):
+        print("offline", flush=True)
+    def go_online(self):
+        print("online", flush=True)
     def log_entries(self):
         print("running", flush=True)
         return []
@@ -61,6 +71,36 @@ def test_signal_removes_the_provider_key(name, tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows can't send these signals")
+def test_enter_takes_the_gateway_offline_and_back(tmp_path):
+    process = subprocess.Popen(
+        [sys.executable, "-c", GATEWAY_WITH_KEY],
+        env=os.environ | {"TMPDIR": str(tmp_path)},
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    with process:
+        try:
+            for shown in ("offline", "online", "offline"):
+                process.stdin.write("\n")
+                process.stdin.flush()
+                wait_for_line(process, shown)
+                wait_for_text(process, "OFFLINE" if shown == "offline" else "running again")
+            # Ctrl+C while it is offline, with a thread still waiting for Enter.
+            process.send_signal(signal.SIGINT)
+            wait_for_line(process, "stopping")
+            assert process.wait(timeout=20) == 0
+        finally:
+            process.kill()
+
+    assert list(tmp_path.iterdir()) == []
+
+
+def wait_for_text(process, text):
+    assert any(text in line for line in process.stdout), f"ended without printing {text!r}"
+
+
 def wait_for_line(process, text):
     for line in process.stdout:
         if line.strip() == text:
@@ -89,8 +129,172 @@ def test_failed_log_request_does_not_end_the_session(monkeypatch, capsys):
 
     monkeypatch.setattr(by_hand.time, "sleep", lambda seconds: None)
     with pytest.raises(KeyboardInterrupt):
-        by_hand.print_log(Gateway(), practice=True)
+        by_hand.print_log(Gateway(), practice=True, enter=threading.Event())
 
     failure, request = capsys.readouterr().out.splitlines()
     assert "too slow" in failure
     assert request.endswith("success, practice model")
+
+
+# ``run_pi`` with Python in place of Omnigent: ``omnigent run`` runs the file "run" in the
+# person's folder, and ``omnigent stop`` the file "stop".
+PI = """
+import sys
+from pathlib import Path
+from trial import by_hand
+
+by_hand.GATEWAY_URL = sys.argv[1]
+by_hand.find_program = lambda name, folder: sys.executable
+by_hand.run_pi(Path(sys.argv[2]))
+"""
+# It leaves a program in the background, and stopping doesn't end that.
+OMNIGENT_RUN = """
+import json, os, subprocess, sys, time, urllib.request
+from pathlib import Path
+
+request = urllib.request.Request(
+    os.environ["GATEWAY_URL"] + "/health",
+    headers={"Authorization": "Bearer " + os.environ["GATEWAY_TOKEN"]},
+)
+with urllib.request.urlopen(request) as answer:
+    status = answer.status
+apart = {"creationflags": 0x200} if os.name == "nt" else {"start_new_session": True}
+left = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"], **apart)
+config = Path(os.environ["OMNIGENT_CONFIG_HOME"], "config.yaml").read_text()
+seen = {"env": dict(os.environ), "config": config, "status": status}
+seen["pids"] = [os.getpid(), left.pid]
+Path("seen.tmp").write_text(json.dumps(seen))
+os.replace("seen.tmp", "seen.json")
+while not Path("quit").exists():
+    time.sleep(0.05)
+"""
+
+
+class OpenPi:
+    def __init__(self, gateway, folder):
+        self.folder = folder / "work"
+        self.folder.mkdir()
+        (self.folder / "run").write_text(OMNIGENT_RUN)
+        (self.folder / "stop").write_text("print('omnigent stop')")
+        temporary = folder / "temporary"
+        temporary.mkdir()
+        names = ("TMPDIR", "TEMP", "TMP")
+        self.process = subprocess.Popen(
+            [sys.executable, "-c", PI, gateway.url, str(self.folder)],
+            cwd=REPO,
+            env=os.environ | dict.fromkeys(names, str(temporary)) | {"GATEWAY_KEY": KEY},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        seen = self.folder / "seen.json"
+        wait_until(lambda: seen.exists() or self.process.poll() is not None)
+        assert seen.exists(), self.process.communicate()[0]
+        self.seen = json.loads(seen.read_text())
+        self.started = [psutil.Process(pid) for pid in self.seen["pids"]]
+        # The helper too.
+        self.started += psutil.Process(self.process.pid).children(recursive=True)
+
+    def quit(self):
+        (self.folder / "quit").touch()
+
+    def nothing_is_left(self):
+        return not any(map(is_alive, self.started))
+
+
+def is_alive(process):
+    try:
+        return process.status() != psutil.STATUS_ZOMBIE  # That one has ended.
+    except psutil.NoSuchProcess:
+        return False
+
+
+def wait_until(condition, seconds=30):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, "it didn't happen in time"
+        time.sleep(0.05)
+
+
+@pytest.fixture
+def pi(gateway, tmp_path):
+    opened = OpenPi(gateway, tmp_path)
+    try:
+        yield opened
+    finally:
+        for process in opened.started:
+            if is_alive(process):
+                process.kill()
+        opened.process.kill()
+        opened.process.communicate()
+
+
+def test_pi_gets_the_connector_and_not_the_key(pi, gateway):
+    pi.quit()
+    output, _ = pi.process.communicate(timeout=30)
+
+    assert pi.process.returncode == 0, output
+    assert pi.seen["status"] == 200
+    assert gateway.requests[-1].headers["authorization"] == f"Bearer {KEY}"
+    assert KEY not in json.dumps(pi.seen)
+    assert pi.seen["env"]["GATEWAY_URL"] != gateway.url
+    assert f"{pi.seen['env']['GATEWAY_URL']}/anthropic" in pi.seen["config"]
+    assert KEY not in output
+    assert "Warning" not in output
+    # At once: the person looks for what is left right after leaving.
+    assert pi.nothing_is_left()
+
+
+def test_killing_the_program_leaves_nothing_running(pi):
+    # On Windows, closing the window ends it like this.
+    pi.process.kill()
+
+    wait_until(pi.nothing_is_left)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows can't send these signals")
+@pytest.mark.parametrize("name", ["SIGINT", "SIGTERM", "SIGHUP"])
+def test_a_signal_leaves_nothing_running(pi, name):
+    pi.process.send_signal(getattr(signal, name))
+    output, _ = pi.process.communicate(timeout=30)
+
+    assert pi.process.returncode == 0, output
+    assert "omnigent stop" in output
+    assert "Traceback" not in output
+    assert pi.nothing_is_left()
+
+
+def test_error_leaves_nothing_running(gateway, tmp_path, monkeypatch):
+    left = []
+
+    def run(command, env, **kwargs):
+        program = [sys.executable, "-c", "import time; time.sleep(300)"]
+        left.append(subprocess.Popen(program, env=env))
+        raise OSError("Omnigent can't be run")
+
+    monkeypatch.setattr(by_hand.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(by_hand, "exit_on_signals", lambda: None)
+    monkeypatch.setattr(by_hand.subprocess, "run", run)
+    monkeypatch.setenv("GATEWAY_KEY", KEY)
+
+    with pytest.raises(OSError, match="can't be run"):
+        by_hand.run_pi(tmp_path / "work")
+
+    assert left
+    assert all(process.wait(timeout=10) is not None for process in left)
+
+
+def test_connectors_warnings_are_shown_at_the_end(capsys):
+    with by_hand.warnings_at_the_end():
+        by_hand.logging.getLogger("connector.keys").warning("The key couldn't be %s", "saved")
+        by_hand.logging.getLogger("uvicorn.error").error("An answer was cut off")
+        try:
+            raise ValueError
+        except ValueError:
+            by_hand.logging.getLogger("uvicorn.error").exception("It crashed\n")
+        assert capsys.readouterr().err == ""
+
+    assert capsys.readouterr().err.splitlines() == [
+        "Warning from the connector: The key couldn't be saved",
+        "Warning from the connector: It crashed",
+    ]

@@ -4,27 +4,40 @@
     python -m trial.by_hand pi <folder>
 
 ``gateway`` runs the gateway on port 8080 with one person set up, prints their keys,
-and then prints a line for every request it logs. ``pi`` opens Pi in a folder.
+and then prints a line for every request it logs. Enter stops it and starts it again.
+``pi`` opens Pi in a folder. A connector holds the key, so Pi never gets it.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import getpass
+import logging
 import os
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 
 import httpx
 
+from connector.server import Connector, FixedKey
 from trial.mock_gateway import MockGateway
 from trial.real_gateway import RealGateway
-from trial.runner import AGENT_DIR, environment, find_program, write_provider_config
+from trial.runner import (
+    AGENT_DIR,
+    REPO,
+    environment,
+    find_program,
+    stop_session,
+    write_provider_config,
+)
 
 PORT = 8080
 GATEWAY_URL = f"http://localhost:{PORT}"
@@ -64,8 +77,9 @@ def run_gateway(program: Path, anthropic: bool) -> None:
         print(f"Key for Pi:          {gateway.key}")
         print(f"Key for Claude Code: {gateway.create_key('subscription')}")
         print("Each request appears below about 5 seconds after it ends. Ctrl+C stops the gateway.")
+        print("Enter takes it offline for a while, to see what Pi does then.")
         try:
-            print_log(gateway, practice=not anthropic)
+            print_log(gateway, practice=not anthropic, enter=enter_pressed())
         except KeyboardInterrupt:
             print("\nStopping the gateway.")
 
@@ -85,10 +99,38 @@ def exit_on_signals() -> None:
         signal.signal(number, leave)
 
 
-def print_log(gateway: RealGateway, practice: bool) -> None:
+def enter_pressed() -> threading.Event:
+    """An event that is set each time the person presses Enter."""
+    pressed = threading.Event()
+
+    def read() -> None:
+        # Not sys.stdin: Python can't end cleanly while a thread waits for that.
+        while os.read(0, 1024):
+            pressed.set()
+
+    threading.Thread(target=read, name="Enter key", daemon=True).start()
+    return pressed
+
+
+def stay_offline(gateway: RealGateway, enter: threading.Event) -> None:
+    """Take the gateway offline until Enter is pressed."""
+    print("Stopping the gateway for a while.", flush=True)
+    gateway.go_offline()
+    enter.clear()  # Also what was pressed until now, for example twice.
+    print("The gateway is OFFLINE. Its keys stay valid. Enter starts it again.", flush=True)
+    while not enter.wait(1):  # Without a limit, Ctrl+C would do nothing on Windows.
+        pass
+    gateway.go_online()
+    enter.clear()
+    print("The gateway is running again.", flush=True)
+
+
+def print_log(gateway: RealGateway, practice: bool, enter: threading.Event) -> None:
     printed = set()
     failing = False
     while True:
+        if enter.is_set():
+            stay_offline(gateway, enter)
         try:
             entries = gateway.log_entries()
         except (httpx.HTTPError, RuntimeError) as error:
@@ -126,7 +168,8 @@ def describe(entry: dict, practice: bool = False) -> str:
 
 
 def run_pi(folder: Path) -> None:
-    key = os.environ.get("GATEWAY_KEY")
+    # Taken out, so that no program started from here gets it.
+    key = os.environ.pop("GATEWAY_KEY", None)
     if not key:
         sys.exit("Set GATEWAY_KEY to the key for Pi first.")
     folder.mkdir(parents=True, exist_ok=True)
@@ -134,19 +177,73 @@ def run_pi(folder: Path) -> None:
     # and sessions are kept apart, from those of an Omnigent they already use.
     state = Path(tempfile.gettempdir()) / "gateway-trial-omnigent"
     (state / "config").mkdir(parents=True, exist_ok=True)
-    write_provider_config(state / "config" / "config.yaml", GATEWAY_URL)
-    env = environment(Path.home(), timeout=120) | {
-        "OMNIGENT_CONFIG_HOME": str(state / "config"),
-        "OMNIGENT_DATA_DIR": str(state / "data"),
-        "GATEWAY_URL": GATEWAY_URL,
-        "GATEWAY_TOKEN": key,
-    }
+    data = str(state / "data")
     omnigent = find_program("omnigent", Path(sys.executable).parent)
-    # After the session, stop what Omnigent keeps running in the background.
+    exit_on_signals()
+    with (
+        warnings_at_the_end(),
+        nothing_left_running(data),
+        Connector(GATEWAY_URL, FixedKey(key)) as connector,
+    ):
+        write_provider_config(state / "config" / "config.yaml", connector.url)
+        env = environment(Path.home(), timeout=120) | {
+            "OMNIGENT_CONFIG_HOME": str(state / "config"),
+            "OMNIGENT_DATA_DIR": data,
+            "GATEWAY_URL": connector.url,
+            "GATEWAY_TOKEN": connector.token,
+        }
+        # After the session, stop what Omnigent keeps running in the background.
+        try:
+            subprocess.run([omnigent, "run", str(AGENT_DIR)], cwd=folder, env=env)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            subprocess.run([omnigent, "stop"], cwd=folder, env=env)
+
+
+@contextlib.contextmanager
+def nothing_left_running(data: str) -> Iterator[None]:
+    """Stop what still runs with this Omnigent data folder, however this program ends."""
+    # An older background server would go on with the address and token of its own connector.
+    stop_session(data)
+    # A closed window must not end this helper too: Windows gives it a console of its own.
+    apart = (
+        {"creationflags": subprocess.CREATE_NO_WINDOW}
+        if os.name == "nt"
+        else {"start_new_session": True}
+    )
+    helper = subprocess.Popen(
+        [sys.executable, "-m", "trial.clean_up", data],
+        cwd=REPO,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        **apart,
+    )
+    with helper:  # Its end closes the helper's input and waits for it.
+        try:
+            yield
+        finally:
+            stop_session(data)
+
+
+@contextlib.contextmanager
+def warnings_at_the_end() -> Iterator[None]:
+    """Print what the connector warned about once Pi has closed: Pi draws over the screen."""
+    records: list[logging.LogRecord] = []
+    handler = logging.Handler(logging.WARNING)
+    handler.emit = records.append
+    logging.getLogger().addHandler(handler)
     try:
-        subprocess.run([omnigent, "run", str(AGENT_DIR)], cwd=folder, env=env)
+        yield
     finally:
-        subprocess.run([omnigent, "stop"], cwd=folder, env=env)
+        logging.getLogger().removeHandler(handler)
+        for record in records:
+            # The web server also reports each answer that the gateway cut off, which is
+            # normal when it goes offline. Of its reports, only a crash matters.
+            if not record.name.startswith("connector") and not record.exc_info:
+                continue
+            print(f"Warning from the connector: {record.getMessage().strip()}", file=sys.stderr)
 
 
 if __name__ == "__main__":
