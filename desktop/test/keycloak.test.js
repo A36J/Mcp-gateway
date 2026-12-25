@@ -113,4 +113,41 @@ describe("createKeycloak", () => {
     // The two of the central server are left: they are signed out separately.
     assert.equal(services.grants.size, 2);
   });
+
+  const signInAgain = (keycloak, differentAccount) =>
+    signIn({
+      serverUrl: services.serverUrl,
+      keycloak,
+      openExternal: browser(),
+      differentAccount,
+    });
+  const atKeycloak = () => [...services.grants.keys()].filter((token) => token.startsWith("x."));
+
+  it("ends the last sign-in when another takes its place", async () => {
+    const keycloak = await signedIn();
+    const old = store.saved.refreshToken;
+    await signInAgain(keycloak, true);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.ok(!services.grants.has(old));
+    assert.deepEqual(atKeycloak(), [store.saved.refreshToken]);
+  });
+
+  it("doesn't end the last sign-in if the new one shares its session", async () => {
+    const keycloak = await signedIn();
+    await signInAgain(keycloak, false);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.ok(services.grants.has(store.saved.refreshToken));
+    clock += 300_000;
+    assert.ok(await keycloak.accessToken());
+  });
+
+  it("puts no token in the address for the browser", async () => {
+    const keycloak = await signedIn();
+    const url = keycloak.logoutUrl({ redirectUri: "http://127.0.0.1:1/callback", state: "s" });
+    assert.deepEqual([...new URL(url).searchParams.keys()].sort(), [
+      "client_id",
+      "post_logout_redirect_uri",
+      "state",
+    ]);
+  });
 });

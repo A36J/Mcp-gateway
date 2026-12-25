@@ -5,6 +5,15 @@
 
 const { postForm, problem } = require("./http");
 
+/** The browser session that a sign-in belongs to. */
+function sessionOf({ refreshToken }) {
+  try {
+    return JSON.parse(Buffer.from(refreshToken.split(".")[1], "base64url")).sid;
+  } catch {
+    return undefined;
+  }
+}
+
 /** An access token with less left is renewed, as it could end on its way. */
 const SHORTEST_LEFT_MS = 30_000;
 
@@ -63,7 +72,7 @@ function createKeycloak({ issuer, clientId, store, now = Date.now }) {
       throw problem("sign_in_needed", "Keycloak ended the sign-in", { cause: error });
     }
     if (mine !== generation) {
-      await revoke(tokens);
+      await discard(tokens);
       throw problem("sign_in_needed", "signed out meanwhile");
     }
     save({ ...saved, ...tokens });
@@ -85,6 +94,16 @@ function createKeycloak({ issuer, clientId, store, now = Date.now }) {
     }
   }
 
+  /**
+   * Ends a sign-in that isn't kept. All sign-ins from one browser session share one offline
+   * session at Keycloak, so ending one of them would end the kept one too.
+   */
+  async function discard(tokens) {
+    const kept = known();
+    if (kept && sessionOf(kept) === sessionOf(tokens)) return true;
+    return revoke(tokens);
+  }
+
   return {
     authorizeUrl: ({ redirectUri, state, challenge }) =>
       `${endpoint("auth")}?${new URLSearchParams({
@@ -97,13 +116,15 @@ function createKeycloak({ issuer, clientId, store, now = Date.now }) {
         code_challenge_method: "S256",
       })}`,
 
-    /** Ends the browser's session. Without a token of it, Keycloak first asks the person. */
+    /**
+     * Ends the browser's session, after Keycloak has asked the person. A token as a hint
+     * would spare them the question, but would be in the browser's command line and history.
+     */
     logoutUrl: ({ redirectUri, state }) =>
       `${endpoint("logout")}?${new URLSearchParams({
         client_id: clientId,
         post_logout_redirect_uri: redirectUri,
         state,
-        ...(current?.idToken && { id_token_hint: current.idToken }),
       })}`,
 
     /** The tokens for a code, with whose they are. Nothing is kept until ``keep``. */
@@ -122,13 +143,16 @@ function createKeycloak({ issuer, clientId, store, now = Date.now }) {
       return { ...tokens, email: claims.email ?? "", person: `${claims.iss} ${claims.sub}` };
     },
 
+    /** Takes the place of the last sign-in, and ends that. */
     keep(tokens) {
+      const last = known();
       generation += 1;
       renewal = null;
       save(tokens);
+      if (last?.refreshToken) void discard(last);
     },
 
-    revoke,
+    discard,
 
     /** Who is signed in: ``{ email, person }``, or null. */
     who() {

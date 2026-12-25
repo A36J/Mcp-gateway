@@ -71,7 +71,7 @@ async function signIn({
       url: (request) => keycloak.authorizeUrl(request),
       finish: async (answer) => {
         const tokens = await keycloak.exchange(answer);
-        await undoLater(() => keycloak.revoke(tokens));
+        await undoLater(() => keycloak.discard(tokens));
         const names = [result.window.userId, result.host.userId, tokens.email];
         if (new Set(names.map((name) => name.toLowerCase())).size > 1) {
           throw problem("different_people", "the sign-ins are for different people");

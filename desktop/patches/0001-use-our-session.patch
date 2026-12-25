@@ -1,5 +1,5 @@
 diff --git a/web/electron/src/main.js b/web/electron/src/main.js
-index db14fe8..a9109f4 100644
+index db14fe8..2e09773 100644
 --- a/web/electron/src/main.js
 +++ b/web/electron/src/main.js
 @@ -149,7 +149,7 @@ const {
@@ -37,19 +37,19 @@ index db14fe8..a9109f4 100644
      // Resolve the CLI path once at startup so the first status/control call is
      // instant (primes the in-memory cache in resolvedCliPath); also lets the
      // setup page / Local CLI settings pre-fill the resolved path immediately.
-@@ -7641,6 +7653,7 @@ if (!gotLock) {
+@@ -7639,6 +7651,7 @@ if (!gotLock) {
+     // SIGKILL'd within 4s and `omnigent server stop` has its own exec timeout.
+     (async () => {
        const cliPath = resolvedCliPath();
++      await require("./gateway/shell").stop();
        // Mac Chrome exits with its pipe anyway; Browser.close first lets it flush the profile.
        await Promise.all([serverManager.shutdown(cliPath), macChromeHost?.quitAll()]);
-+      await require("./gateway/shell").stop();
      })()
-       .catch(() => {})
-       .finally(() => {
 diff --git a/web/electron/src/omnigent_cli.js b/web/electron/src/omnigent_cli.js
-index d8d21f1..5c0fb5c 100644
+index d8d21f1..a6c64cb 100644
 --- a/web/electron/src/omnigent_cli.js
 +++ b/web/electron/src/omnigent_cli.js
-@@ -133,7 +133,8 @@ function localConfigDir() {
+@@ -133,12 +133,10 @@ function localConfigDir() {
   * @returns {string}
   */
  function stateDir() {
@@ -58,7 +58,23 @@ index d8d21f1..5c0fb5c 100644
 +  return localDataDir();
  }
  
- /** Memoized machine host id (stable once generated; never cache a null). */
+-/** Memoized machine host id (stable once generated; never cache a null). */
+-let cachedHostId = null;
+-
+ /**
+  * This machine's Omnigent host id (bare 32-char hex, e.g. "ab12…"), read from
+  * the machine identity in `config.yaml` (`host: host_id:`, written by
+@@ -156,9 +154,7 @@ let cachedHostId = null;
+  * @returns {string | null}
+  */
+ function localHostId() {
+-  if (cachedHostId) return cachedHostId;
+-  cachedHostId = readLocalHostId();
+-  return cachedHostId;
++  return readLocalHostId(); // Not kept: each person has their own.
+ }
+ 
+ /** Read the current machine identity without retaining a stale config value. */
 diff --git a/web/electron/src/preload.js b/web/electron/src/preload.js
 index 6f53a71..b576cc4 100644
 --- a/web/electron/src/preload.js

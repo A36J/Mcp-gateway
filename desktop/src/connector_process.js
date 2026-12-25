@@ -16,9 +16,9 @@ const LONGEST_PAUSE_MS = 30_000;
  *   command: string[],
  *   gatewayUrl: string,
  *   name: string,
- *   identityToken: () => Promise<string>,
+ *   identityToken: (person: string) => Promise<string>,
  *   address: { load(): object | null, save(value: object): void },
- *   onAddress: (address: { url: string, token: string }) => void,
+ *   onAddress: (address: { url: string, token: string, person: string }) => void,
  *   pauseMs?: number,
  * }} options ``name`` tells this computer apart in the gateway's list of keys. ``address``
  *   keeps the port and token, so that agents that outlive a connector find the next one.
@@ -62,7 +62,7 @@ function createConnectorProcess({
     const startedAt = Date.now();
     mine.ready = expect(mine, "ready", START_MS).then(({ url, token }) => {
       address.save({ port: Number(new URL(url).port), token });
-      onAddress({ url, token });
+      onAddress({ url, token, person });
     });
     mine.ready.catch(() => {});
     readline.createInterface({ input: child.stdout }).on("line", (line) => heard(mine, line));
@@ -91,7 +91,7 @@ function createConnectorProcess({
       return;
     }
     if (message.event === "identity_token") {
-      identityToken().then(
+      identityToken(mine.person).then(
         (token) => mine.send({ id: message.id, token }),
         (error) =>
           mine.send({ id: message.id, ...(error.code === "sign_in_needed" && { sign_in_needed: true }) }),

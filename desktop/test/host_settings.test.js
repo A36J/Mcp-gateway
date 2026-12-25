@@ -6,7 +6,8 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
-const { prepareEnvironment, writeProvider } = require("../src/host_settings");
+const { prepareEnvironment, useFolder, writeProvider } = require("../src/host_settings");
+const { allFolders, folderOf, mayHaveHost } = require("../src/people");
 const { createSecureStore } = require("../src/secure_store");
 
 let folder;
@@ -24,25 +25,58 @@ describe("the settings for the host", () => {
       GATEWAY_TOKEN: "old",
       no_proxy: "corp.test",
     };
-    prepareEnvironment(env, { folder, piLauncher: "/pi", piEntry: "/entry" });
+    prepareEnvironment(env, { piLauncher: "/pi", piEntry: "/entry" });
     assert.equal(env.PATH, "/bin");
     assert.equal(env.ANTHROPIC_API_KEY, undefined);
     assert.equal(env.GATEWAY_TOKEN, undefined);
+    assert.equal(env.OMNIGENT_DATA_DIR, undefined);
+    useFolder(env, folder);
     assert.equal(env.OMNIGENT_DATA_DIR, path.join(folder, "data"));
+    assert.equal(env.OMNIGENT_CONFIG_HOME, path.join(folder, "config"));
     assert.equal(env.NO_PROXY, "corp.test,127.0.0.1");
   });
 
-  it("writes the provider, and later changes only its address", () => {
+  it("writes the provider, and later keeps what Omnigent has added", () => {
     const file = path.join(folder, "config", "config.yaml");
-    writeProvider(folder, "http://127.0.0.1:4000", "model");
-    const { gateway } = JSON.parse(fs.readFileSync(file, "utf8")).providers;
-    assert.equal(gateway.anthropic.base_url, "http://127.0.0.1:4000/anthropic");
-    assert.equal(gateway.anthropic.models.default, "model");
+    const read = () => JSON.parse(fs.readFileSync(file, "utf8"));
+    writeProvider(folder, "http://127.0.0.1:4000", "model", JSON.parse);
+    fs.writeFileSync(file, JSON.stringify({ ...read(), host: { host_id: "abc" } }));
+    writeProvider(folder, "http://127.0.0.1:4001", "newer", JSON.parse);
+    assert.deepEqual(read().host, { host_id: "abc" });
+    const { anthropic } = read().providers.gateway;
+    assert.equal(anthropic.base_url, "http://127.0.0.1:4001/anthropic");
+    assert.equal(anthropic.models.default, "newer");
+  });
 
-    const own = "host:\n  host_id: abc\nx:\n  base_url: http://127.0.0.1:4000/anthropic\n";
-    fs.writeFileSync(file, own); // As Omnigent rewrites it.
-    writeProvider(folder, "http://127.0.0.1:4001", "model");
-    assert.equal(fs.readFileSync(file, "utf8"), own.replace("4000", "4001"));
+  it("replaces unreadable settings", () => {
+    fs.mkdirSync(path.join(folder, "config"));
+    fs.writeFileSync(path.join(folder, "config", "config.yaml"), "{damaged");
+    writeProvider(folder, "http://127.0.0.1:4000", "model", JSON.parse);
+    assert.match(fs.readFileSync(path.join(folder, "config", "config.yaml"), "utf8"), /4000/);
+  });
+});
+
+describe("the people on one computer account", () => {
+  it("each have a folder, whose name doesn't tell who they are", () => {
+    assert.deepEqual(allFolders(folder), []);
+    const alice = folderOf(folder, "issuer alice");
+    assert.notEqual(alice, folderOf(folder, "issuer bob"));
+    assert.ok(!path.basename(alice).includes("alice"));
+    fs.mkdirSync(alice, { recursive: true });
+    assert.deepEqual(allFolders(folder), [alice]);
+  });
+
+  it("may have a host that outlived the app", () => {
+    const daemons = path.join(folder, "data", "daemons");
+    assert.equal(mayHaveHost(folder), false);
+    fs.mkdirSync(daemons, { recursive: true });
+    const record = path.join(daemons, "a.json");
+    fs.writeFileSync(record, "damaged");
+    assert.equal(mayHaveHost(folder), false);
+    fs.writeFileSync(record, JSON.stringify({ pid: 2 ** 30 }));
+    assert.equal(mayHaveHost(folder), false);
+    fs.writeFileSync(record, JSON.stringify({ pid: process.pid }));
+    assert.equal(mayHaveHost(folder), true);
   });
 });
 

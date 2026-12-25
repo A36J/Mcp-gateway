@@ -18,7 +18,7 @@ const TEXTS = {
 };
 const ACTIONS = {
   signed_out: ["sign_in"],
-  signing_in: ["cancel"],
+  signing_in: ["open_browser", "cancel"],
   starting: [],
   no_access: ["try_again", "different_account"],
   sign_in_again: ["sign_in", "different_account"],
@@ -37,6 +37,8 @@ const SIGN_IN_FAILURES = {
 const NOT_STARTED = "A part of the app didn't start. Try again, or restart the app.";
 const LEFT_SIGNED_IN =
   "The sign-in couldn't be ended at the server. It ends by itself, or your administrator can end it.";
+const LEFT_HERE =
+  "Something of the sign-in is still on this computer. Restart the app and sign out again.";
 
 /**
  * @param {{
@@ -46,8 +48,8 @@ const LEFT_SIGNED_IN =
  *   windowGrant: { load(): object | null, save(value: object): void, remove(): void },
  *   connector: ReturnType<import("./connector_process").createConnectorProcess>,
  *   host: {
- *     start(): Promise<void>, stop(): Promise<void>, isRunning(): boolean,
- *     saveSignIn(host: object): void, takeSignIn(): string | null,
+ *     start(person: string): Promise<void>, stop(): Promise<void>, isRunning(): boolean,
+ *     saveSignIn(person: string, host: object): void, takeSignIns(): string[],
  *   },
  *   forgetWindow: () => Promise<void>,
  *   serverIsReachable: () => Promise<boolean>,
@@ -69,6 +71,7 @@ function createAppSession({
 }) {
   let state;
   let canceling = null;
+  let beforeSignIn = null; // The state to go back to, and which account was asked for.
   let retry = null;
   let opening = null; // The start under way.
   let lastPerson = keycloak.who()?.person; // Also after their sign-in has ended.
@@ -97,8 +100,9 @@ function createAppSession({
       return;
     }
     enter("starting");
+    const { person } = keycloak.who();
     try {
-      await connector.start(keycloak.who().person);
+      await connector.start(person);
       const { message, offline } = await connector.check();
       if (isOver()) return;
       if (!keycloak.who()) {
@@ -110,13 +114,18 @@ function createAppSession({
         enter("no_access", message);
         return;
       }
-      if (!(await serverIsReachable())) {
-        if (isOver()) return;
+      const isReachable = await serverIsReachable();
+      if (isOver()) return;
+      if (!isReachable) {
         enter("server_offline");
         retry = setTimeout(open, retryMs);
         return;
       }
-      await host.start();
+      await host.start(person);
+      if (isOver()) {
+        await host.stop();
+        return;
+      }
     } catch (error) {
       if (isOver()) return;
       console.error("[gateway] The start failed:", error.message);
@@ -129,7 +138,9 @@ function createAppSession({
   async function signInNow({ differentAccount = false } = {}) {
     canceling?.abort();
     const mine = (canceling = new AbortController());
-    const before = state;
+    if (state.name !== "signing_in") beforeSignIn = { state };
+    beforeSignIn.differentAccount = differentAccount;
+    const before = beforeSignIn.state;
     run += 1;
     enter("signing_in");
     let result;
@@ -146,7 +157,17 @@ function createAppSession({
       return;
     }
     canceling = null;
+    try {
+      await useSignIn(result);
+    } catch (error) {
+      console.error("[gateway] The sign-in couldn't be used:", error.message);
+      enter("no_access", NOT_STARTED);
+      return;
+    }
+    await open();
+  }
 
+  async function useSignIn(result) {
     const oldGrant = windowGrant.load()?.refreshToken;
     windowGrant.save({ refreshToken: result.window.refreshToken });
     if (oldGrant) void revokeAtServer(oldGrant);
@@ -154,17 +175,26 @@ function createAppSession({
     const samePerson = lastPerson === result.person;
     lastPerson = result.person;
     if (!samePerson) await forgetWindow();
+    await opening; // It may have a host under way.
     if (samePerson && host.isRunning()) {
       // Its agents may be at work, and its own sign-in still holds.
       void revokeAtServer(result.host.refreshToken);
     } else {
       await host.stop();
-      const oldHost = host.takeSignIn();
-      if (oldHost) void revokeAtServer(oldHost);
-      host.saveSignIn(result.host);
+      for (const oldHost of host.takeSignIns()) void revokeAtServer(oldHost);
+      host.saveSignIn(result.person, result.host);
     }
-    await opening;
-    await open();
+  }
+
+  /** Signing out goes on when a part of it fails. Returns whether ``step`` worked. */
+  async function attempt(step) {
+    try {
+      await step();
+      return true;
+    } catch (error) {
+      console.error("[gateway] A part of stopping failed:", error.message);
+      return false;
+    }
   }
 
   async function signOut() {
@@ -173,12 +203,16 @@ function createAppSession({
     run += 1;
     // Forgotten first: signing out here holds even if everything else is offline.
     const windowToken = windowGrant.load()?.refreshToken;
-    windowGrant.remove();
+    const done = [await attempt(() => windowGrant.remove())];
     lastPerson = null;
     enter("signing_out");
-    await forgetWindow();
-    await host.stop();
-    const hostToken = host.takeSignIn();
+    done.push(await attempt(forgetWindow), await attempt(host.stop));
+    let hostTokens = [];
+    done.push(
+      await attempt(() => {
+        hostTokens = host.takeSignIns();
+      }),
+    );
     // The gateway only deletes the key for somebody who is signed in, so before Keycloak.
     let keyWarning;
     try {
@@ -190,10 +224,14 @@ function createAppSession({
     }
     const ended = await Promise.all([
       windowToken ? revokeAtServer(windowToken) : true,
-      hostToken ? revokeAtServer(hostToken) : true,
-      keycloak.signOut(),
+      ...hostTokens.map(revokeAtServer),
+      keycloak.signOut().catch(() => false),
     ]);
-    const warnings = [keyWarning, ended.every(Boolean) ? null : LEFT_SIGNED_IN].filter(Boolean);
+    const warnings = [
+      keyWarning,
+      ended.every(Boolean) ? null : LEFT_SIGNED_IN,
+      done.every(Boolean) ? null : LEFT_HERE,
+    ].filter(Boolean);
     enter("signed_out", ["You're signed out.", ...warnings].join(" "));
   }
 
@@ -208,13 +246,19 @@ function createAppSession({
       if (!state.actions.includes(action)) return;
       if (action === "sign_in") await signInNow();
       if (action === "different_account") await signInNow({ differentAccount: true });
+      if (action === "open_browser") await signInNow(beforeSignIn);
       if (action === "cancel") canceling?.abort();
       if (action === "try_again") await open();
       if (action === "sign_out") await signOut();
     },
 
-    /** The connector's question for the person's identity token. */
-    async identityToken() {
+    /** The question of ``person``'s connector for their identity token. */
+    async identityToken(person) {
+      // While somebody else signs in, the last person's agents may still be at work.
+      const now = keycloak.who();
+      if (now && now.person !== person) {
+        throw problem("sign_in_needed", "somebody else has signed in");
+      }
       try {
         return await keycloak.accessToken();
       } catch (error) {
@@ -237,10 +281,12 @@ function createAppSession({
       if (windowGrant.load()?.refreshToken === refreshToken) windowGrant.remove();
     },
 
+    /** For the app's end. The agents stop first, as they need the connector. */
     async close() {
       run += 1;
       canceling?.abort();
       clearTimeout(retry);
+      await attempt(host.stop);
       await connector.stop();
     },
   };

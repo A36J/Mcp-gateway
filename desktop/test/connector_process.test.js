@@ -14,12 +14,12 @@ describe("the connector's process", () => {
 
   function make(...args) {
     addresses = [];
-    token = async () => "identity";
+    token = async (person) => `identity of ${person}`;
     connector = createConnectorProcess({
       command: [process.execPath, FAKE, ...args],
       gatewayUrl: "https://gateway.test",
       name: "Laptop",
-      identityToken: () => token(),
+      identityToken: (person) => token(person),
       address,
       onAddress: (found) => addresses.push(found),
       pauseMs: 10,
@@ -35,10 +35,10 @@ describe("the connector's process", () => {
     make();
     await connector.start("alice");
     await connector.start("alice");
-    assert.deepEqual(addresses, [{ url: "http://127.0.0.1:4000", token: "new" }]);
+    assert.deepEqual(addresses, [{ url: "http://127.0.0.1:4000", token: "new", person: "alice" }]);
     assert.deepEqual(address.saved, { port: 4000, token: "new" });
     const { message } = await connector.check();
-    assert.deepEqual(JSON.parse(message), { id: 7, token: "identity" });
+    assert.deepEqual(JSON.parse(message), { id: 7, token: "identity of alice" });
   });
 
   it("tells an ended sign-in from one that can't be checked now", async () => {
@@ -72,7 +72,7 @@ describe("the connector's process", () => {
     address.saved = { port: 5000, token: "old" };
     make("5000");
     await connector.start("alice");
-    assert.deepEqual(addresses, [{ url: "http://127.0.0.1:4000", token: "new" }]);
+    assert.deepEqual(addresses, [{ url: "http://127.0.0.1:4000", token: "new", person: "alice" }]);
   });
 
   it("reports a program that isn't there", async () => {
@@ -81,7 +81,7 @@ describe("the connector's process", () => {
       command: ["/nowhere/connector"],
       gatewayUrl: "",
       name: "",
-      identityToken: () => token(),
+      identityToken: (person) => token(person),
       address,
       onAddress: () => {},
       pauseMs: 10,

@@ -18,8 +18,9 @@ from trial.mock_gateway import MockGateway
 from trial.real_gateway import RealGateway
 
 ALICE = "alice@trial.test"
+BOB = "bob@trial.test"
 CAROL = "carol@trial.test"  # Has an account, but no access to the gateway.
-PASSWORDS = {ALICE: "alice-trial-password", CAROL: "carol-trial-password"}
+PASSWORDS = {email: f"{email.split('@')[0]}-trial-password" for email in (ALICE, BOB, CAROL)}
 
 
 def main() -> None:
@@ -43,7 +44,7 @@ def main() -> None:
                 folder / "gateway",
                 upstream,
                 sign_in_at=(keycloak.issuer, GATEWAY_CLIENT),
-                people=(ALICE,),
+                people=(ALICE, BOB),
             )
         )
         central = stack.enter_context(CentralServer(folder / "central", keycloak, port))

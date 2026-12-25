@@ -11,6 +11,7 @@ class FakeServices {
     this.grants = new Map(); // Each valid refresh token and whose it is.
     this.people = { keycloak: "alice@corp.test", server: "alice@corp.test" };
     this.expiresIn = 300;
+    this.session = 1; // Keycloak's in the browser.
     this.answers = {}; // An own answer for a path: a function, or a status.
   }
 
@@ -66,6 +67,7 @@ class FakeServices {
         });
         return;
       case "/keycloak/logout":
+        this.session += 1;
         redirect(query.post_logout_redirect_uri, { state: query.state });
         return;
       case "/auth/native-token": {
@@ -81,8 +83,10 @@ class FakeServices {
       }
       case "/keycloak/token": {
         let person;
+        let session = this.session;
         if (form.grant_type === "refresh_token") {
           person = this.grants.get(form.refresh_token);
+          session = sessionOf(form.refresh_token);
           this.grants.delete(form.refresh_token); // Each one works once.
         } else {
           person = this.#redeem("keycloak", form);
@@ -92,7 +96,7 @@ class FakeServices {
         json(200, {
           access_token: `access-${randomUUID()}`,
           expires_in: this.expiresIn,
-          refresh_token: this.#grant(person),
+          refresh_token: this.#grant(person, session),
           id_token: `x.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.x`,
         });
         return;
@@ -102,7 +106,12 @@ class FakeServices {
         json(200, {});
         return;
       case "/keycloak/revoke":
-        this.grants.delete(form.token);
+        // As the real one: all tokens of the browser session end.
+        for (const token of this.grants.keys()) {
+          if (token.startsWith("x.") && sessionOf(token) === sessionOf(form.token)) {
+            this.grants.delete(token);
+          }
+        }
         json(200, {});
         return;
       default:
@@ -127,12 +136,16 @@ class FakeServices {
     return fits ? this.people[kind] : null;
   }
 
-  #grant(person) {
-    const token = `grant-${randomUUID()}`;
+  #grant(person, session) {
+    const claims = Buffer.from(JSON.stringify({ jti: randomUUID(), sid: session }));
+    const token = session ? `x.${claims.toString("base64url")}.x` : `grant-${randomUUID()}`;
     this.grants.set(token, person);
     return token;
   }
 }
+
+const sessionOf = (token) =>
+  JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString()).sid;
 
 /** A browser that goes where it is sent. ``pages`` gets the last page of each visit. */
 function browser(pages = []) {

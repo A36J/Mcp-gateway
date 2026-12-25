@@ -12,10 +12,11 @@ const note = (file, text) => fs.appendFileSync(path.join(E2E_HOME, file), `${tex
 
 app.whenReady().then(() => safeStorage.setUsePlainTextEncryption(true));
 shell.openExternal = async (url) => note("opened", url);
-// The test can't press buttons outside of a page, so it says beforehand which one.
+// The test can't press buttons outside of a page, so it says beforehand which ones.
+const ANSWERS = (process.env.E2E_ANSWERS ?? "").split("|");
 dialog.showMessageBox = async (_window, { message, buttons }) => {
   note("questions", JSON.stringify({ message, buttons }));
-  return { response: buttons.indexOf(process.env.E2E_ANSWER ?? "Not now") };
+  return { response: buttons.findIndex((button) => ANSWERS.includes(button)) };
 };
 // As if an administrator had ended the person's sign-in at Keycloak.
 process.on("SIGUSR2", async () => {

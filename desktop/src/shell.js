@@ -5,22 +5,29 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const yaml = require("js-yaml");
 const { app, dialog, ipcMain, safeStorage, session: electronSession, shell } = require("electron");
 
 const { createAppSession } = require("./app_session");
 const { createConnectorProcess } = require("./connector_process");
 const credentials = require("./credentials");
-const { prepareEnvironment, writeProvider } = require("./host_settings");
+const { prepareEnvironment, useFolder, writeProvider } = require("./host_settings");
 const { takeHostSignIn, writeHostSignIn } = require("./host_sign_in");
 const { revokeAtServer, signIn } = require("./joined_sign_in");
 const { createKeycloak } = require("./keycloak");
+const { allFolders, folderOf, mayHaveHost } = require("./people");
 const { createSecureStore } = require("./secure_store");
 
 const REACH_MS = 5_000;
 /** A window whose page failed to load isn't sent there again sooner. */
 const SAME_FAILURE_MS = 5_000;
 
-const QUESTIONS = { sign_in: "Sign in again", different_account: "Use a different account" };
+const QUESTIONS = {
+  sign_in: "Sign in again",
+  different_account: "Use a different account",
+  open_browser: "Open the browser again",
+  cancel: "Cancel",
+};
 
 let session = null;
 
@@ -36,9 +43,9 @@ function start(omnigent) {
   const config = readConfig();
   const { serverUrl } = config;
   const folder = path.join(app.getPath("userData"), "gateway");
-  const dataDir = path.join(folder, "data");
   const store = (name) => createSecureStore(path.join(folder, name), safeStorage);
-  prepareEnvironment(process.env, { folder, ...config });
+  prepareEnvironment(process.env, config);
+  useFolder(process.env, folder); // Until somebody has signed in.
 
   // The first screen comes first: it opens the chat once everything runs.
   const settings = omnigent.loadSettings();
@@ -54,19 +61,19 @@ function start(omnigent) {
     command: config.connector,
     gatewayUrl: config.gatewayUrl,
     name: os.hostname(),
-    identityToken: async () => {
+    identityToken: async (person) => {
       try {
-        return await session.identityToken();
+        return await session.identityToken(person);
       } catch (error) {
         if (error.code === "sign_in_needed") offerSignIn();
         throw error;
       }
     },
     address: store("connector-address"),
-    onAddress({ url, token }) {
+    onAddress({ url, token, person }) {
       process.env.GATEWAY_URL = url;
       process.env.GATEWAY_TOKEN = token;
-      writeProvider(folder, url, config.model);
+      writeProvider(folderOf(folder, person), url, config.model, yaml.load);
     },
   });
 
@@ -77,23 +84,7 @@ function start(omnigent) {
     signIn: (options) =>
       signIn({ ...options, serverUrl, keycloak, openExternal: (url) => shell.openExternal(url) }),
     revokeAtServer: (refreshToken) => revokeAtServer(serverUrl, refreshToken),
-    host: {
-      async start() {
-        const result = await omnigent.serverManager.ensureHostConnected(
-          omnigent.resolvedCliPath(),
-          serverUrl,
-        );
-        if (!result.ok) throw new Error(`the host didn't start: ${result.error}`);
-      },
-      async stop() {
-        if (omnigent.serverManager.ownsLiveHost(hostKey(serverUrl))) {
-          await omnigent.serverManager.disconnectHost(omnigent.resolvedCliPath(), serverUrl);
-        }
-      },
-      isRunning: () => omnigent.serverManager.ownsLiveHost(hostKey(serverUrl)),
-      saveSignIn: (host) => writeHostSignIn(dataDir, serverUrl, host),
-      takeSignIn: () => takeHostSignIn(dataDir, serverUrl),
-    },
+    host: createHost(omnigent, folder, serverUrl),
     async forgetWindow() {
       await electronSession.defaultSession.clearStorageData({ origin: new URL(serverUrl).origin });
       for (const win of omnigent.mainWindows()) {
@@ -150,11 +141,12 @@ function start(omnigent) {
     omnigent.loadServerUrl(win, serverUrl).catch(() => {});
   }
 
-  /** With a chat open, the sign-in is offered in front of it, and the chat stays. */
+  /** With a chat open, the sign-in is offered in front of it, and the chat stays. While one
+   * is under way, the next message asks: the person may have closed the browser. */
   async function offerSignIn() {
     const win = omnigent.mainWindows().find((candidate) => !onFirstScreen(candidate));
     const { name, message, actions } = session.state();
-    if (!win || asking || name !== "sign_in_again") return;
+    if (!win || asking || !["sign_in_again", "signing_in"].includes(name)) return;
     asking = true;
     try {
       const { response } = await dialog.showMessageBox(win, {
@@ -184,6 +176,46 @@ function start(omnigent) {
   });
 
   void session.open();
+}
+
+/** The person's agents on this computer, run by Omnigent's own host program. */
+function createHost({ serverManager, resolvedCliPath }, folder, serverUrl) {
+  const isRunning = () => serverManager.ownsLiveHost(hostKey(serverUrl));
+
+  async function disconnect() {
+    const result = await serverManager.disconnectHost(resolvedCliPath(), serverUrl);
+    if (!result.ok) throw new Error(`the host didn't stop: ${result.error}`);
+  }
+
+  async function stop() {
+    if (isRunning()) await disconnect();
+    // An app that was killed leaves its host behind, perhaps another person's.
+    for (const left of allFolders(folder).filter(mayHaveHost)) {
+      useFolder(process.env, left);
+      await disconnect();
+    }
+  }
+
+  return {
+    isRunning,
+    stop,
+    async start(person) {
+      if (!isRunning()) {
+        // One that stays anyway makes the next step fail, or it is used again.
+        await stop().catch((error) => console.warn("[gateway]", error.message));
+      }
+      useFolder(process.env, folderOf(folder, person));
+      const result = await serverManager.ensureHostConnected(resolvedCliPath(), serverUrl);
+      if (!result.ok) throw new Error(`the host didn't start: ${result.error}`);
+    },
+    saveSignIn(person, host) {
+      writeHostSignIn(path.join(folderOf(folder, person), "data"), serverUrl, host);
+    },
+    takeSignIns: () =>
+      allFolders(folder)
+        .map((personFolder) => takeHostSignIn(path.join(personFolder, "data"), serverUrl))
+        .filter(Boolean),
+  };
 }
 
 const hostKey = (serverUrl) => serverUrl.replace(/\/+$/, "");

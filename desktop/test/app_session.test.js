@@ -78,13 +78,14 @@ describe("the app", () => {
         w.hostRuns = false;
       },
       isRunning: () => w.hostRuns,
-      saveSignIn: (host) => {
+      saveSignIn: (_person, host) => {
+        if (w.saveFails) throw new Error("disk full");
         w.hostToken = host.refreshToken;
       },
-      takeSignIn: () => {
-        const token = w.hostToken;
+      takeSignIns: () => {
+        const tokens = [w.hostToken].filter(Boolean);
         w.hostToken = null;
-        return token;
+        return tokens;
       },
     };
     w.forgetWindow = async () => w.log.push("window forgotten");
@@ -165,7 +166,7 @@ describe("the app", () => {
       world.who = null;
       throw failure("sign_in_needed");
     };
-    await assert.rejects(session.identityToken(), { code: "sign_in_needed" });
+    await assert.rejects(session.identityToken(ALICE.person), { code: "sign_in_needed" });
 
     assert.equal(session.state().name, "sign_in_again");
     assert.ok(session.state().actions.includes("sign_in"));
@@ -179,7 +180,7 @@ describe("the app", () => {
       world.who = null;
       throw failure("sign_in_needed");
     };
-    await session.identityToken().catch(() => {});
+    await session.identityToken(ALICE.person).catch(() => {});
 
     await session.act("sign_in");
 
@@ -234,7 +235,7 @@ describe("the app", () => {
     world.token = async () => {
       throw failure("sign_in_needed");
     };
-    await session.identityToken().catch(() => {});
+    await session.identityToken(ALICE.person).catch(() => {});
     world.next = BOB;
     await session.act("different_account");
     assert.ok(world.log.indexOf("host stopped") < world.log.indexOf("host started"));
@@ -339,6 +340,83 @@ describe("the app", () => {
     resolve({ message: null, offline: false });
     await opening;
     assert.equal(session.state().name, "signed_out");
+  });
+
+  it("starts no host after a sign-out while it looks at the server", async () => {
+    await signedIn();
+    const { promise, resolve } = Promise.withResolvers();
+    world.serverIsReachable = () => promise;
+    session = createAppSession({ ...world, retryMs: 5 });
+    const opening = session.open();
+    await new Promise((done) => setImmediate(done));
+    await session.signOut();
+    resolve(true);
+    await opening;
+    assert.equal(session.state().name, "signed_out");
+    assert.equal(world.hostRuns, false);
+  });
+
+  it("stops a host that was starting during the sign-out", async () => {
+    await signedIn();
+    world.hostRuns = false;
+    const { promise, resolve } = Promise.withResolvers();
+    world.host.start = async () => {
+      await promise;
+      world.hostRuns = true;
+    };
+    const opening = session.open();
+    await new Promise((done) => setImmediate(done));
+    await session.signOut();
+    resolve();
+    await opening;
+    assert.equal(world.hostRuns, false);
+  });
+
+  it("gives nobody another person's token", async () => {
+    await signedIn();
+    world.who = BOB; // Has just signed in, and Alice's agents are still at work.
+    await assert.rejects(session.identityToken(ALICE.person), { code: "sign_in_needed" });
+    assert.equal(session.state().name, "ready");
+    assert.equal(await session.identityToken(BOB.person), "access");
+  });
+
+  it("can open the browser again, and goes back when that is canceled too", async () => {
+    await session.open();
+    world.hold = new Promise(() => {});
+    void session.act("sign_in");
+    const { promise, resolve } = Promise.withResolvers();
+    world.hold = promise;
+    const second = session.act("open_browser");
+    assert.equal(world.log.filter((entry) => entry === "browser").length, 2);
+    await session.act("cancel");
+    resolve();
+    await second;
+    assert.equal(session.state().name, "signed_out");
+  });
+
+  it("isn't stuck when the sign-in can't be saved", async () => {
+    await session.open();
+    world.saveFails = true;
+    await session.act("sign_in");
+    assert.deepEqual(session.state().actions, ["try_again", "different_account"]);
+  });
+
+  it("signs out as far as it can", async () => {
+    await signedIn();
+    world.host.stop = async () => {
+      throw new Error("no answer");
+    };
+    await session.signOut();
+    assert.equal(session.state().name, "signed_out");
+    assert.match(session.state().message, /still on this computer/);
+    assert.ok(world.log.includes("key deleted"));
+    assert.ok(world.log.includes("keycloak signed out"));
+  });
+
+  it("stops the agents before the connector when the app ends", async () => {
+    await signedIn();
+    await session.close();
+    assert.deepEqual(world.log, ["host stopped", "connector stopped"]);
   });
 
   it("ignores buttons that the screen doesn't show", async () => {
