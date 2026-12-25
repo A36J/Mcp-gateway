@@ -67,7 +67,7 @@
 
 **Interfaces:**
 - Consumes: `KeySource`, `KeyUnavailable`.
-- Produces: `StoredKey(gateway_url: str, identity_token: Callable[[], Awaitable[str]], *, name: str, kind: str = "gateway", store: KeyStore = SystemKeyStore(), clock: Callable[[], datetime] = ...)`, which implements `KeySource`. `identity_token` returns the person's current Keycloak access token, or raises `SignInNeeded`. The app's sign-in supplies it.
+- Produces: `StoredKey(gateway_url: str, identity_token: Callable[[], Awaitable[str]], *, name: str, kind: str = "gateway", store: KeyStore = SystemKeyStore(), clock: Callable[[], datetime] = ...)`, which implements `KeySource`, and has `async def sign_out(self) -> str | None`, which returns a warning to show, if any. `identity_token` returns the person's current Keycloak access token, or raises `SignInNeeded`. The app's sign-in supplies it.
 - Produces: `KeyStore`, a protocol with `load(gateway_url) -> dict | None`, `save(gateway_url, record)` and `delete(gateway_url)`. The record holds `id`, `value` and `expires_at`. `SystemKeyStore` uses `keyring` and refuses backends that store in plain text.
 
 - [ ] **Step 1:** Write failing tests with an in-memory store, a fake clock and a fake gateway that follows the routes:
@@ -80,6 +80,10 @@
   - `key_disabled`, `no_access_profile`, `no_role`, `signin_refused`, `too_many_keys` and `SignInNeeded` each give their own plain message that tells the person what to do, with no retry loop;
   - another connector on the same computer renewed the key first: the stored value is read again before renewing;
   - renewal succeeds but saving fails: the new value is still used, and the person is warned once, without the value.
+  - the client disconnects while a renewal runs: the renewal finishes and is stored, because the old key is already dead;
+  - `KeyUnavailable` reaches the person: the connector answers 400 with its message, in the same body as the offline error;
+  - `sign_out()` deletes the key at the gateway, then from the store. If the gateway can't be reached, the local copy is still deleted and the result says that the key may work until its `expires_at`;
+  - `Connector(..., port: int = 0, token: str | None = None)` can be started again at the same address with the same token. A given token of fewer than 32 characters is refused.
 - [ ] **Step 2:** Implement. The renewal request goes to the gateway only, with the identity token only.
 - [ ] **Step 3:** Add a real-gateway test: create a key through `StoredKey`, make the key expired or dead (for example by renewing it elsewhere), and run a turn that succeeds.
 - [ ] **Step 4:** Test `SystemKeyStore` for real on Windows and macOS in the workflow, under a test name that it deletes afterwards. On Linux without a credential service, it must say so clearly.
