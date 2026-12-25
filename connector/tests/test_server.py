@@ -1,7 +1,11 @@
 """The connector on its own, in front of a small scripted gateway."""
 
+import asyncio
+import datetime
 import json
+import logging
 import socket
+import ssl
 import threading
 import time
 from contextlib import contextmanager
@@ -9,8 +13,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
-from connector.server import Connector, FixedKey, KeyUnavailable
+from connector.server import Connector, FixedKey, KeyUnavailable, is_allowed
 
 KEY = "sk-bf-test"
 MESSAGES = "/anthropic/v1/messages"
@@ -102,6 +109,46 @@ def test_request_reaches_the_gateway_with_the_key():
     assert token not in str(request.headers)
 
 
+def test_client_cannot_bring_another_key_or_steer_the_gateway():
+    dropped = {
+        "x-api-key": "sk-bf-other",
+        "x-goog-api-key": "sk-bf-other",
+        "api-key": "sk-bf-other",
+        "xi-api-key": "sk-bf-other",
+        "Cookie": "token=other",
+        "x-bf-vk": "sk-bf-other",
+        "X-BF-API-Key": "other",
+        "x-bf-api-key-id": "other",
+        "x-bf-direct-key": "true",
+        "x-bf-eh-authorization": "other",
+        "x-bf-mcp-include-clients": "other",
+        "x-bf-disable-content-logging": "true",
+        "x-bf-not-invented-yet": "other",
+    }
+    kept = {"x-bf-session-id": "s1", "anthropic-beta": "b1", "mcp-session-id": "m1"}
+    with Gateway() as gateway, connected(gateway.url) as client:
+        client.post("/mcp", headers=dropped | kept)
+
+    [request] = gateway.requests
+    assert request.headers.get_all("Authorization") == [f"Bearer {KEY}"]
+    assert [name for name in dropped if name in request.headers] == []
+    assert {name: request.headers[name] for name in kept} == kept
+
+
+def test_headers_about_one_connection_stay_there():
+    def answer(handler):
+        reply(handler, 200, b"{}", Connection="close, X-Hop", X_Hop="1", X_End="2")
+
+    headers = {"Connection": "keep-alive, X-Hop", "X-Hop": "1", "X-End": "2"}
+    with Gateway(answer) as gateway, connected(gateway.url) as client:
+        answer = client.post(MESSAGES, headers=headers)
+
+    [request] = gateway.requests
+    for received in (request.headers, answer.headers):
+        assert "X-Hop" not in received
+        assert received["X-End"] == "2"
+
+
 def test_only_model_requests_turn_off_the_gateways_own_tools():
     with Gateway() as gateway, connected(gateway.url) as client:
         client.post(MESSAGES)
@@ -148,6 +195,7 @@ def test_no_request_without_the_token(headers):
         "/anthropic/..%2fapi/users",
         "/anthropic/%252e%252e%252fapi/users",
         "/anthropic/..%5capi/users",
+        "/anthropic/%" + "25" * 20 + "2e",
         "/anthropic/..\\api/users",
         "/anthropic/..;/api/users",
         "/%61nthropic/../api/users",
@@ -160,6 +208,12 @@ def test_other_paths_are_not_found(target):
         answer = client.get("/", extensions={"target": target.encode()})
         assert answer.status_code == 404
     assert gateway.requests == []
+
+
+def test_path_encoded_many_times_is_refused_quickly():
+    started = time.monotonic()
+    assert not is_allowed(b"/anthropic/%" + b"25" * 30_000)
+    assert time.monotonic() - started < 0.5
 
 
 def test_streamed_answer_arrives_piece_by_piece():
@@ -281,6 +335,54 @@ def test_offline_gateway_gives_a_clear_error():
     )
 
 
+def test_untrusted_certificate_has_its_own_error_at_once(tmp_path):
+    with Gateway() as gateway:
+        gateway.server.socket = self_signed(tmp_path).wrap_socket(
+            gateway.server.socket, server_side=True
+        )
+        address = gateway.url.removeprefix("http://")
+        with connected(f"https://{address}", connect_wait=20) as client:
+            started = time.monotonic()
+            answer = client.post(MESSAGES)
+            assert time.monotonic() - started < 5
+
+    assert answer.status_code == 400
+    assert answer.json()["error"]["message"] == (
+        f"The gateway at {address} has a certificate that this computer doesn't trust. "
+        "Ask your administrator."
+    )
+    assert gateway.requests == []
+
+
+def self_signed(folder):
+    """A server's TLS settings, with a certificate for 127.0.0.1 that nobody vouches for."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, "127.0.0.1")])
+    now = datetime.datetime.now(datetime.UTC)
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(days=1))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .sign(key, hashes.SHA256())
+    )
+    file = folder / "gateway.pem"
+    file.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        + certificate.public_bytes(serialization.Encoding.PEM)
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(file)
+    return context
+
+
 def test_requests_in_a_row_wait_for_the_same_outage_once():
     # One prompt asks for the tools twice and for the model once.
     started = time.monotonic()
@@ -356,6 +458,37 @@ def test_no_key_at_all_says_why():
     assert gateway.requests == []
 
 
+@pytest.mark.parametrize("failing", ["current", "renewed"])
+# A renewal over HTTP can fail like this too. It doesn't mean that the gateway is offline.
+@pytest.mark.parametrize("problem", [ValueError, httpx.ConnectError])
+def test_unexpected_problem_with_the_key_names_only_its_type(caplog, failing, problem):
+    caplog.set_level(1)
+
+    async def fail(*args):
+        raise problem(f"bad answer: {KEY}")
+
+    keys = RenewingKeys()
+    setattr(keys, failing, fail)
+    with (
+        Gateway(lambda handler: reply(handler, 401, b"{}")) as gateway,
+        connected(gateway.url, keys) as client,
+    ):
+        answer = client.post(MESSAGES)
+
+    assert answer.status_code == 401
+    assert answer.json() == {
+        "type": "error",
+        "error": {
+            "type": "authentication_error",
+            "message": "The connector couldn't get the gateway key.",
+        },
+    }
+    assert KEY not in caplog.text
+    [record] = [record for record in caplog.records if record.levelno >= logging.WARNING]
+    assert problem.__name__ in record.getMessage()
+    assert record.exc_info is None
+
+
 def test_key_is_never_logged(caplog):
     caplog.set_level(1)
 
@@ -398,3 +531,68 @@ def test_proxy_settings_are_ignored(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     with Gateway() as gateway, connected(gateway.url) as client:
         assert client.post(MESSAGES).status_code == 200
+
+
+@pytest.mark.parametrize("state", ["waiting for the key", "before the answer", "during it"])
+def test_leaving_ends_requests_promptly_and_quietly(caplog, state):
+    under_way = threading.Event()
+
+    class SlowKeys(RenewingKeys):
+        async def current(self):
+            under_way.set()
+            await asyncio.sleep(30)
+
+    def answer(handler):
+        if state == "during it":
+            handler.send_response(200)
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.end_headers()
+            handler.wfile.write(b"3\r\none\r\n")
+        else:
+            under_way.set()
+        handler.connection.settimeout(20)
+        try:
+            handler.connection.recv(1)
+        except ConnectionError:
+            pass
+        handler.close_connection = True
+
+    failures = []
+
+    def ask(connector):
+        headers = {"Authorization": f"Bearer {connector.token}"}
+        try:
+            with httpx.stream(
+                "POST", connector.url + MESSAGES, headers=headers, timeout=20, trust_env=False
+            ) as streamed:
+                for _ in streamed.iter_raw():
+                    under_way.set()
+        except httpx.TransportError as problem:
+            failures.append(problem)
+
+    keys = SlowKeys() if state == "waiting for the key" else FixedKey(KEY)
+    with Gateway(answer) as gateway:
+        with Connector(gateway.url, keys) as connector:
+            client = threading.Thread(target=ask, args=[connector])
+            client.start()
+            assert under_way.wait(10)
+            left = time.monotonic()
+        assert time.monotonic() - left < 1
+        client.join(10)
+
+    assert len(failures) == 1, "the client must see that its request was cut off"
+    assert [record for record in caplog.records if record.levelno >= logging.WARNING] == []
+
+
+def test_failed_start_says_why_and_closes_the_port(monkeypatch, tmp_path):
+    broken = tmp_path / "certificates.pem"
+    broken.write_text("not a certificate")
+    monkeypatch.setenv("SSL_CERT_FILE", str(broken))
+    connector = Connector("http://127.0.0.1:1", FixedKey(KEY))
+    with pytest.raises(RuntimeError, match="didn't start") as failure:
+        connector.__enter__()
+
+    assert isinstance(failure.value.__cause__, ssl.SSLError)
+    port = int(connector.url.rpartition(":")[2])
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(("127.0.0.1", port), timeout=5)

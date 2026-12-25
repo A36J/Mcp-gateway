@@ -58,8 +58,8 @@ What remains untested:
 - A gateway key lasts 7 days, and the connector is given it once, at the start.
 - The connector ignores proxy settings. A company whose gateway can only be reached through
   a proxy can't use it yet.
-- An address with a certificate that isn't trusted gets the same "Can't reach the gateway"
-  error as one that is offline.
+- The connector trusts the usual public certificates and those named by `SSL_CERT_FILE`, not
+  the ones added to the computer's own store. The error says so if a gateway's isn't trusted.
 - Programs that the agent starts can use the gateway through the connector's token while the
   session runs. They can't read the key.
 - A Databricks address typed in as an ordinary gateway also gets the session header.

@@ -7,12 +7,15 @@ swaps the token for the key, and turns an unreachable gateway into one clear err
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import re
 import secrets
 import socket
+import ssl
 import threading
 import time
+from collections.abc import Awaitable, Iterable
 from typing import Protocol
 from urllib.parse import unquote
 
@@ -23,24 +26,42 @@ from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse
 from starlette.types import Receive, Scope, Send
 
+logger = logging.getLogger(__name__)
+
 RETRY_CONNECT_EVERY = 0.25
 # Even a request that needn't wait gives a far-away gateway this many seconds to connect.
 CONNECT_AT_LEAST = 2
 # Failures to connect that are at most this many seconds apart belong to one outage.
 SAME_OUTAGE = 5
-# Sent by the connector itself, or only about one of its two connections.
+# Sent by the connector itself, only about one of its two connections, or able to replace
+# the key: the gateway takes one from several headers.
 NOT_FORWARDED = frozenset(
-    b"authorization x-api-key host content-length expect connection keep-alive "
-    b"proxy-authorization proxy-connection te trailer transfer-encoding upgrade".split()
+    b"authorization x-api-key x-goog-api-key api-key xi-api-key cookie host content-length "
+    b"expect connection keep-alive proxy-authorization proxy-connection te trailer "
+    b"transfer-encoding upgrade".split()
 )
+# Headers that start like this steer the gateway: another key, no logging, other tools.
+# Only the session ID may come from the client.
+STEERING_PREFIX = b"x-bf-"
+SESSION_HEADER = b"x-bf-session-id"
 NOT_RETURNED = frozenset(b"connection keep-alive trailer transfer-encoding upgrade".split())
 # "none" stops the gateway from adding its MCP tools to a model request. Pi offers
 # them itself, and can't run the gateway's copies. On /mcp it empties the tool list.
 MCP_TOOLS_HEADER = b"x-bf-mcp-include-clients"
+# How often a path may be percent-encoded. Real ones are encoded once.
+MAX_ENCODINGS = 4
 
 
 class KeyUnavailable(Exception):
     """There is no key to use. The message tells the person why, without any key."""
+
+
+class KeySourceFailed(Exception):
+    """The key source had an unexpected problem."""
+
+
+class UntrustedCertificate(Exception):
+    """The gateway's certificate can't be verified."""
 
 
 class KeySource(Protocol):
@@ -80,6 +101,7 @@ class Connector:
         self._connect_wait = connect_wait
         self._outage_started = 0.0
         self._last_failure = -math.inf
+        self._start_problem: BaseException | None = None
 
     def __enter__(self) -> Connector:
         self.token = secrets.token_urlsafe(32)
@@ -101,20 +123,30 @@ class Connector:
             timeout_keep_alive=60,
             timeout_graceful_shutdown=1,
         )
-        self._server = uvicorn.Server(config)
+        self._server = Server(config)
         self._thread = threading.Thread(
-            target=lambda: asyncio.run(self._serve(listener)), name="connector", daemon=True
+            target=self._run, args=[listener], name="connector", daemon=True
         )
         self._thread.start()
         while not self._server.started:
             if not self._thread.is_alive():
-                raise RuntimeError("The connector didn't start")
+                raise RuntimeError("The connector didn't start") from self._start_problem
             time.sleep(0.01)
         return self
 
     def __exit__(self, *exc_info: object) -> None:
         self._server.should_exit = True
         self._thread.join()
+
+    def _run(self, listener: socket.socket) -> None:
+        try:
+            asyncio.run(self._serve(listener))
+        except BaseException as problem:
+            if self._server.started:
+                raise
+            self._start_problem = problem  # Raised by __enter__.
+        finally:
+            listener.close()
 
     async def _serve(self, listener: socket.socket) -> None:
         async with httpx.AsyncClient(
@@ -158,8 +190,15 @@ class Connector:
     async def _forward(self, scope: Scope, body: bytes, receive: Receive, send: Send) -> None:
         try:
             answer = await self._ask_gateway(scope, body)
-        except KeyUnavailable as reason:
+        except (KeyUnavailable, KeySourceFailed) as reason:
             await error(401, "authentication_error", str(reason))(scope, receive, send)
+            return
+        except UntrustedCertificate:
+            message = (
+                f"The gateway at {self._gateway_address()} has a certificate that this "
+                "computer doesn't trust. Ask your administrator."
+            )
+            await error(400, "invalid_request_error", message)(scope, receive, send)
             return
         except (httpx.ConnectError, httpx.ConnectTimeout):
             # 400, because Pi repeats a 5xx answer for 3 minutes.
@@ -177,10 +216,11 @@ class Connector:
             return
 
         try:
+            dropped = NOT_RETURNED | named_by_connection(answer.headers.raw)
             headers = [
                 (name.lower(), value)
                 for name, value in answer.headers.raw
-                if name.lower() not in NOT_RETURNED
+                if name.lower() not in dropped
             ]
             await send(
                 {"type": "http.response.start", "status": answer.status_code, "headers": headers}
@@ -195,12 +235,12 @@ class Connector:
 
     async def _ask_gateway(self, scope: Scope, body: bytes) -> httpx.Response:
         """The gateway's answer. A refused key is renewed and the request repeated, once."""
-        key = await self._keys.current()
+        key = await key_from(self._keys.current())
         answer = await self._send(scope, body, key)
         if answer.status_code != 401:
             return answer
         try:
-            key = await self._keys.renewed(key)
+            key = await key_from(self._keys.renewed(key))
         except KeyUnavailable:
             return answer
         except BaseException:
@@ -215,10 +255,12 @@ class Connector:
         if not re.fullmatch(r"[!-~]+", key):
             raise KeyUnavailable("The gateway key has characters that a key can't have.")
         path = scope["raw_path"]
+        dropped = NOT_FORWARDED | named_by_connection(scope["headers"])
         headers = [
             (name, value)
             for name, value in scope["headers"]
-            if name not in NOT_FORWARDED and name != MCP_TOOLS_HEADER
+            if name not in dropped
+            and (name == SESSION_HEADER or not name.startswith(STEERING_PREFIX))
         ]
         headers.append((b"authorization", b"Bearer " + key.encode()))
         if path.startswith(b"/anthropic/"):
@@ -247,7 +289,9 @@ class Connector:
                 answer = await self._client.send(request, stream=True)
                 self._last_failure = -math.inf
                 return answer
-            except (httpx.ConnectError, httpx.ConnectTimeout):
+            except (httpx.ConnectError, httpx.ConnectTimeout) as problem:
+                if is_about_certificate(problem):
+                    raise UntrustedCertificate from problem
                 self._last_failure = time.monotonic()
                 # Nothing has been sent yet, so trying again is safe.
                 if time.monotonic() + RETRY_CONNECT_EVERY >= deadline:
@@ -259,6 +303,44 @@ class Connector:
         return f"{self._gateway.host}:{port}"
 
 
+class Server(uvicorn.Server):
+    async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+        # Requests under way end as if their clients had left. uvicorn itself would wait
+        # for them, then cancel them and log each with a traceback.
+        for connection in list(self.server_state.connections):
+            connection.transport.abort()
+        await super().shutdown(sockets)
+
+
+async def key_from(asked: Awaitable[str]) -> str:
+    """The key source's answer. An unexpected problem's message could quote a key, so only
+    its type is told."""
+    try:
+        return await asked
+    except KeyUnavailable:
+        raise
+    except Exception as problem:
+        logger.error("Getting the gateway key failed: %s", type(problem).__name__)
+        raise KeySourceFailed("The connector couldn't get the gateway key.") from None
+
+
+def named_by_connection(headers: Iterable[tuple[bytes, bytes]]) -> set[bytes]:
+    """The headers that a ``Connection`` header limits to a single connection."""
+    return {
+        named.strip().lower()
+        for name, value in headers
+        if name.lower() == b"connection"
+        for named in value.split(b",")
+    }
+
+
+def is_about_certificate(problem: BaseException | None) -> bool:
+    # Not __cause__: httpcore clears it when it raises an error again.
+    while problem and not isinstance(problem, ssl.SSLCertVerificationError):
+        problem = problem.__context__
+    return problem is not None
+
+
 def is_allowed(path: bytes) -> bool:
     """Whether the gateway may be asked for ``path``, which is as the client sent it."""
     if path in (b"/mcp", b"/health"):
@@ -267,8 +349,10 @@ def is_allowed(path: bytes) -> bool:
         return False
     # The gateway must not be led out of /anthropic/, however ".." is written.
     decoded = path.decode("latin-1")
-    while (again := unquote(decoded)) != decoded:
-        decoded = again
+    for _ in range(MAX_ENCODINGS):
+        decoded = unquote(decoded)
+    if unquote(decoded) != decoded:
+        return False
     return not any(part.startswith("..") for part in re.split(r"[/\\]", decoded))
 
 
