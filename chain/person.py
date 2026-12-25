@@ -2,19 +2,16 @@
 
 from __future__ import annotations
 
-import base64
-import hashlib
 import json
 import os
 import re
-import secrets
 import subprocess
 import sys
 import time
 from collections.abc import Callable
 from html import unescape
 from pathlib import Path
-from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
+from urllib.parse import urljoin
 
 import httpx
 
@@ -23,9 +20,16 @@ from chain.keycloak import DESKTOP_CLIENT, Keycloak
 from connector.keys import StoredKey
 from connector.server import Connector
 from connector.tests.test_keys import MemoryStore
-from trial.runner import _descendants, _kill, environment, find_program, write_provider_config
+from trial.runner import (
+    REPO,
+    _descendants,
+    _kill,
+    environment,
+    find_program,
+    write_provider_config,
+)
 
-CALLBACK = "http://127.0.0.1:1/callback"  # Nothing listens: the browser below stops there.
+SIGN_IN = REPO / "desktop" / "test" / "real_sign_in.js"
 TURN_TIMEOUT = 90
 
 
@@ -34,9 +38,12 @@ class Browser:
 
     def __init__(self, email: str, password: str) -> None:
         self.forms_filled = 0
-        self._login = {"username": email, "password": password}
+        self.change_person(email, password)
         self._client = httpx.Client(trust_env=False, timeout=30)
         self._client.event_hooks["request"] = [self._add_secure_cookies]
+
+    def change_person(self, email: str, password: str) -> None:
+        self._login = {"username": email, "password": password}
 
     def _add_secure_cookies(self, request: httpx.Request) -> None:
         # Browsers treat 127.0.0.1 as safe and send it "Secure" cookies without TLS.
@@ -45,79 +52,41 @@ class Browser:
         request.headers.pop("cookie", None)
         self._client.cookies.set_cookie_header(request)
 
-    def sign_in(self, url: str) -> dict[str, str]:
-        """Open ``url`` and go on until the callback address. Returns its parameters."""
+    def visit(self, url: str) -> str:
+        """Open ``url`` and go on, signing in or out where asked. Returns the last page."""
         answer = self._client.get(url)
-        for _ in range(20):
+        for _ in range(30):
             if answer.is_redirect:
-                target = urljoin(str(answer.url), answer.headers["location"])
-                if target.startswith(CALLBACK):
-                    return {k: v[0] for k, v in parse_qs(urlsplit(target).query).items()}
-                answer = self._client.get(target)
-                continue
-            form = re.search(r'<form[^>]*id="kc-form-login"[^>]*action="([^"]+)"', answer.text)
-            if form is None:
-                raise RuntimeError(f"Unexpected page {answer.status_code}: {answer.text[:2000]}")
-            self.forms_filled += 1
-            answer = self._client.post(unescape(form[1]), data=self._login)
+                answer = self._client.get(urljoin(str(answer.url), answer.headers["location"]))
+            elif form := re.search(r'id="kc-form-login"[^>]*action="([^"]+)"', answer.text):
+                self.forms_filled += 1
+                answer = self._client.post(unescape(form[1]), data=self._login)
+            elif form := re.search(r'action="([^"]+logout-confirm[^"]+)"', answer.text):
+                code = re.search(r'name="session_code" value="([^"]+)"', answer.text)
+                answer = self._client.post(
+                    urljoin(str(answer.url), unescape(form[1])),
+                    data={"session_code": code[1], "confirmLogout": "Logout"},
+                )
+            else:
+                return answer.text
         raise RuntimeError("Too many redirects")
 
 
-def pkce() -> tuple[str, str]:
-    verifier = secrets.token_urlsafe(48)
-    digest = hashlib.sha256(verifier.encode()).digest()
-    return verifier, base64.urlsafe_b64encode(digest).decode().rstrip("=")
-
-
-def sign_in_to_keycloak(browser: Browser, keycloak: Keycloak) -> dict:
-    """The tokens for the gateway, with an offline token to renew them."""
-    verifier, challenge = pkce()
-    state = secrets.token_urlsafe(16)
-    query = {
-        "client_id": DESKTOP_CLIENT,
-        "response_type": "code",
-        "redirect_uri": CALLBACK,
-        "scope": "openid email offline_access",
-        "state": state,
-        "code_challenge": challenge,
-        "code_challenge_method": "S256",
-    }
-    back = browser.sign_in(f"{keycloak.issuer}/protocol/openid-connect/auth?{urlencode(query)}")
-    assert back.get("state") == state and "code" in back, back
-    answer = httpx.post(
-        f"{keycloak.issuer}/protocol/openid-connect/token",
-        data={
-            "grant_type": "authorization_code",
-            "client_id": DESKTOP_CLIENT,
-            "code": back["code"],
-            "redirect_uri": CALLBACK,
-            "code_verifier": verifier,
-        },
-        trust_env=False,
+def sign_in(
+    browser: Browser, server_url: str, keycloak: Keycloak, data: Path, *options: str
+) -> dict:
+    """Sign in with the app's own code. It saves the host's sign-in in ``data``."""
+    app = subprocess.Popen(
+        ["node", SIGN_IN, server_url, keycloak.issuer, DESKTOP_CLIENT, data, *options],
+        stdout=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
     )
-    answer.raise_for_status()
-    return answer.json()
-
-
-def sign_in_to_server(browser: Browser, server_url: str) -> dict:
-    """A session at the central server, with its own grant to renew it."""
-    verifier, challenge = pkce()
-    state = secrets.token_urlsafe(32)
-    query = {
-        "native_redirect_uri": CALLBACK,
-        "native_state": state,
-        "code_challenge": challenge,
-        "code_challenge_method": "S256",
-    }
-    back = browser.sign_in(f"{server_url}/auth/login?{urlencode(query)}")
-    assert back.get("state") == state and "code" in back, back
-    answer = httpx.post(
-        f"{server_url}/auth/native-token",
-        data={"code": back["code"], "code_verifier": verifier, "redirect_uri": CALLBACK},
-        trust_env=False,
-    )
-    answer.raise_for_status()
-    return answer.json()
+    with app:
+        page = browser.visit(app.stdout.readline().strip())
+        result = json.loads(app.stdout.readline())
+    assert "signed in" in page, page
+    return result
 
 
 class Person:
@@ -141,27 +110,22 @@ class Person:
         self._keycloak = keycloak
 
     def __enter__(self) -> Person:
-        # Keycloak's own sign-in comes last. A sign-in for offline access ends the browser's
-        # session when it started that session, and the next one asks for the password again.
-        self.window = sign_in_to_server(self.browser, self._central.url)
-        self.host_sign_in = sign_in_to_server(self.browser, self._central.url)
-        self.tokens = sign_in_to_keycloak(self.browser, self._keycloak)
+        data = self.home / "data"
+        self.signed_in = sign_in(self.browser, self._central.url, self._keycloak, data)
         self.client = httpx.Client(
             base_url=self._central.url,
-            headers={"Authorization": f"Bearer {self.window['token']}"},
+            headers={"Authorization": f"Bearer {self.signed_in['window']['token']}"},
             trust_env=False,
             timeout=60,
         )
 
         async def identity_token() -> str:
-            return self.tokens["access_token"]
+            return self.signed_in["access_token"]
 
-        claims = self.tokens["access_token"].split(".")[1]
-        identity = json.loads(base64.urlsafe_b64decode(claims + "=="))
         keys = StoredKey(
             self._gateway_url,
             identity_token,
-            person=f"{identity['iss']} {identity['sub']}",
+            person=self.signed_in["person"],
             name="Test computer",
             store=self.store,
         )
@@ -192,26 +156,13 @@ class Person:
         self.client.close()
 
     def _start_host(self) -> None:
-        data = self.home / "data"
-        data.mkdir()
-        # What `omnigent login` would write.
-        entry = {
-            "token": self.host_sign_in["token"],
-            "user_id": self.host_sign_in["user_id"],
-            "expires_at": time.time() + self.host_sign_in["expires_in"],
-            "refresh_token": self.host_sign_in["refresh_token"],
-        }
-        tokens = data / "auth_tokens.json"
-        tokens.touch(mode=0o600)
-        tokens.write_text(json.dumps({self._central.url: entry}), encoding="utf-8")
-
         config = self.home / "config"
         config.mkdir()
         write_provider_config(config / "config.yaml", self.connector.url)
         env = environment(self.home, TURN_TIMEOUT)
         env.update(
             OMNIGENT_CONFIG_HOME=str(config),
-            OMNIGENT_DATA_DIR=str(data),
+            OMNIGENT_DATA_DIR=str(self.home / "data"),
             GATEWAY_URL=self.connector.url,
             GATEWAY_TOKEN=self.connector.token,
         )

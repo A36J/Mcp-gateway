@@ -5,27 +5,88 @@ unpacked Keycloak.
 """
 
 import json
+import os
 import shlex
+import subprocess
 import sys
 import time
 
 import httpx
 
-from chain.tests.conftest import ALICE, BOB
+from chain.keycloak import DESKTOP_CLIENT
+from chain.person import Browser, sign_in
+from chain.tests.conftest import ALICE, BOB, PASSWORDS
 from trial.real_gateway import BLOCKED
 
 
 def test_one_password_gives_three_sign_ins(bench):
     for person, email in ((bench.alice, ALICE), (bench.bob, BOB)):
         assert person.browser.forms_filled == 1
-        assert person.window["user_id"] == person.host_sign_in["user_id"] == email
+        signed_in = person.signed_in
+        assert signed_in["email"] == signed_in["host"]["userId"] == email
         # Each part can stay signed in, and be signed out, without the others.
-        renewals = {
-            person.window["refresh_token"],
-            person.host_sign_in["refresh_token"],
-            person.tokens["refresh_token"],
-        }
-        assert len(renewals) == 3
+        assert len(renewals(signed_in)) == 3
+
+
+def test_different_account_on_the_same_browser(bench, tmp_path):
+    browser = Browser(ALICE, PASSWORDS[ALICE])
+    sign_in(browser, bench.central.url, bench.keycloak, tmp_path)
+    browser.change_person(BOB, PASSWORDS[BOB])
+
+    # Without asking for it, the browser's session goes on being Alice's.
+    again = sign_in(browser, bench.central.url, bench.keycloak, tmp_path)
+    other = sign_in(browser, bench.central.url, bench.keycloak, tmp_path, "different-account")
+
+    assert (again["email"], other["email"]) == (ALICE, BOB)
+    assert browser.forms_filled == 2
+
+
+def test_sign_out_ends_all_three(bench, tmp_path):
+    browser = Browser(ALICE, PASSWORDS[ALICE])
+    signed_in = sign_in(browser, bench.central.url, bench.keycloak, tmp_path, "sign-out")
+
+    assert signed_in["ended"] == [True, True, True]
+    keycloak = f"{bench.keycloak.issuer}/protocol/openid-connect/token"
+    server = f"{bench.central.url}/oauth/token"
+    for url, token in (
+        (server, signed_in["window"]["refreshToken"]),
+        (server, signed_in["host"]["refreshToken"]),
+        (keycloak, signed_in["refresh_token"]),
+    ):
+        form = {"grant_type": "refresh_token", "refresh_token": token}
+        form |= {"client_id": DESKTOP_CLIENT}
+        answer = httpx.post(url, data=form, trust_env=False)
+        assert answer.status_code == 400, answer.text
+    assert json.loads((tmp_path / "auth_tokens.json").read_text()) == {}
+
+
+def test_host_renews_the_session_that_the_app_saved(bench, tmp_path):
+    browser = Browser(ALICE, PASSWORDS[ALICE])
+    signed_in = sign_in(browser, bench.central.url, bench.keycloak, tmp_path)
+    renew = "import sys; from omnigent.cli_auth import refresh_stored_token as renew; "
+    renew += "print(renew(sys.argv[1]))"
+    file = tmp_path / "auth_tokens.json"
+    entries = json.loads(file.read_text())
+    entries[bench.central.url]["expires_at"] = 0
+    file.write_text(json.dumps(entries))
+
+    renewed = subprocess.run(
+        [sys.executable, "-c", renew, bench.central.url],
+        env=os.environ | {"OMNIGENT_DATA_DIR": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+    assert renewed not in ("None", signed_in["host"]["token"])
+    headers = {"Authorization": f"Bearer {renewed}"}
+    me = httpx.get(f"{bench.central.url}/v1/me", headers=headers, trust_env=False)
+    assert me.json()["user_id"] == ALICE
+
+
+def renewals(signed_in: dict) -> set[str]:
+    parts = signed_in["window"], signed_in["host"]
+    return {signed_in["refresh_token"], *(part["refreshToken"] for part in parts)}
 
 
 def test_requests_are_logged_under_each_person(bench):
@@ -167,14 +228,14 @@ def test_blocked_prompt_shows_the_gateways_reason(bench):
 
 
 def test_server_never_sees_a_persons_values(bench):
-    chat = bench.alice.new_chat()
-    bench.alice.say(chat, "USE_ECHO")
-    bench.alice.wait_for_text(chat, "DONE")
-
     secrets = []
     for person in (bench.alice, bench.bob):
+        chat = person.new_chat()
+        person.say(chat, "USE_ECHO")
+        person.wait_for_text(chat, "DONE")
         [record] = person.store.records.values()
-        secrets += [record["value"], person.connector.token, person.tokens["refresh_token"]]
+        secrets += [record["value"], person.connector.token]
+        secrets += [person.signed_in["access_token"], person.signed_in["refresh_token"]]
     files = [path for path in bench.central.data.rglob("*") if path.is_file()]
     assert files
     for path in files:

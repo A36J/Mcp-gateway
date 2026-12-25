@@ -71,16 +71,16 @@
 ### Task 3: The joined sign-in in the shell
 
 **Files:**
-- Create: `desktop/build.py` (gets Omnigent's `v0.27.0`, applies `desktop/patches/`, copies `desktop/src/`), `desktop/src/joined_sign_in.js`, `desktop/src/keycloak.js`, `desktop/test/*.test.js`, `desktop/patches/0001-chain-sign-ins.patch`
+- Create: `desktop/build.py` (gets Omnigent's `v0.27.0`, applies `desktop/patches/`, copies `desktop/src/`), `desktop/src/joined_sign_in.js`, `desktop/src/keycloak.js`, `desktop/src/host_sign_in.js`, `desktop/test/*.test.js`
 
 **Interfaces:**
-- Patch: `runLoopbackAuthorization` takes `nextUrl?: string`; when given, a good callback answers 302 to it instead of a page.
+- No patch for the chain: `joined_sign_in.js` has its own local listener for all the steps. That is less to keep up with each Omnigent release than a change to `runLoopbackAuthorization`.
 - `keycloak.js`: `createKeycloak({issuer, clientId, store, fetch})` with `authorizeUrl`, `exchange`, `accessToken(): Promise<string>` (throws `code: "sign_in_needed"`), `signOut()`. One refresh at a time; a replaced offline token is saved before the access token is returned.
 - `joined_sign_in.js`: `signIn({serverUrl, keycloak, openExternal, signal, differentAccount})` resolves `{email, window: {token, refreshToken}, host: {token, refreshToken, expiresAt}}`, or throws with `code` in `different_people`, `canceled`, `timed_out`, `refused`, `network`. It opens the browser once.
 - The order is central server for the window, central server for the host, Keycloak last. Keycloak ends the browser's session after a sign-in for offline access that started it (seen in Task 1), so Keycloak first means a second password.
 - `writeHostSignIn(serverUrl, host)` writes `auth_tokens.json` in the app's own `OMNIGENT_DATA_DIR` as `store_token` in `omnigent/cli_auth.py` does, keeping other servers' entries and using mode 0600.
 
-- [ ] **Step 1:** Write failing tests with a fake Keycloak and server: the browser is opened once; the five Review Focus cases that belong here; an offline token renews after a restart; `different_account` adds `prompt=login`; Omnigent's own `load_token` in Python reads what `writeHostSignIn` wrote.
+- [ ] **Step 1:** Write failing tests with a fake Keycloak and server: the browser is opened once; the five Review Focus cases that belong here; an offline token renews after a restart; a different account first ends the browser's session (`prompt=login` only takes the same person's password, seen with the real Keycloak); Omnigent's own `load_token` in Python reads what `writeHostSignIn` wrote.
 - [ ] **Step 2:** Implement. Run the same code against the real Keycloak and central server of Task 1, with `Browser` as the browser. Commit.
 
 ### Task 4: Screens and errors
