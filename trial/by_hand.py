@@ -30,14 +30,7 @@ import httpx
 from connector.server import Connector, FixedKey
 from trial.mock_gateway import MockGateway
 from trial.real_gateway import RealGateway
-from trial.runner import (
-    AGENT_DIR,
-    REPO,
-    environment,
-    find_program,
-    stop_session,
-    write_provider_config,
-)
+from trial.runner import AGENT_DIR, REPO, find_program, set_up_omnigent, stop_session
 
 PORT = 8080
 GATEWAY_URL = f"http://localhost:{PORT}"
@@ -173,25 +166,19 @@ def run_pi(folder: Path) -> None:
     if not key:
         sys.exit("Set GATEWAY_KEY to the key for Pi first.")
     folder.mkdir(parents=True, exist_ok=True)
-    # The person's own home folder, as in the product. Only Omnigent's settings
-    # and sessions are kept apart, from those of an Omnigent they already use.
-    state = Path(tempfile.gettempdir()) / "gateway-trial-omnigent"
-    (state / "config").mkdir(parents=True, exist_ok=True)
-    data = str(state / "data")
     omnigent = find_program("omnigent", Path(sys.executable).parent)
     exit_on_signals()
+    # The person's own home folder, as in the product. Only Omnigent's settings and data are
+    # kept apart, from those of an Omnigent they already use and of other sessions like this.
+    sessions = Path(tempfile.gettempdir()) / "gateway-trial-omnigent"
+    sessions.mkdir(exist_ok=True)
+    session = Path(tempfile.mkdtemp(dir=sessions))
     with (
         warnings_at_the_end(),
-        nothing_left_running(data),
+        nothing_left_of(session),
         Connector(GATEWAY_URL, FixedKey(key)) as connector,
     ):
-        write_provider_config(state / "config" / "config.yaml", connector.url)
-        env = environment(Path.home(), timeout=120) | {
-            "OMNIGENT_CONFIG_HOME": str(state / "config"),
-            "OMNIGENT_DATA_DIR": data,
-            "GATEWAY_URL": connector.url,
-            "GATEWAY_TOKEN": connector.token,
-        }
+        env = set_up_omnigent(session, connector, Path.home(), timeout=120)
         # After the session, stop what Omnigent keeps running in the background.
         try:
             subprocess.run([omnigent, "run", str(AGENT_DIR)], cwd=folder, env=env)
@@ -202,10 +189,9 @@ def run_pi(folder: Path) -> None:
 
 
 @contextlib.contextmanager
-def nothing_left_running(data: str) -> Iterator[None]:
-    """Stop what still runs with this Omnigent data folder, however this program ends."""
-    # An older background server would go on with the address and token of its own connector.
-    stop_session(data)
+def nothing_left_of(session: Path) -> Iterator[None]:
+    """Stop what still runs with this session's folder and delete the folder, however this
+    program ends."""
     # A closed window must not end this helper too: Windows gives it a console of its own.
     apart = (
         {"creationflags": subprocess.CREATE_NO_WINDOW}
@@ -213,7 +199,7 @@ def nothing_left_running(data: str) -> Iterator[None]:
         else {"start_new_session": True}
     )
     helper = subprocess.Popen(
-        [sys.executable, "-m", "trial.clean_up", data],
+        [sys.executable, "-m", "trial.clean_up", str(session)],
         cwd=REPO,
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
@@ -224,7 +210,7 @@ def nothing_left_running(data: str) -> Iterator[None]:
         try:
             yield
         finally:
-            stop_session(data)
+            stop_session(str(session / "data"))
 
 
 @contextlib.contextmanager

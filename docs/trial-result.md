@@ -13,9 +13,11 @@ GitHub cost: $0. The runs use standard runners in a public repository, which are
 | [51731871053](https://github.com/A36J/mcp-gateway/actions/runs/51731871053) | macOS 15 | With our launcher and patches | 44 passed, 7 skipped, 1 known problem |
 | [51755521341](https://github.com/A36J/mcp-gateway/actions/runs/51755521341) | Windows Server 2025 | With the connector and the recovery after a blocked prompt, commit 3170b5b | 223 passed, 17 skipped |
 | [51755520869](https://github.com/A36J/mcp-gateway/actions/runs/51755520869) | macOS 15 | The same | 224 passed, 16 skipped |
+| [51758839713](https://github.com/A36J/mcp-gateway/actions/runs/51758839713) | Windows Server 2025 | Also with the recovery after a blocked answer, commit 22193db | 234 passed, 19 skipped |
+| [51758839715](https://github.com/A36J/mcp-gateway/actions/runs/51758839715) | macOS 15 | The same | 235 passed, 18 skipped |
 
-The table below is about 3170b5b on Windows and macOS. Two later changes have been run on Linux only: recovery when
-the model's *answer* holds the blocked text, and `python -m trial.by_hand pi` with the connector. The real gateway was
+The table below is about 22193db on Windows and macOS. Later changes have been run on Linux only:
+`python -m trial.by_hand pi` with the connector, and the fixes after the final review. The real gateway was
 tested on Linux only, built from its commit ea99fa3.
 
 | Check | Linux | Windows | macOS |
@@ -72,6 +74,11 @@ What remains untested:
   conversation started. Omnigent keeps both with the conversation. With new ones the chat works, but the gateway's tools are
   missing, and only a line in a log says so. `Connector` takes a fixed `port` and `token` for this;
   `by_hand` and the tests don't use them. Checked by hand on Linux, both ways.
+- Such a fixed token is a long-lived secret that Omnigent keeps on disk. While the app is closed, another account on the
+  computer could listen on that port, and would get the token and the prompts. A product needs a random
+  token for each installation and person, kept in the credential store and replaced at sign-out.
+- `Connector` accepts a gateway address with plain `http`. If the gateway is on another computer, the key and the
+  prompts then cross the network unencrypted. Whether to refuse that is still to be decided.
 - With more than 8 active sessions, a tool that asks the person a question can lose its
   connection before they answer.
 - The app must supply the person's sign-in (`identity_token` of `connector/keys.py`). Until
@@ -135,8 +142,9 @@ Tests: `trial/tests/test_failures.py::test_gateway_offline` and `connector/tests
 ## The agent and its programs could read the gateway key
 
 Omnigent and Pi had the key in their environment, and so did every program they started. Now
-only the connector has it. Omnigent and Pi get the connector's address and a random token that
-works nowhere else and ends with the session. `python -m trial.by_hand pi` does the same with the key
+only the connector has it. Omnigent and Pi get the connector's address and a token that works
+nowhere else. By default it is random and ends when the connector stops; a fixed one stays valid
+(see "To handle before a product uses this"). `python -m trial.by_hand pi` does the same with the key
 that the person pastes. That key stays in the environment of the window it was pasted in.
 
 Test: `trial/tests/test_pi_gateway.py::test_agent_never_holds_the_key` looks for the key in what
@@ -246,8 +254,7 @@ this trial didn't.
 
 ## After a refused prompt, every later prompt in the same Pi conversation is refused
 
-Seen on Linux by hand with the real gateway. The fix passes on Linux, Windows and macOS, except that
-leaving out the model's last answer, which was added later, has been run on Linux only.
+Seen on Linux by hand with the real gateway. The fix passes on Linux, Windows and macOS.
 
 Expected: the gateway refuses the prompt that breaks a rule, and the next prompt works.
 

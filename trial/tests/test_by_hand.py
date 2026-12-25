@@ -171,13 +171,14 @@ while not Path("quit").exists():
 
 
 class OpenPi:
-    def __init__(self, gateway, folder):
-        self.folder = folder / "work"
+    def __init__(self, gateway, folder, name="work"):
+        self.folder = folder / name
         self.folder.mkdir()
         (self.folder / "run").write_text(OMNIGENT_RUN)
         (self.folder / "stop").write_text("print('omnigent stop')")
-        temporary = folder / "temporary"
-        temporary.mkdir()
+        temporary = folder / "temporary"  # All sessions of a person have the same one.
+        temporary.mkdir(exist_ok=True)
+        self.sessions = temporary / "gateway-trial-omnigent"
         names = ("TMPDIR", "TEMP", "TMP")
         self.process = subprocess.Popen(
             [sys.executable, "-c", PI, gateway.url, str(self.folder)],
@@ -201,6 +202,20 @@ class OpenPi:
     def nothing_is_left(self):
         return not any(map(is_alive, self.started))
 
+    def is_working(self):
+        """Whether all its programs run, and its connector still reaches the gateway."""
+        env = self.seen["env"]
+        headers = {"Authorization": f"Bearer {env['GATEWAY_TOKEN']}"}
+        answer = httpx.get(f"{env['GATEWAY_URL']}/health", headers=headers, trust_env=False)
+        return answer.status_code == 200 and all(map(is_alive, self.started))
+
+    def clean_up(self):
+        for process in self.started:
+            if is_alive(process):
+                process.kill()
+        self.process.kill()
+        self.process.communicate()
+
 
 def is_alive(process):
     try:
@@ -222,11 +237,16 @@ def pi(gateway, tmp_path):
     try:
         yield opened
     finally:
-        for process in opened.started:
-            if is_alive(process):
-                process.kill()
-        opened.process.kill()
-        opened.process.communicate()
+        opened.clean_up()
+
+
+@pytest.fixture
+def second_pi(pi, gateway, tmp_path):
+    opened = OpenPi(gateway, tmp_path, "second")
+    try:
+        yield opened
+    finally:
+        opened.clean_up()
 
 
 def test_pi_gets_the_connector_and_not_the_key(pi, gateway):
@@ -243,6 +263,7 @@ def test_pi_gets_the_connector_and_not_the_key(pi, gateway):
     assert "Warning" not in output
     # At once: the person looks for what is left right after leaving.
     assert pi.nothing_is_left()
+    assert list(pi.sessions.iterdir()) == []
 
 
 def test_killing_the_program_leaves_nothing_running(pi):
@@ -250,6 +271,23 @@ def test_killing_the_program_leaves_nothing_running(pi):
     pi.process.kill()
 
     wait_until(pi.nothing_is_left)
+    assert list(pi.sessions.iterdir()) == []
+
+
+@pytest.mark.parametrize("closed", ["first", "second"])
+def test_closing_one_session_leaves_the_other_working(pi, second_pi, closed):
+    assert pi.is_working()  # Opening the second one didn't end it.
+    leaving, staying = (pi, second_pi) if closed == "first" else (second_pi, pi)
+
+    leaving.quit()
+    output, _ = leaving.process.communicate(timeout=30)
+
+    assert leaving.process.returncode == 0, output
+    assert leaving.nothing_is_left()
+    assert staying.is_working()
+    [folder] = staying.sessions.iterdir()
+    assert staying.seen["env"]["OMNIGENT_DATA_DIR"] == str(folder / "data")
+    assert (folder / "config" / "config.yaml").exists()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows can't send these signals")

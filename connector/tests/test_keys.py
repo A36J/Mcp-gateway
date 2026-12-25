@@ -21,9 +21,16 @@ from keyring.backend import KeyringBackend
 from keyring.backends import chainer, fail, null
 
 from connector import keys as keys_module
-from connector.keys import SignInNeeded, StoredKey, SystemKeyStore
+from connector.keys import SignInNeeded, SignInUnreachable, StoredKey, SystemKeyStore
 from connector.server import Connector, KeyUnavailable
-from connector.tests.test_server import MESSAGES, Gateway, connected, reply, unused_port
+from connector.tests.test_server import (
+    MESSAGES,
+    Gateway,
+    connected,
+    reply,
+    self_signed,
+    unused_port,
+)
 
 KEYS = "/api/governance/users/me/client-keys"
 TOKEN = "identity-token"
@@ -380,7 +387,7 @@ def test_failed_early_renewal_keeps_the_old_key_for_five_minutes(
 
     clock.advance(hours=1)
     if problem != "offline":  # That one has its own error, tested below.
-        with pytest.raises((KeyUnavailable, httpx.ConnectError)):
+        with pytest.raises((KeyUnavailable, SignInUnreachable)):
             asyncio.run(key.current())
 
 
@@ -796,6 +803,71 @@ def test_expired_key_is_renewed_after_a_short_outage(make, hold):
             timer.join()
             late[0].__exit__()
     assert late[0].calls() == ["POST /id-0/renew"]
+
+
+@pytest.mark.parametrize("problem", [httpx.ConnectError, httpx.ConnectTimeout, SignInUnreachable])
+@pytest.mark.parametrize("why", ["expired", "refused"])
+def test_sign_in_service_that_comes_back_goes_unnoticed(gateway, make, hold, problem, why):
+    # As when a computer wakes up: the identity token has to be renewed too.
+    hold(timedelta(days=5) if why == "refused" else timedelta(hours=-1))
+    gateway.keys["id-0"] = "sk-bf-elsewhere"
+    back = time.monotonic() + 1.5
+
+    async def token():
+        if time.monotonic() < back:
+            raise problem("no network")
+        return TOKEN
+
+    with connected(gateway.url, make(token=token)) as client:
+        assert client.post(MESSAGES).status_code == 200
+    assert time.monotonic() > back
+    assert gateway.calls() == ["POST /id-0/renew"]
+
+
+@pytest.mark.parametrize("problem", [httpx.ConnectError, SignInUnreachable])
+def test_sign_in_service_that_stays_away_has_its_own_error(caplog, gateway, make, hold, problem):
+    hold(timedelta(hours=-1))
+
+    async def token():
+        raise problem(f"refused: {TOKEN}")
+
+    started = time.monotonic()
+    with connected(gateway.url, make(token=token), connect_wait=2) as client:
+        for _ in range(3):  # They share the wait.
+            answer = client.post(MESSAGES)
+            assert answer.status_code == 400  # Pi doesn't repeat it.
+            message = (
+                "Can't reach the sign-in service. "
+                "Check your connection, or ask your administrator whether it is running."
+            )
+            error = {"type": "invalid_request_error", "message": message}
+            assert answer.json() == {"type": "error", "error": error}
+    assert 1.5 < time.monotonic() - started < 5
+    assert gateway.requests == []
+    assert TOKEN not in caplog.text
+
+
+def test_untrusted_sign_in_service_is_not_taken_for_the_gateway(tmp_path, gateway, make, hold):
+    hold(timedelta(hours=-1))
+    with Gateway() as service:
+        service.server.socket = self_signed(tmp_path).wrap_socket(
+            service.server.socket, server_side=True
+        )
+
+        async def token():
+            async with httpx.AsyncClient(trust_env=False) as client:
+                await client.get(service.url.replace("http:", "https:"))
+
+        with connected(gateway.url, make(token=token), connect_wait=20) as client:
+            started = time.monotonic()
+            answer = client.post(MESSAGES)
+            assert time.monotonic() - started < 5
+
+    assert answer.status_code == 400
+    assert answer.json()["error"]["message"] == (
+        "The sign-in service has a certificate that this computer doesn't trust. "
+        "Ask your administrator."
+    )
 
 
 def test_sign_out_deletes_the_key_everywhere(gateway, store, make, hold):

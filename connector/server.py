@@ -68,12 +68,20 @@ class GatewayUnreachable(Exception):
     """The key source couldn't connect to the gateway."""
 
 
+class SignInUnreachable(Exception):
+    """The sign-in service can't be reached, so there is no identity token at the moment."""
+
+
+# Nothing has been sent after one of these, so trying again is safe.
+UNREACHABLE = (httpx.ConnectError, httpx.ConnectTimeout, GatewayUnreachable, SignInUnreachable)
+
+
 class KeySourceFailed(Exception):
     """The key source had an unexpected problem."""
 
 
 class UntrustedCertificate(Exception):
-    """The gateway's certificate can't be verified."""
+    """A certificate can't be verified. The message says whose."""
 
 
 class KeySource(Protocol):
@@ -109,6 +117,11 @@ class Connector:
     ``connect_wait`` is how many seconds a request waits for a gateway that can't be
     reached before it fails. Requests that follow each other in one outage share the
     wait: a prompt makes several, and the person should see the error after the first.
+
+    ``gateway_url`` must be the address that a ``StoredKey`` got, or the key goes to another
+    gateway than the one that gave it out. Every path needs a key, also ``/health``.
+    Leaving the block can take about 45 seconds, if a new key is on its way: don't do it on
+    the thread of the app's window.
     """
 
     def __init__(
@@ -122,11 +135,16 @@ class Connector:
     ) -> None:
         if token is not None and len(token) < SHORTEST_TOKEN:
             raise ValueError(f"The token must have at least {SHORTEST_TOKEN} characters.")
+        try:
+            self._gateway = httpx.URL(gateway_url)
+        except httpx.InvalidURL:
+            self._gateway = httpx.URL()
+        if self._gateway.scheme not in ("http", "https") or not self._gateway.host:
+            raise ValueError("The gateway's address must be http:// or https:// with a host.")
         self.url = ""  # Both are set at the start.
         self.token = ""
         self._port = port
         self._given_token = token
-        self._gateway = httpx.URL(gateway_url)
         self._keys = keys
         self._connect_wait = connect_wait
         self._outage_started = 0.0
@@ -227,17 +245,17 @@ class Connector:
         except KeySourceFailed as reason:
             await error(401, "authentication_error", str(reason))(scope, receive, send)
             return
-        except UntrustedCertificate:
+        except UntrustedCertificate as whose:
             message = (
-                f"The gateway at {self._gateway_address()} has a certificate that this "
-                "computer doesn't trust. Ask your administrator."
+                f"{whose} has a certificate that this computer doesn't trust. "
+                "Ask your administrator."
             )
             await error(400, "invalid_request_error", message)(scope, receive, send)
             return
-        except (httpx.ConnectError, httpx.ConnectTimeout, GatewayUnreachable):
+        except UNREACHABLE as problem:
             # 400, because Pi repeats a 5xx answer for 3 minutes.
             message = (
-                f"Can't reach the gateway at {self._gateway_address()}. "
+                f"Can't reach {self._unreachable(problem)}. "
                 "Check your connection, or ask your administrator whether it is running."
             )
             await error(400, "invalid_request_error", message)(scope, receive, send)
@@ -279,7 +297,7 @@ class Connector:
             answer = httpx.Response(
                 403, headers=answer.headers, stream=httpx.ByteStream(content)
             )
-            if not is_about_expired_key(content):
+            if not is_about_expired_key(answer.headers, content):
                 return answer
         try:
             key = await self._key(partial(self._keys.renewed, key))
@@ -292,7 +310,7 @@ class Connector:
         return await self._send(scope, body, key)
 
     async def _key(self, ask: Callable[[], Awaitable[str]]) -> str:
-        # Getting a key may need the gateway too.
+        # Getting a key may need the gateway or the sign-in service.
         return await self._once_reachable(lambda connect_timeout: key_from(ask()))
 
     async def _send(self, scope: Scope, body: bytes, key: str) -> httpx.Response:
@@ -333,7 +351,7 @@ class Connector:
 
     async def _once_reachable[T](self, attempt: Callable[[float], Awaitable[T]]) -> T:
         """What ``attempt`` returns. It gets a limit for connecting, in seconds, and is
-        repeated while the gateway can't be reached, until the outage's wait is over."""
+        repeated while what it needs can't be reached, until the outage's wait is over."""
         now = time.monotonic()
         if now - self._last_failure > SAME_OUTAGE:
             self._outage_started = now
@@ -341,18 +359,21 @@ class Connector:
         while True:
             try:
                 return await attempt(max(deadline - time.monotonic(), CONNECT_AT_LEAST))
-            except (httpx.ConnectError, httpx.ConnectTimeout, GatewayUnreachable) as problem:
+            except UNREACHABLE as problem:
                 if is_about_certificate(problem):
-                    raise UntrustedCertificate from problem
+                    whose = self._unreachable(problem)
+                    raise UntrustedCertificate(whose[0].upper() + whose[1:]) from problem
                 self._last_failure = time.monotonic()
-                # Nothing has been sent yet, so trying again is safe.
                 if time.monotonic() + RETRY_CONNECT_EVERY >= deadline:
                     raise
             await asyncio.sleep(RETRY_CONNECT_EVERY)
 
-    def _gateway_address(self) -> str:
+    def _unreachable(self, problem: BaseException) -> str:
+        """What couldn't be reached, for a message."""
+        if isinstance(problem, SignInUnreachable):
+            return "the sign-in service"
         port = self._gateway.port or {"http": 80, "https": 443}[self._gateway.scheme]
-        return f"{self._gateway.host}:{port}"
+        return f"the gateway at {self._gateway.host}:{port}"
 
 
 class Server(uvicorn.Server):
@@ -369,19 +390,21 @@ async def key_from(asked: Awaitable[str]) -> str:
     its type is told."""
     try:
         return await asked
-    except (KeyUnavailable, GatewayUnreachable):
+    except (KeyUnavailable, GatewayUnreachable, SignInUnreachable):
         raise
     except Exception as problem:
         logger.error("Getting the gateway key failed: %s", type(problem).__name__)
         raise KeySourceFailed("The connector couldn't get the gateway key.") from None
 
 
-def is_about_expired_key(content: bytes) -> bool:
+def is_about_expired_key(headers: httpx.Headers, content: bytes) -> bool:
     """Whether the body of a 403 is the gateway's refusal of an expired key. Other refusals
     with 403, such as for a disabled key, look the same but for the message."""
     try:
-        return json.loads(content)["error"]["message"] == EXPIRED
-    except (ValueError, KeyError, TypeError):
+        # The body may be compressed. This response is only made to decode it.
+        decoded = httpx.Response(403, headers=headers, content=content).content
+        return json.loads(decoded)["error"]["message"] == EXPIRED
+    except (httpx.DecodingError, ValueError, KeyError, TypeError):
         return False
 
 

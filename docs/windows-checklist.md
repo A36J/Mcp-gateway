@@ -231,7 +231,15 @@ Result:
 3. In the gateway window, press Enter again. You should see `The gateway is running again.`
 4. In Pi, type `hello`. Pi should answer `DONE []`. You don't need to start Pi again or paste a new key.
 
-If no error has appeared after a minute, note that, press Esc in Pi and go on with point 3.
+If no error has appeared after a minute, note that and press Esc in Pi. While the gateway is still offline, run this in the
+second PowerShell window and write down its message:
+
+```powershell
+curl.exe http://localhost:8080/health
+```
+
+"Could not connect" is expected. "Empty reply" or "reset" means that Windows still accepts connections for the stopped gateway.
+Then go on with point 3.
 
 Result, and seconds until the error:
 
@@ -359,6 +367,7 @@ Make an API key in the Anthropic Console just for this test, so that you can del
 example 5 dollars.
 
 In the gateway window, press Ctrl+C and start the gateway again. This time paste that key when it asks; nothing is shown.
+Don't press Enter in that window after that: it takes the gateway offline, until you press Enter again.
 While the gateway runs, the key is on disk as plain text, in a temporary folder that is deleted when the gateway stops.
 **Stop the gateway with Ctrl+C. Don't just close its window or shut the computer down:** the folder, with the key, may stay behind.
 

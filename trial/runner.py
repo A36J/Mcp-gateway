@@ -75,19 +75,8 @@ def _run(
     else:
         turn_dir = session
         conversation = ["--continue"] if session.exists() else []
-    config_home = turn_dir / "config"
-    config_home.mkdir(parents=True, exist_ok=True)
-    write_provider_config(config_home / "config.yaml", connector.url)
-
     data_dir = str(turn_dir / "data")  # of this turn or session only
-    child_env = environment(home, timeout)
-    child_env.update(
-        OMNIGENT_CONFIG_HOME=str(config_home),
-        OMNIGENT_DATA_DIR=data_dir,
-        GATEWAY_URL=connector.url,
-        GATEWAY_TOKEN=connector.token,
-    )
-    child_env.update(env)
+    child_env = set_up_omnigent(turn_dir, connector, home, timeout) | env
 
     command = [
         find_program("omnigent", Path(sys.executable).parent),
@@ -136,6 +125,22 @@ def diagnostics(turn_dir: Path) -> str:
             text = str(error)
         parts.append(f"--- {path.relative_to(turn_dir)} (end) ---\n{text}")
     return "\n".join(parts)
+
+
+def set_up_omnigent(
+    folder: Path, connector: Connector, home: Path, timeout: float
+) -> dict[str, str]:
+    """Write Omnigent's settings to ``folder``/config. Returns the environment that makes it
+    use them and ``connector``, and keep its data in ``folder``/data."""
+    config = folder / "config"
+    config.mkdir(parents=True, exist_ok=True)
+    write_provider_config(config / "config.yaml", connector.url)
+    return environment(home, timeout) | {
+        "OMNIGENT_CONFIG_HOME": str(config),
+        "OMNIGENT_DATA_DIR": str(folder / "data"),
+        "GATEWAY_URL": connector.url,
+        "GATEWAY_TOKEN": connector.token,
+    }
 
 
 def write_provider_config(path: Path, gateway_url: str) -> None:

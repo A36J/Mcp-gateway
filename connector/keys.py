@@ -24,7 +24,13 @@ import keyring
 from filelock import AsyncFileLock
 from keyring.backends.chainer import ChainerBackend
 
-from connector.server import GatewayUnreachable, KeyNotRenewable, KeySource, KeyUnavailable
+from connector.server import (
+    GatewayUnreachable,
+    KeyNotRenewable,
+    KeySource,
+    KeyUnavailable,
+    SignInUnreachable,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -148,11 +154,24 @@ def safe_backend() -> keyring.backend.KeyringBackend:
 class StoredKey(KeySource):
     """A key that the gateway gives to the signed-in person, for this computer.
 
-    ``identity_token`` returns the person's identity token or raises ``SignInNeeded``.
+    ``gateway_url`` must be the address that the ``Connector`` gets too.
+
+    ``identity_token`` returns the person's identity token. It raises ``SignInNeeded`` if the
+    sign-in has ended, and ``SignInUnreachable`` if it can't connect to the sign-in service,
+    which is then tried again for a while. The ``ConnectError`` and ``ConnectTimeout`` of
+    httpx count as that; with another HTTP library, raise it yourself. The connector calls
+    ``identity_token`` on its own event loop in its own thread, but ``sign_out`` does so on
+    the caller's, so it must not depend on one loop.
+
     ``person`` is an ID of that person that never changes, such as the token's issuer and
     subject: people who share a computer account each have their own key. ``name`` tells
     the person's computers apart in the gateway's list of keys. The gateway gets it with this
-    installation's ID added, so two computers may have the same one. After ``sign_out``,
+    installation's ID added, so two computers may have the same one.
+
+    Call ``sign_out`` before you end the person's sign-in: it needs a valid identity token to
+    delete the key at the gateway. It can wait 60 seconds for another connector, and longer
+    while the credential store asks the person something, so don't run it on the thread of
+    the app's window. After it, requests get status 400 with "You have signed out", and
     signing in again needs a new ``StoredKey``.
     """
 
@@ -342,6 +361,8 @@ class StoredKey(KeySource):
             token = await self._identity_token()
         except SignInNeeded:
             raise KeyUnavailable(SIGN_IN_AGAIN) from None
+        except (httpx.ConnectError, httpx.ConnectTimeout) as problem:
+            raise SignInUnreachable from problem
         # The HTTP library refuses other values too, but quotes them in its log.
         if not re.fullmatch(r"[!-~]+", token):
             raise ValueError("The identity token has characters that a token can't have.")

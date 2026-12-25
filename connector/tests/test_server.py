@@ -2,6 +2,7 @@
 
 import asyncio
 import datetime
+import gzip
 import json
 import logging
 import socket
@@ -552,6 +553,35 @@ def test_only_a_403_for_an_expired_key_renews_it(body, provider, renews):
     assert len(gateway.requests) == (2 if renews else 1)
 
 
+def test_compressed_403_for_an_expired_key_renews_it():
+    body = gzip.compress(EXPIRED)
+    keys = RenewingKeys()
+    with (
+        Gateway(lambda handler: reply(handler, 403, body, Content_Encoding="gzip")) as gateway,
+        connected(gateway.url, keys) as client,
+        client.stream("POST", MESSAGES) as answer,
+    ):
+        passed_on = b"".join(answer.iter_raw())
+
+    assert keys.rejected == ["sk-bf-old"]
+    assert (answer.status_code, passed_on) == (403, body)
+    assert answer.headers["content-encoding"] == "gzip"
+
+
+@pytest.mark.parametrize("body", [gzip.compress(EXPIRED.replace(b"expired", b"gone")), EXPIRED])
+def test_other_403_that_claims_to_be_compressed_passes_unchanged(body):
+    keys = RenewingKeys()
+    with (
+        Gateway(lambda handler: reply(handler, 403, body, Content_Encoding="gzip")) as gateway,
+        connected(gateway.url, keys) as client,
+        client.stream("POST", MESSAGES) as answer,
+    ):
+        passed_on = b"".join(answer.iter_raw())
+
+    assert keys.rejected == []
+    assert (answer.status_code, passed_on) == (403, body)
+
+
 @pytest.mark.parametrize("failing", ["current", "renewed"])
 # A renewal over HTTP can fail like this too. It doesn't mean that the gateway is offline.
 @pytest.mark.parametrize("problem", [ValueError, httpx.ConnectError])
@@ -635,6 +665,15 @@ def test_short_token_is_refused():
     with pytest.raises(ValueError, match="32 characters") as refusal:
         Connector("http://127.0.0.1:1", FixedKey(KEY), token="t" * 31)
     assert "ttt" not in str(refusal.value)
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["", "localhost:8080", "ftp://gateway.test", "https://", "http://:80", "http://gateway.test:x"],
+)
+def test_address_must_be_http_with_a_host(url):
+    with pytest.raises(ValueError, match="http"):
+        Connector(url, FixedKey(KEY))
 
 
 def test_proxy_settings_are_ignored(monkeypatch):
