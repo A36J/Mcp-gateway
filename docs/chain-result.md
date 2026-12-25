@@ -18,7 +18,8 @@ in `server/`, and two people, each with their own sign-in, connector and Omnigen
   goes on with the next message.
 - The file tools refuse paths outside the project, also through `..` and links, even if the
   person approves.
-- A prompt that the gateway blocks shows the gateway's reason and never reaches the model.
+- A prompt that the gateway blocks shows the gateway's reason and never reaches the model. The
+  chat goes on with the next message.
 - The connector's token, the gateway key and Keycloak's offline token are nowhere on the
   central server, including its log.
 
@@ -37,8 +38,6 @@ in `server/`, and two people, each with their own sign-in, connector and Omnigen
 
 - **A shell command that the person approves can reach files outside the project.** Only a
   sandbox on the person's computer would stop that.
-- A blocked prompt appears inside a technical message (`inner executor error: 400 {...}`).
-  The app should show only the reason.
 - An edit outside the project asks first and is refused afterwards.
 
 ## Run it

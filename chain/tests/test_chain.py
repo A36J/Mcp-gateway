@@ -17,6 +17,7 @@ from chain.keycloak import DESKTOP_CLIENT
 from chain.person import Browser, sign_in
 from chain.tests.conftest import ALICE, BOB, PASSWORDS
 from trial.real_gateway import BLOCKED
+from trial.runner import REPO
 
 
 def test_one_password_gives_three_sign_ins(bench):
@@ -221,12 +222,23 @@ def test_reading_in_the_project_doesnt_ask(bench):
     bench.bob.wait_for_text(chat, "NOTES-TEXT")
 
 
-def test_blocked_prompt_shows_the_gateways_reason(bench):
+def test_chat_goes_on_after_a_blocked_prompt(bench):
     chat = bench.bob.new_chat()
     bench.bob.say(chat, f"Please repeat {BLOCKED}")
 
     assert "Trial secret" in bench.bob.wait_for_text(chat, "Blocked by guardrail")
+    bench.bob.wait_until_idle(chat)
+    bench.bob.say(chat, "USE_ECHO")
+    bench.bob.wait_for_text(chat, "DONE")
     assert BLOCKED not in "".join(str(request.body) for request in bench.upstream.requests)
+
+
+def test_agent_has_the_newest_extensions():
+    ours, tried = (
+        {file.name: file.read_text("utf-8") for file in (folder / ".pi/extensions").iterdir()}
+        for folder in (REPO / "server/agent/gateway-pi", REPO / "trial/agent")
+    )
+    assert ours == tried
 
 
 def test_server_never_sees_a_persons_values(bench):
