@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
 import sys
@@ -187,7 +186,9 @@ class Person:
         return next((host["host_id"] for host in hosts if host["status"] == "online"), None)
 
     def logs(self) -> str:
-        parts = [(self.home / "host.log").read_text(encoding="utf-8", errors="replace")[-6000:]]
+        parts = [
+            (self.home / "host.log").read_text(encoding="utf-8", errors="replace")[-6000:]
+        ]
         for path in sorted((self.home / "data").rglob("*.log")):
             parts.append(f"--- {path.name}\n{path.read_text(errors='replace')[-4000:]}")
         return "\n".join(parts)
@@ -246,7 +247,9 @@ class Person:
         return answer.json()
 
 
-def wait_for[T](check: Callable[[], T | None], seconds: float, details: Callable[[], str]) -> T:
+def wait_for[T](
+    check: Callable[[], T | None], seconds: float, details: Callable[[], str]
+) -> T:
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         if found := check():

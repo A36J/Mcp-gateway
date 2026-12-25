@@ -113,7 +113,7 @@ def test_forwards_with_the_apps_identity_token(gateway, tmp_path):
         ready = app.event("ready")
         app.send(command="check")
         app.give_token()
-        assert app.event("checked") == {"message": None}
+        assert app.event("checked") == {"message": None, "offline": False}
 
         assert ask(ready).status_code == 200
 
@@ -145,7 +145,9 @@ def test_check_gives_the_gateways_reason(gateway, tmp_path):
         app.send(command="check")
         app.give_token()
 
-        assert "no access profile" in app.event("checked")["message"]
+        checked = app.event("checked")
+        assert "no access profile" in checked["message"]
+        assert checked["offline"] is False
 
 
 def test_check_with_the_gateway_offline(tmp_path):
@@ -156,6 +158,7 @@ def test_check_with_the_gateway_offline(tmp_path):
             app.send(id=message["id"], token=TOKEN)  # Once for each try.
 
         assert "Can't reach the gateway" in message["message"]
+        assert message["offline"] is True
 
 
 def test_ended_sign_in(gateway, tmp_path):
@@ -176,7 +179,7 @@ def test_app_without_an_identity_token_for_now(gateway, tmp_path):
         assert app.event("checked")["message"]
         app.send(command="check")  # And it can be tried again.
         app.give_token()
-        assert app.event("checked") == {"message": None}
+        assert app.event("checked") == {"message": None, "offline": False}
 
 
 def test_sign_out_deletes_the_key_and_ends(gateway, tmp_path):
@@ -233,4 +236,4 @@ def test_unknown_input_is_ignored(gateway, tmp_path):
         app.send(command="check")
         app.give_token()
 
-        assert app.event("checked") == {"message": None}
+        assert app.event("checked") == {"message": None, "offline": False}

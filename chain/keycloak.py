@@ -28,7 +28,9 @@ class Keycloak:
     ``people`` maps email addresses to passwords.
     """
 
-    def __init__(self, home: Path, data: Path, people: dict[str, str], server_url: str) -> None:
+    def __init__(
+        self, home: Path, data: Path, people: dict[str, str], server_url: str
+    ) -> None:
         self.server_secret = secrets.token_urlsafe(24)
         self._port = free_port()
         self.issuer = f"http://127.0.0.1:{self._port}/realms/{REALM}"

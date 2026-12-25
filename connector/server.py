@@ -191,13 +191,14 @@ class Connector:
         """Run ``work`` in the connector's thread, where its key source has to be used."""
         return asyncio.run_coroutine_threadsafe(work, self._loop)
 
-    async def check(self) -> str | None:
-        """Make sure that there is a key. Returns what to tell the person if there is none."""
+    async def check(self) -> tuple[bool, str | None]:
+        """Make sure that there is a key. Returns whether the gateway could be reached, and
+        what to tell the person if there is no key."""
         try:
             await self._key(self._keys.current)
         except Exception as reason:
-            return self._refusal(reason)[2]
-        return None
+            return not isinstance(reason, UNREACHABLE), self._refusal(reason)[2]
+        return True, None
 
     def _run(self, listener: socket.socket) -> None:
         try:

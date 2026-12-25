@@ -59,7 +59,12 @@ class CentralServer:
         command += ["--config", str(SETTINGS / "config.yaml")]
         with (self.data / "server.log").open("wb") as log:
             self._process = subprocess.Popen(
-                command, cwd=self.data, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log
+                command,
+                cwd=self.data,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=log,
             )
         deadline = time.monotonic() + START_TIMEOUT
         while self._process.poll() is None and time.monotonic() < deadline:

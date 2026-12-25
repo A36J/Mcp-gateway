@@ -1,0 +1,78 @@
+diff --git a/web/electron/src/main.js b/web/electron/src/main.js
+index db14fe8..a9109f4 100644
+--- a/web/electron/src/main.js
++++ b/web/electron/src/main.js
+@@ -149,7 +149,7 @@ const {
+   removeStoredRefreshToken,
+   whenRefreshSettled: whenDatabricksRefreshSettled,
+ } = require("./databricks-oauth");
+-const oidcCredentials = require("./oidc-credentials");
++const oidcCredentials = require("./gateway/credentials");
+ const { createOidcAuth } = require("./oidc-auth");
+ const {
+   readDatabricksAuthMode,
+@@ -243,6 +243,7 @@ function serverSelectorV2EnvForced() {
+ 
+ /** V2 defaults on for macOS users. */
+ function serverSelectorV2Enabled() {
++  return false; // Our own first screen is setup/index.html.
+   // If enforced by the environment variable, enable.
+   if (serverSelectorV2EnvForced()) {
+     return true;
+@@ -7527,6 +7528,17 @@ if (!gotLock) {
+     if (loginPath) {
+       process.env.PATH = mergePath(process.env.PATH, loginPath);
+     }
++    require("./gateway/shell").start({
++      isSetupPageSender,
++      isSetupPageUrl,
++      loadServerUrl,
++      loadSettings,
++      loadSetupPage,
++      mainWindows,
++      resolvedCliPath,
++      saveSettings,
++      serverManager,
++    });
+     // Resolve the CLI path once at startup so the first status/control call is
+     // instant (primes the in-memory cache in resolvedCliPath); also lets the
+     // setup page / Local CLI settings pre-fill the resolved path immediately.
+@@ -7641,6 +7653,7 @@ if (!gotLock) {
+       const cliPath = resolvedCliPath();
+       // Mac Chrome exits with its pipe anyway; Browser.close first lets it flush the profile.
+       await Promise.all([serverManager.shutdown(cliPath), macChromeHost?.quitAll()]);
++      await require("./gateway/shell").stop();
+     })()
+       .catch(() => {})
+       .finally(() => {
+diff --git a/web/electron/src/omnigent_cli.js b/web/electron/src/omnigent_cli.js
+index d8d21f1..5c0fb5c 100644
+--- a/web/electron/src/omnigent_cli.js
++++ b/web/electron/src/omnigent_cli.js
+@@ -133,7 +133,8 @@ function localConfigDir() {
+  * @returns {string}
+  */
+ function stateDir() {
+-  return path.join(os.homedir(), ".omnigent");
++  // The app keeps its own Omnigent state, and so do the programs it starts.
++  return localDataDir();
+ }
+ 
+ /** Memoized machine host id (stable once generated; never cache a null). */
+diff --git a/web/electron/src/preload.js b/web/electron/src/preload.js
+index 6f53a71..b576cc4 100644
+--- a/web/electron/src/preload.js
++++ b/web/electron/src/preload.js
+@@ -920,6 +920,12 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
+ 
+ // Setup-page bridge: persist + navigate to a server URL, and read the saved
+ // one to pre-fill the form. Separate object so the SPA never sees it.
++contextBridge.exposeInMainWorld("gatewayApp", {
++  state: () => ipcRenderer.invoke("gateway:state"),
++  act: (action) => ipcRenderer.invoke("gateway:act", action),
++  onState: (listener) => ipcRenderer.on("gateway:state", (_event, state) => listener(state)),
++});
++
+ contextBridge.exposeInMainWorld("omnigentSetup", {
+   getServerUrl: () => ipcRenderer.invoke("omnigent:get-server-url"),
+   /**

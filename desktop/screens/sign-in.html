@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+    />
+    <title>Gateway Client</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --text: light-dark(#1c1c1e, #f2f2f4);
+        --quiet: light-dark(#5c5c63, #a9a9b2);
+        --back: light-dark(#fafafa, #18181b);
+        --line: light-dark(#c9c9cf, #4a4a52);
+        --main: light-dark(#1d4ed8, #8ab4ff);
+        --on-main: light-dark(#ffffff, #10131a);
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html {
+        height: 100%;
+      }
+      body {
+        margin: 0;
+        min-height: 100%;
+        display: grid;
+        place-items: center;
+        padding: 48px 24px;
+        background: var(--back);
+        color: var(--text);
+        font: 15px/1.5 system-ui, sans-serif;
+      }
+      /* The window has no title bar of its own on macOS. */
+      .drag {
+        position: fixed;
+        inset: 0 0 auto;
+        height: 36px;
+        -webkit-app-region: drag;
+      }
+      main {
+        width: min(400px, 100%);
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 24px;
+        line-height: 1.25;
+        text-wrap: balance;
+      }
+      p {
+        margin: 0 0 24px;
+        color: var(--quiet);
+        overflow-wrap: anywhere;
+      }
+      #actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        min-height: 40px;
+      }
+      button {
+        min-height: 40px;
+        padding: 8px 16px;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        font-weight: 550;
+        cursor: pointer;
+      }
+      button:first-child {
+        border-color: var(--main);
+        background: var(--main);
+        color: var(--on-main);
+      }
+      button:hover {
+        filter: brightness(1.12);
+      }
+      button:focus-visible {
+        outline: 2px solid var(--main);
+        outline-offset: 2px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="drag"></div>
+    <main>
+      <h1 id="title"></h1>
+      <p id="message" role="status"></p>
+      <div id="actions"></div>
+    </main>
+    <script>
+      const TITLES = {
+        signed_out: "Welcome",
+        signing_in: "Continue in your browser",
+        starting: "Getting ready",
+        no_access: "You can't chat yet",
+        sign_in_again: "Sign in again",
+        server_offline: "Can't reach the server",
+        signing_out: "Signing out",
+        ready: "Opening your chats",
+      };
+      const BUTTONS = {
+        sign_in: "Sign in",
+        cancel: "Cancel",
+        try_again: "Try again",
+        different_account: "Use a different account",
+        sign_out: "Sign out",
+      };
+      const byId = (id) => document.getElementById(id);
+
+      function show({ name, message, actions }) {
+        byId("title").textContent = TITLES[name];
+        byId("message").textContent = message;
+        const hadFocus = byId("actions").contains(document.activeElement);
+        byId("actions").replaceChildren(
+          ...actions.map((action) => {
+            const button = document.createElement("button");
+            button.textContent = BUTTONS[action];
+            button.addEventListener("click", () => window.gatewayApp.act(action));
+            return button;
+          }),
+        );
+        if (hadFocus) byId("actions").firstElementChild?.focus();
+      }
+      window.gatewayApp.onState(show);
+      window.gatewayApp.state().then(show);
+    </script>
+  </body>
+</html>

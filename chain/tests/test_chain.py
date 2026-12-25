@@ -160,7 +160,9 @@ def test_shell_and_file_changes_ask_first(bench):
             else:
                 alice.wait_until_idle(chat)
         assert made.exists() is (action == "accept")
-        assert edited.read_text(encoding="utf-8") == ("after" if action == "accept" else "before")
+        assert edited.read_text(encoding="utf-8") == (
+            "after" if action == "accept" else "before"
+        )
 
 
 def test_chat_goes_on_after_a_refusal(bench):

@@ -8,7 +8,8 @@ and ``name``, and the ``port`` and ``token`` of an earlier start if it has them.
   answers ``{"id", "token"}``, ``{"id", "sign_in_needed": true}``, or only ``{"id"}`` if it
   has none for now, such as while Keycloak can't be reached.
 - ``{"command": "check"}`` makes sure that there is a gateway key:
-  ``{"event": "checked", "message"}``, with null or what to tell the person.
+  ``{"event": "checked", "message", "offline"}``. The message is null or what to tell the
+  person, and ``offline`` says whether it is that the gateway can't be reached.
 - ``{"command": "sign_out"}`` deletes the key: ``{"event": "signed_out", "warning"}``, with
   null or what to tell the person. The program ends.
 
@@ -34,6 +35,7 @@ from connector.server import Connector, KeyUnavailable
 
 logger = logging.getLogger(__name__)
 
+FAILED = "Something went wrong with the gateway key. Try again."
 NO_TOKEN = "Your sign-in couldn't be checked. Check your connection, then try again."
 
 
@@ -54,6 +56,22 @@ class App:
                 print(line, flush=True)
             except OSError:
                 pass  # The app has gone, and standard input ends the program.
+
+    def tell_later[T](
+        self, work: Future[T], described: Callable[[T], dict], failed: T
+    ) -> None:
+        """Tell the app the result of ``work``, or ``failed`` if it raises."""
+
+        def tell(done: Future[T]) -> None:
+            if done.cancelled():
+                return
+            if problem := done.exception():
+                logger.error("The app's request failed: %s", type(problem).__name__)
+                self.tell(**described(failed))
+            else:
+                self.tell(**described(done.result()))
+
+        work.add_done_callback(tell)
 
     async def identity_token(self) -> str:
         answer: Future[dict] = Future()
@@ -121,10 +139,10 @@ def main(store: KeyStore | None = None) -> int:
             if "id" in message:
                 app.answered(message)
             elif message.get("command") == "check":
-                tell_result(app, connector.run(connector.check()), "checked", "message")
+                app.tell_later(connector.run(connector.check()), checked, (True, FAILED))
             elif message.get("command") == "sign_out":
                 done = connector.run(keys.sign_out())
-                tell_result(app, done, "signed_out", "warning")
+                app.tell_later(done, signed_out, FAILED)
                 done.add_done_callback(lambda _: messages.put(None))
     finally:
         app.leave()
@@ -132,17 +150,13 @@ def main(store: KeyStore | None = None) -> int:
     return 0
 
 
-def tell_result(app: App, work: Future[str | None], event: str, field: str) -> None:
-    def tell(done: Future[str | None]) -> None:
-        if done.cancelled():
-            return
-        if problem := done.exception():
-            logger.error("The app's request failed: %s", type(problem).__name__)
-            app.tell(event, **{field: "Something went wrong with the gateway key. Try again."})
-        else:
-            app.tell(event, **{field: done.result()})
+def checked(result: tuple[bool, str | None]) -> dict:
+    reached, message = result
+    return {"event": "checked", "message": message, "offline": not reached}
 
-    work.add_done_callback(tell)
+
+def signed_out(warning: str | None) -> dict:
+    return {"event": "signed_out", "warning": warning}
 
 
 def read_messages(put: Callable[[dict | None], None]) -> None:
